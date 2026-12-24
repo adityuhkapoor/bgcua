@@ -22,6 +22,7 @@ struct NodeInfo: Codable {
     let value: String?
     let enabled: Bool
     let focused: Bool
+    let selected: Bool?
     let actions: [String]
     let rect: RectInfo?
 }
@@ -61,9 +62,28 @@ final class AXEngine {
     func ensureEnhancedUI(pid: Int32) {
         if enhancedPids.contains(pid) { return }
         let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 1.0)
         AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         enhancedPids.insert(pid)
+    }
+
+    func elementPid(_ el: AXUIElement) -> Int32? {
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(el, &pid) == .success, pid > 0 else { return nil }
+        return pid
+    }
+
+    func pidAtPoint(win: WindowInfo, x: Double, y: Double) -> Int32 {
+        ensureEnhancedUI(pid: win.pid)
+        let appEl = AXUIElementCreateApplication(win.pid)
+        var hitEl: AXUIElement?
+        if AXUIElementCopyElementAtPosition(appEl, Float(x), Float(y), &hitEl) == .success,
+           let el = hitEl,
+           let elPid = elementPid(el) {
+            return elPid
+        }
+        return win.pid
     }
 
     func findAXWindow(win: WindowInfo) -> AXUIElement? {
@@ -135,6 +155,22 @@ final class AXEngine {
         nodes.reserveCapacity(min(maxNodes, 256))
 
         let filterLow = filter?.lowercased()
+        let filterParts: [String] = filterLow?.split(separator: "|").map { String($0) } ?? []
+        let walkAttrs: [String] = [
+            kAXRoleAttribute as String,
+            kAXSubroleAttribute as String,
+            kAXTitleAttribute as String,
+            kAXDescriptionAttribute as String,
+            kAXValueAttribute as String,
+            kAXChildrenAttribute as String
+        ]
+        let detailAttrs: [String] = [
+            kAXPositionAttribute as String,
+            kAXSizeAttribute as String,
+            kAXEnabledAttribute as String,
+            kAXFocusedAttribute as String,
+            kAXSelectedAttribute as String
+        ]
         var walked = 0
         var idCounter = 0
 
@@ -142,54 +178,75 @@ final class AXEngine {
             if depth > maxDepth || nodes.count >= maxNodes || walked > 6000 { return }
             walked += 1
 
-            let role = copyString(el, kAXRoleAttribute) ?? ""
+            let attrs = copyMultiple(el, walkAttrs)
+            let role = (attrs[kAXRoleAttribute as String] as? String) ?? copyString(el, kAXRoleAttribute) ?? ""
             if skipSubtreeRoles.contains(role) { return }
 
-            let subrole = copyString(el, kAXSubroleAttribute)
-            let title = trimStr(copyString(el, kAXTitleAttribute))
-            let desc = trimStr(copyString(el, kAXDescriptionAttribute))
-            let val = trimStr(copyValueString(el))
-            let actions = copyActions(el)
-            let isInteractive = interactiveRoles.contains(role) || actions.contains(kAXPressAction as String)
+            let subrole = attrs[kAXSubroleAttribute as String] as? String
+            let title = trimStr(attrs[kAXTitleAttribute as String] as? String)
+            let desc = trimStr(attrs[kAXDescriptionAttribute as String] as? String)
+            let val = trimStr(extractValueString(attrs[kAXValueAttribute as String]))
+            let children = (attrs[kAXChildrenAttribute as String] as? [AXUIElement]) ?? []
+
             let hasContent = (title != nil) || (desc != nil) || (val != nil)
+            let roleInteractive = interactiveRoles.contains(role)
+            let isRowRole = (role == "AXRow" || role == "AXOutlineRow")
 
-            var include = false
-            if interactiveOnly {
-                include = isInteractive
-            } else {
-                include = isInteractive || (hasContent && role != "AXGenericElement")
+            var filterPassed = true
+            var roleMatchedFilter = false
+            if !filterParts.isEmpty {
+                let roleLow = role.lowercased()
+                roleMatchedFilter = filterParts.contains(where: { roleLow.contains($0) })
+                let hay = "\(roleLow) \((subrole ?? "").lowercased()) \((title ?? "").lowercased()) \((desc ?? "").lowercased()) \((val ?? "").lowercased())"
+                filterPassed = roleMatchedFilter || filterParts.contains(where: { hay.contains($0) })
             }
 
-            if include, let fl = filterLow, !fl.isEmpty {
-                let hay = "\(role) \(subrole ?? "") \(title ?? "") \(desc ?? "") \(val ?? "")".lowercased()
-                let parts = fl.split(separator: "|").map { String($0) }
-                include = parts.contains(where: { hay.contains($0) })
-            }
+            if filterPassed {
+                var actions: [String]? = nil
+                var isInteractive = roleInteractive
+                if !isInteractive {
+                    if interactiveOnly || (!hasContent && !isRowRole) {
+                        let a = copyActions(el)
+                        actions = a
+                        isInteractive = a.contains(kAXPressAction as String)
+                    }
+                }
 
-            if include {
-                idCounter += 1
-                let nid = "e\(idCounter)"
-                let rect = copyRect(el)
-                let enabled = copyBool(el, kAXEnabledAttribute) ?? true
-                let focused = copyBool(el, kAXFocusedAttribute) ?? false
-                let info = NodeInfo(
-                    id: nid,
-                    role: role,
-                    subrole: subrole,
-                    title: title,
-                    desc: desc,
-                    value: val,
-                    enabled: enabled,
-                    focused: focused,
-                    actions: actions,
-                    rect: rect
-                )
-                nodes.append(info)
-                cacheForSnap[nid] = (el, info)
+                let include: Bool
+                if interactiveOnly {
+                    include = isInteractive || (isRowRole && roleMatchedFilter)
+                } else {
+                    include = isInteractive || (hasContent && role != "AXGenericElement") || (isRowRole && roleMatchedFilter)
+                }
+
+                if include {
+                    idCounter += 1
+                    let nid = "e\(idCounter)"
+                    let finalActions = actions ?? copyActions(el)
+                    let details = copyMultiple(el, detailAttrs)
+                    let rect = extractRect(posRef: details[kAXPositionAttribute as String], sizeRef: details[kAXSizeAttribute as String])
+                    let enabled = extractBool(details[kAXEnabledAttribute as String]) ?? true
+                    let focused = extractBool(details[kAXFocusedAttribute as String]) ?? false
+                    let selected = extractBool(details[kAXSelectedAttribute as String])
+                    let info = NodeInfo(
+                        id: nid,
+                        role: role,
+                        subrole: subrole,
+                        title: title,
+                        desc: desc,
+                        value: val,
+                        enabled: enabled,
+                        focused: focused,
+                        selected: selected,
+                        actions: finalActions,
+                        rect: rect
+                    )
+                    nodes.append(info)
+                    cacheForSnap[nid] = (el, info)
+                }
             }
 
             if depth < maxDepth && nodes.count < maxNodes {
-                let children = copyChildren(el)
                 for c in children {
                     walk(c, depth: depth + 1)
                     if nodes.count >= maxNodes { break }
@@ -244,6 +301,13 @@ final class AXEngine {
         let roleLow = role?.lowercased()
         let textLow = textContains?.lowercased()
         let exactLow = exactText?.lowercased()
+        let walkAttrs: [String] = [
+            kAXRoleAttribute as String,
+            kAXTitleAttribute as String,
+            kAXDescriptionAttribute as String,
+            kAXValueAttribute as String,
+            kAXChildrenAttribute as String
+        ]
         var matchIndex = 0
         var found: (AXUIElement, NodeInfo)? = nil
         var walked = 0
@@ -251,12 +315,14 @@ final class AXEngine {
         func walk(_ el: AXUIElement, depth: Int) {
             if found != nil || depth > 28 || walked > 6000 { return }
             walked += 1
-            let r = copyString(el, kAXRoleAttribute) ?? ""
+            let attrs = copyMultiple(el, walkAttrs)
+            let r = (attrs[kAXRoleAttribute as String] as? String) ?? copyString(el, kAXRoleAttribute) ?? ""
             if skipSubtreeRoles.contains(r) { return }
 
-            let title = trimStr(copyString(el, kAXTitleAttribute))
-            let desc = trimStr(copyString(el, kAXDescriptionAttribute))
-            let val = trimStr(copyValueString(el))
+            let title = trimStr(attrs[kAXTitleAttribute as String] as? String)
+            let desc = trimStr(attrs[kAXDescriptionAttribute as String] as? String)
+            let val = trimStr(extractValueString(attrs[kAXValueAttribute as String]))
+            let children = (attrs[kAXChildrenAttribute as String] as? [AXUIElement]) ?? []
 
             var ok = true
             if let rl = roleLow, !rl.isEmpty {
@@ -282,6 +348,7 @@ final class AXEngine {
                         value: val,
                         enabled: copyBool(el, kAXEnabledAttribute) ?? true,
                         focused: copyBool(el, kAXFocusedAttribute) ?? false,
+                        selected: copyBool(el, kAXSelectedAttribute),
                         actions: copyActions(el),
                         rect: copyRect(el)
                     )
@@ -291,7 +358,7 @@ final class AXEngine {
                 matchIndex += 1
             }
 
-            for c in copyChildren(el) {
+            for c in children {
                 walk(c, depth: depth + 1)
                 if found != nil { return }
             }
@@ -328,7 +395,97 @@ final class AXEngine {
         return AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
     }
 
+    func performAXSelect(_ el: AXUIElement, selected: Bool = true) -> (ok: Bool, method: String?, error: Int32) {
+        var cur: AXUIElement? = el
+        var lastErr: AXError = .attributeUnsupported
+        for hop in 0...6 {
+            guard let node = cur else { break }
+            var settable = DarwinBoolean(false)
+            let check = AXUIElementIsAttributeSettable(node, kAXSelectedAttribute as CFString, &settable)
+            if check == .success && settable.boolValue {
+                let err = AXUIElementSetAttributeValue(
+                    node,
+                    kAXSelectedAttribute as CFString,
+                    selected ? kCFBooleanTrue : kCFBooleanFalse
+                )
+                if err == .success {
+                    let role = copyString(node, kAXRoleAttribute) ?? "AXElement"
+                    return (true, "ax:AXSelected(\(role),hop=\(hop))", 0)
+                }
+                lastErr = err
+            }
+
+            let role = copyString(node, kAXRoleAttribute) ?? ""
+            if (role == "AXRow" || role == "AXOutlineRow"),
+               let parent = copyElement(node, kAXParentAttribute) {
+                var rowsSettable = DarwinBoolean(false)
+                if AXUIElementIsAttributeSettable(parent, kAXSelectedRowsAttribute as CFString, &rowsSettable) == .success && rowsSettable.boolValue {
+                    let newRows: [AXUIElement] = selected ? [node] : []
+                    let err = AXUIElementSetAttributeValue(parent, kAXSelectedRowsAttribute as CFString, newRows as CFArray)
+                    if err == .success {
+                        return (true, "ax:AXSelectedRows(\(role),hop=\(hop))", 0)
+                    }
+                    lastErr = err
+                }
+            }
+            cur = copyElement(node, kAXParentAttribute)
+        }
+        return (false, nil, lastErr.rawValue)
+    }
+
     // MARK: - Helpers
+    private func copyMultiple(_ el: AXUIElement, _ attrs: [String]) -> [String: CFTypeRef] {
+        var valuesRef: CFArray?
+        let err = AXUIElementCopyMultipleAttributeValues(el, attrs as CFArray, [], &valuesRef)
+        guard err == .success, let arr = valuesRef as? [AnyObject], arr.count == attrs.count else {
+            return [:]
+        }
+        var out: [String: CFTypeRef] = [:]
+        out.reserveCapacity(attrs.count)
+        for (idx, val) in arr.enumerated() {
+            let tid = CFGetTypeID(val)
+            if tid == CFNullGetTypeID() { continue }
+            if tid == AXValueGetTypeID() {
+                let axVal = val as! AXValue
+                if AXValueGetType(axVal) == .axError { continue }
+            }
+            out[attrs[idx]] = val
+        }
+        return out
+    }
+
+    private func copyElement(_ el: AXUIElement, _ attr: String) -> AXUIElement? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success, let val = ref else { return nil }
+        guard CFGetTypeID(val) == AXUIElementGetTypeID() else { return nil }
+        return (val as! AXUIElement)
+    }
+
+    private func extractValueString(_ ref: CFTypeRef?) -> String? {
+        guard let v = ref else { return nil }
+        if let s = v as? String { return s }
+        if let n = v as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    private func extractBool(_ ref: CFTypeRef?) -> Bool? {
+        guard let v = ref else { return nil }
+        if let b = v as? Bool { return b }
+        if let n = v as? NSNumber { return n.boolValue }
+        return nil
+    }
+
+    private func extractRect(posRef: CFTypeRef?, sizeRef: CFTypeRef?) -> RectInfo? {
+        guard let pVal = posRef, let sVal = sizeRef,
+              CFGetTypeID(pVal) == AXValueGetTypeID(),
+              CFGetTypeID(sVal) == AXValueGetTypeID() else { return nil }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(pVal as! AXValue, .cgPoint, &pt),
+              AXValueGetValue(sVal as! AXValue, .cgSize, &sz) else { return nil }
+        if sz.width <= 0 || sz.height <= 0 { return nil }
+        return RectInfo(x: pt.x.rounded(), y: pt.y.rounded(), w: sz.width.rounded(), h: sz.height.rounded())
+    }
     private func copyString(_ el: AXUIElement, _ attr: String) -> String? {
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success else { return nil }

@@ -81,7 +81,10 @@ enum WindowManager {
             let all = listWindows(includeEmptyTitles: true)
             if let exact = all.first(where: { $0.wid == wid }) { return exact }
         }
-        let matches = listWindows(appFilter: sel.app, titleFilter: sel.titleContains, pidFilter: sel.pid, includeEmptyTitles: false)
+        var matches = listWindows(appFilter: sel.app, titleFilter: sel.titleContains, pidFilter: sel.pid, includeEmptyTitles: false)
+        if matches.isEmpty, sel.titleContains == nil, (sel.app != nil || sel.pid != nil) {
+            matches = listWindows(appFilter: sel.app, titleFilter: nil, pidFilter: sel.pid, includeEmptyTitles: true)
+        }
         return matches.sorted { a, b in
             if a.onScreen != b.onScreen { return a.onScreen && !b.onScreen }
             return (a.w * a.h) > (b.w * b.h)

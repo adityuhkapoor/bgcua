@@ -12,7 +12,8 @@ enum MCPServer {
                 "properties": [
                     "app": ["type": "string", "description": "Filter by app name or bundle ID substring"],
                     "titleContains": ["type": "string", "description": "Filter by window title substring"],
-                    "pid": ["type": "integer", "description": "Filter by process ID"]
+                    "pid": ["type": "integer", "description": "Filter by process ID"],
+                    "includeEmptyTitles": ["type": "boolean", "description": "Include untitled standard windows (default false)"]
                 ]
             ]
         ],
@@ -51,12 +52,12 @@ enum MCPServer {
         ],
         [
             "name": "bgcua_act",
-            "description": "Perform one background UI action (press, fill, click_at, key, scroll) without moving the cursor or stealing window focus. Prefers direct AXPress/AXSetValue (~2ms) with automatic PID-targeted CGEvent fallback.",
+            "description": "Perform one background UI action (press, select, fill, click_at, key, scroll) without moving the cursor or stealing window focus. Prefers direct AXPress/AXSelected/AXSetValue (~2ms) with automatic PID-targeted CGEvent fallback (including hosted XPC element PID resolution).",
             "inputSchema": [
                 "type": "object",
                 "required": ["op"],
                 "properties": [
-                    "op": ["type": "string", "enum": ["press", "fill", "click_at", "key", "scroll"]],
+                    "op": ["type": "string", "enum": ["press", "select", "fill", "click_at", "key", "scroll"]],
                     "wid": ["type": "integer"],
                     "pid": ["type": "integer"],
                     "app": ["type": "string"],
@@ -69,6 +70,7 @@ enum MCPServer {
                     "exactText": ["type": "string"],
                     "nth": ["type": "integer"],
                     "value": ["type": "string"],
+                    "selected": ["type": "boolean", "description": "Target state for op=select (default true)"],
                     "x": ["type": "number", "description": "Window-relative X for click_at/scroll"],
                     "y": ["type": "number", "description": "Window-relative Y for click_at/scroll"],
                     "right": ["type": "boolean"],
@@ -103,7 +105,7 @@ enum MCPServer {
         ],
         [
             "name": "bgcua_batch",
-            "description": "Execute a deterministic multi-step background UI sequence (press, fill, wait_for, wait_gone, tree, capture, key, scroll, click_at) in ONE tool call with zero LLM round trips and zero cursor/focus stealing.",
+            "description": "Execute a deterministic multi-step background UI sequence (press, select, fill, wait_for, wait_gone, tree, capture, key, scroll, click_at) in ONE tool call with zero LLM round trips and zero cursor/focus stealing.",
             "inputSchema": [
                 "type": "object",
                 "required": ["steps"],
@@ -213,7 +215,8 @@ enum MCPServer {
             let app = args["app"] as? String
             let title = args["titleContains"] as? String
             let pid = (args["pid"] as? Int).map { Int32($0) }
-            let wins = WindowManager.listWindows(appFilter: app, titleFilter: title, pidFilter: pid)
+            let includeEmpty = (args["includeEmptyTitles"] as? Bool) ?? false
+            let wins = WindowManager.listWindows(appFilter: app, titleFilter: title, pidFilter: pid, includeEmptyTitles: includeEmpty)
             return encodeJSON(wins)
 
         case "bgcua_tree":
@@ -278,7 +281,7 @@ struct BgCuaApp {
     static func main() async {
         let args = Array(CommandLine.arguments.dropFirst())
         guard let cmd = args.first else {
-            fputs("bgcua: usage: bgcua <mcp | windows | tree | capture | act | batch> [json]\n", stderr)
+            fputs("bgcua: usage: bgcua <mcp | windows | tree | capture | act | wait | batch> [json]\n", stderr)
             exit(1)
         }
         if cmd == "mcp" {

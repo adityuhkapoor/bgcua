@@ -9,8 +9,8 @@ Zero-dependency pure Swift macOS CLI and MCP server for parallel background Comp
 | Module | Mechanism | Notes |
 | --- | --- | --- |
 | `Windows.swift` | `CGWindowListCopyWindowInfo` + `NSWorkspace` | Lists layer-0 windows (`>= 50x50`) with `wid`, `pid`, `app`, `bundleId`, `title`, and bounds (~3 ms, zero focus change). |
-| `AXEngine.swift` | Scoped, cached `AXUIElement` + `_AXUIElementGetWindow` | Enables `AXEnhancedUserInterface` and `AXManualAccessibility` per PID, resolves exact windows by `CGWindowID`, scopes `content` snapshots via BFS to `AXSheet` / `AXWebArea` (skipping browser toolbars/tab strips), and caches up to 12 snapshots of live `AXUIElement` handles in RAM for `<2 ms` node lookups. |
-| `BackgroundInput.swift` | Direct AX actions + SkyLight `SLEventPostToPid` | Prefers `AXPress` / `AXSetValue`. Falls back to PID- and `CGWindowID`-targeted `CGEvent`s (fields `41`, `91`, `92`) delivered via `SkyLight.framework`'s `SLEventPostToPid` (or `CGEvent.postToPid`), with an off-screen `(-1, -1)` primer click to satisfy Chromium/Electron user-activation checks without cursor warp. |
+| `AXEngine.swift` | Scoped, cached `AXUIElement` + `_AXUIElementGetWindow` | Enables `AXEnhancedUserInterface` and `AXManualAccessibility` per PID with a `1 s` IPC timeout, resolves exact windows by `CGWindowID`, batches attribute reads via `AXUIElementCopyMultipleAttributeValues`, scopes `content` snapshots via BFS to `AXSheet` / `AXWebArea`, and caches up to 12 live handle snapshots in RAM for `<2 ms` lookups. |
+| `BackgroundInput.swift` | Direct AX actions + SkyLight `SLEventPostToPid` | Prefers `AXPress`, `AXSelected` / `AXSelectedRows` (walking up to enclosing `AXRow` / `AXOutlineRow`), and `AXSetValue`. Falls back to PID- and `CGWindowID`-targeted `CGEvent`s (fields `41`, `91`, `92`) routed to the resolved element/XPC extension PID (`AXUIElementGetPid` / `AXUIElementCopyElementAtPosition`) via `SkyLight.framework`'s `SLEventPostToPid` (or `CGEvent.postToPid`), with an off-screen `(-1, -1)` primer click to satisfy Chromium/Electron user-activation checks without cursor warp. |
 | `Capture.swift` | `ScreenCaptureKit` (`SCScreenshotManager`) | Uses `SCContentFilter(desktopIndependentWindow:)` to capture occluded, background, or Incognito windows without raising them, scaled to `maxWidth` (default `1280`) as PNG or JPEG. |
 | `BatchEngine.swift` | Deterministic `100 ms` AX polling + sequential `batch` | `wait_for` and `wait_gone` poll the live AX tree every `100 ms` instead of blind sleeps; `batch` executes multi-step UI sequences in a single call with `stopOnError`. |
 | `MCPServer.swift` | Stdio JSON-RPC 2.0 MCP server + CLI entrypoint | Exposes 6 MCP tools over newline-delimited JSON-RPC (`bgcua mcp`) and identical CLI subcommands. |
@@ -82,7 +82,7 @@ When multiple windows match without `wid`, on-screen windows and larger areas ar
 #### 1. `bgcua_windows` / `bgcua windows`
 List standard macOS windows.
 
-- Parameters: `app`, `titleContains`, `pid` (all optional).
+- Parameters: `app`, `titleContains`, `pid`, `includeEmptyTitles` (`boolean`, default `false`) — all optional.
 
 ```sh
 bgcua windows '{"app":"Chrome"}'
@@ -109,15 +109,17 @@ bgcua capture '{"wid":1234,"outPath":"/tmp/window.png","maxWidth":1280}'
 #### 4. `bgcua_act` / `bgcua act`
 Perform a single background UI action.
 
-- Required: `op` — `"press"` | `"fill"` | `"click_at"` | `"key"` | `"scroll"`.
-- Target resolution (`press`, `fill`): cached `id` (+ optional `snapshotId`) or live query (`scope`, `role`, `text`, `exactText`, `nth`).
+- Required: `op` — `"press"` | `"select"` | `"fill"` | `"click_at"` | `"key"` | `"scroll"`.
+- Target resolution (`press`, `select`, `fill`): cached `id` (+ optional `snapshotId`) or live query (`scope`, `role`, `text`, `exactText`, `nth`).
 - `press` options: `delivery` (`"auto"` default | `"ax"` | `"event"`), `right` (`boolean`), `doubleClick` (`boolean`).
+- `select` options: `selected` (`boolean`, default `true`), `delivery` (`"auto"` default | `"ax"` | `"event"`). Sets `AXSelected` (or parent `AXSelectedRows`), automatically walking up to 6 ancestor hops to find an enclosing `AXRow` / `AXOutlineRow` when targeting child text inside a native table or outline.
 - `fill` options: `value` (`string`). Tries `AXSetValue`, then falls back to `AXFocused` + `Cmd+A` + PID-targeted Unicode typing.
-- `click_at` options: window-relative `x`, `y` (`number`), `right` (`boolean`), `doubleClick` (`boolean`).
+- `click_at` options: window-relative `x`, `y` (`number`), `right` (`boolean`), `doubleClick` (`boolean`). Automatically resolves hosted XPC extension PIDs at `(x, y)` via `AXUIElementCopyElementAtPosition`.
 - `scroll` options: optional window-relative `x`, `y` (defaults to window center), `deltaY` (`integer`, default `-240`), `deltaX` (`integer`, default `0`).
 - `key` options: `key` (`"enter"`, `"return"`, `"tab"`, `"space"`, `"delete"`, `"backspace"`, `"escape"`, `"esc"`, `"left"`, `"right"`, `"up"`, `"down"`, `"home"`, `"end"`, `"pageup"`, `"pagedown"`, `"a"`–`"z"`), `modifiers` (`["cmd"|"command"|"meta", "shift", "alt"|"option", "ctrl"|"control"]`).
 
 ```sh
+bgcua act '{"wid":1234,"op":"select","text":"TIDAL"}'
 bgcua act '{"wid":1234,"op":"press","id":"e12","snapshotId":"s1"}'
 bgcua act '{"wid":1234,"op":"fill","role":"AXTextField","text":"Search","value":"hello"}'
 bgcua act '{"wid":1234,"op":"key","key":"enter"}'
@@ -136,7 +138,7 @@ bgcua wait '{"wid":1234,"op":"wait_for","role":"AXButton","text":"Continue","tim
 #### 6. `bgcua_batch` / `bgcua batch`
 Execute an ordered array of steps in a single call.
 
-- Required: `steps` (`array` of action objects supporting `press`, `fill`, `click_at`, `key`, `scroll`, `wait_for`, `wait_gone`, `tree`, `capture`, and `sleep` with `ms` clamped to `0..30000`).
+- Required: `steps` (`array` of action objects supporting `press`, `select`, `fill`, `click_at`, `key`, `scroll`, `wait_for`, `wait_gone`, `tree`, `capture`, and `sleep` with `ms` clamped to `0..30000`).
 - Optional: default window selector (`wid`, `pid`, `app`, `titleContains` inherited by steps that omit them), `stopOnError` (`boolean`, default `true`).
 
 ```sh
