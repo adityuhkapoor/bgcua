@@ -2,7 +2,7 @@ import Foundation
 import ApplicationServices
 
 struct ActionRequest: Codable {
-    var op: String // press | fill | click_at | key | scroll | wait_for | wait_gone | tree | capture | sleep
+    var op: String // press | select | fill | click_at | key | scroll | wait_for | wait_gone | tree | capture | sleep
     var wid: UInt32?
     var pid: Int32?
     var app: String?
@@ -15,6 +15,7 @@ struct ActionRequest: Codable {
     var exactText: String?
     var nth: Int?
     var value: String?
+    var selected: Bool?
     var x: Double?
     var y: Double?
     var right: Bool?
@@ -130,14 +131,48 @@ enum Executor {
                     return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: "AXPress failed (code \(res.error))", node: t.info)
                 }
             }
-            // Background PID-targeted coordinate click fallback
+            // Background PID-targeted coordinate click fallback (resolves hosted XPC element PID when present)
             if let r = AXEngine.shared.copyRect(t.el) ?? t.info.rect {
                 let cx = r.x + r.w / 2.0
                 let cy = r.y + r.h / 2.0
-                let ok = BackgroundInput.clickAt(pid: win.pid, wid: win.wid, x: cx, y: cy, right: req.right ?? false, doubleClick: req.doubleClick ?? false)
-                return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_click(\(Int(cx)),\(Int(cy)))", node: t.info)
+                let targetPid = AXEngine.shared.elementPid(t.el) ?? win.pid
+                let ok = BackgroundInput.clickAt(pid: targetPid, wid: win.wid, x: cx, y: cy, right: req.right ?? false, doubleClick: req.doubleClick ?? false)
+                return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_click(\(Int(cx)),\(Int(cy)),pid=\(targetPid))", node: t.info)
             }
             return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: "AXPress failed and element has no rect", node: t.info)
+
+        case "select":
+            let target: (el: AXUIElement, info: NodeInfo)?
+            if let nid = req.id {
+                target = AXEngine.shared.lookup(snapshotId: req.snapshotId, nodeId: nid)
+            } else {
+                target = AXEngine.shared.findLiveElement(
+                    win: win, scope: scope, role: req.role,
+                    textContains: req.text, exactText: req.exactText, nth: req.nth ?? 0
+                )
+            }
+            guard let t = target else {
+                return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: "Element not found for select")
+            }
+            let wantSelected = req.selected ?? true
+            let mode = req.delivery ?? "auto"
+            if mode == "auto" || mode == "ax" {
+                let res = AXEngine.shared.performAXSelect(t.el, selected: wantSelected)
+                if res.ok {
+                    return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: res.method ?? "ax:AXSelected", node: t.info)
+                }
+                if mode == "ax" {
+                    return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: "AXSelected failed (code \(res.error))", node: t.info)
+                }
+            }
+            if let r = AXEngine.shared.copyRect(t.el) ?? t.info.rect {
+                let cx = r.x + r.w / 2.0
+                let cy = r.y + r.h / 2.0
+                let targetPid = AXEngine.shared.elementPid(t.el) ?? win.pid
+                let ok = BackgroundInput.clickAt(pid: targetPid, wid: win.wid, x: cx, y: cy)
+                return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_click(\(Int(cx)),\(Int(cy)),pid=\(targetPid))", node: t.info)
+            }
+            return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: "AXSelected failed and element has no rect", node: t.info)
 
         case "fill":
             let val = req.value ?? ""
@@ -157,10 +192,11 @@ enum Executor {
             if setRes.ok {
                 return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "ax:AXSetValue", node: t.info)
             }
+            let targetPid = AXEngine.shared.elementPid(t.el) ?? win.pid
             _ = AXEngine.shared.performAXFocus(t.el)
-            _ = BackgroundInput.pressKey(pid: win.pid, key: "a", modifiers: ["cmd"])
-            let ok = BackgroundInput.typeText(pid: win.pid, text: val)
-            return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_type", node: t.info)
+            _ = BackgroundInput.pressKey(pid: targetPid, wid: win.wid, key: "a", modifiers: ["cmd"])
+            let ok = BackgroundInput.typeText(pid: targetPid, wid: win.wid, text: val)
+            return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_type(pid=\(targetPid))", node: t.info)
 
         case "click_at":
             guard let rx = req.x, let ry = req.y else {
@@ -168,20 +204,22 @@ enum Executor {
             }
             let gx = win.x + rx
             let gy = win.y + ry
-            let ok = BackgroundInput.clickAt(pid: win.pid, wid: win.wid, x: gx, y: gy, right: req.right ?? false, doubleClick: req.doubleClick ?? false)
-            return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_click(\(Int(gx)),\(Int(gy)))")
+            let targetPid = AXEngine.shared.pidAtPoint(win: win, x: gx, y: gy)
+            let ok = BackgroundInput.clickAt(pid: targetPid, wid: win.wid, x: gx, y: gy, right: req.right ?? false, doubleClick: req.doubleClick ?? false)
+            return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_click(\(Int(gx)),\(Int(gy)),pid=\(targetPid))")
 
         case "scroll":
             let gx = win.x + (req.x ?? (win.w / 2.0))
             let gy = win.y + (req.y ?? (win.h / 2.0))
-            let ok = BackgroundInput.scrollAt(pid: win.pid, wid: win.wid, x: gx, y: gy, deltaY: req.deltaY ?? -240, deltaX: req.deltaX ?? 0)
-            return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_scroll")
+            let targetPid = AXEngine.shared.pidAtPoint(win: win, x: gx, y: gy)
+            let ok = BackgroundInput.scrollAt(pid: targetPid, wid: win.wid, x: gx, y: gy, deltaY: req.deltaY ?? -240, deltaX: req.deltaX ?? 0)
+            return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_scroll(pid=\(targetPid))")
 
         case "key":
             guard let k = req.key else {
                 return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: "key required")
             }
-            let ok = BackgroundInput.pressKey(pid: win.pid, key: k, modifiers: req.modifiers ?? [])
+            let ok = BackgroundInput.pressKey(pid: win.pid, wid: win.wid, key: k, modifiers: req.modifiers ?? [])
             return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_key")
 
         default:
