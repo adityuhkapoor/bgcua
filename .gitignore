@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Swift / Build artifacts
+.build/
+.swiftpm/
+bgcua
+*.dSYM/
+*.o
+
+# Runtime / Capture artifacts
+*.png
+*.jpg
+*.jpeg
+*.log
