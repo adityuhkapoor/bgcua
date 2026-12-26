@@ -1,6 +1,7 @@
 import Foundation
 import ApplicationServices
 import CoreGraphics
+import AppKit
 
 // Standard macOS private AX bridge for matching an AXUIElement window to its CGWindowID
 @_silgen_name("_AXUIElementGetWindow")
@@ -106,7 +107,54 @@ final class AXEngine {
                 return w
             }
         }
-        return axWindows.first
+        // Never guess between several windows: the wrong one may be the one the user is in
+        return axWindows.count == 1 ? axWindows[0] : nil
+    }
+
+    func dockFrame() -> CGRect? {
+        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first else { return nil }
+        let list = copyChildren(AXUIElementCreateApplication(dock.processIdentifier)).first { copyString($0, kAXRoleAttribute) == "AXList" }
+        return list.flatMap(copyRect).map { CGRect(x: $0.x, y: $0.y, width: $0.w, height: $0.h) }
+    }
+
+    // MARK: - Page text
+
+    /// The window's content as plain text, one line per block. Far smaller than a tree when the point is to read.
+    func readText(win: WindowInfo, scope: String, maxChars: Int) -> (text: String, truncated: Bool)? {
+        guard let axWin = findAXWindow(win: win) else { return nil }
+        let root = (scope == "window") ? axWin : findContentRoot(window: axWin)
+        let inline: Set<String> = ["AXStaticText", "AXLink", "AXButton", "AXImage"]
+        let attrs = [kAXRoleAttribute as String, kAXValueAttribute as String, kAXChildrenAttribute as String]
+        var lines: [String] = []
+        var line = "", count = 0, walked = 0, truncated = false
+
+        func flush() {
+            let s = line.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            line = ""
+            if s.isEmpty { return }
+            lines.append(s)
+            count += s.count + 1
+        }
+        func walk(_ el: AXUIElement, _ depth: Int) {
+            if truncated || depth > 80 { return }
+            walked += 1
+            if count >= maxChars || walked > 40_000 { truncated = true; return }
+            let a = copyMultiple(el, attrs)
+            let role = (a[kAXRoleAttribute as String] as? String) ?? ""
+            if skipSubtreeRoles.contains(role) { return }
+            if role == "AXStaticText" {
+                line += " " + (extractValueString(a[kAXValueAttribute as String]) ?? "")
+                return
+            }
+            let block = !inline.contains(role)
+            if block { flush() }
+            for c in (a[kAXChildrenAttribute as String] as? [AXUIElement]) ?? [] { walk(c, depth + 1) }
+            if block { flush() }
+        }
+        walk(root, 0)
+        flush()
+        let text = lines.joined(separator: "\n")
+        return (String(text.prefix(maxChars)), truncated || text.count > maxChars)
     }
 
     private func findContentRoot(window: AXUIElement) -> AXUIElement {

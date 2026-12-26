@@ -5,6 +5,57 @@ import CoreGraphics
 enum MCPServer {
     static let toolsSchema: [[String: Any]] = [
         [
+            "name": "bgcua_open",
+            "description": "Open a browser window of your own BEHIND the user's windows, in their signed-in browser, and load a URL (needs the BrowserMCP extension). Start here for any web task: it never takes the keyboard or covers their work. Do not press cmd+n or cmd+t, which do. Returns window.wid for the other tools; close it with bgcua_close.",
+            "inputSchema": [
+                "type": "object",
+                "required": ["url"],
+                "properties": [
+                    "url": ["type": "string", "description": "Full http(s) address"],
+                    "width": ["type": "number"],
+                    "height": ["type": "number"],
+                    "timeoutMs": ["type": "integer", "description": "Page load wait, default 15000"]
+                ]
+            ]
+        ],
+        [
+            "name": "bgcua_navigate",
+            "description": "Load another URL in a window opened by bgcua_open and wait for it. Refuses windows bgcua did not open, and any window the user has moved into.",
+            "inputSchema": [
+                "type": "object",
+                "required": ["wid", "url"],
+                "properties": [
+                    "wid": ["type": "integer"],
+                    "url": ["type": "string"],
+                    "timeoutMs": ["type": "integer", "description": "Default 15000"]
+                ]
+            ]
+        ],
+        [
+            "name": "bgcua_text",
+            "description": "Read a window's content as plain text, one line per block. Use it to read pages and threads; use bgcua_tree when you need elements to act on.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "wid": ["type": "integer"],
+                    "pid": ["type": "integer"],
+                    "app": ["type": "string"],
+                    "titleContains": ["type": "string"],
+                    "scope": ["type": "string", "enum": ["content", "window"]],
+                    "maxChars": ["type": "integer", "description": "Default 20000"]
+                ]
+            ]
+        ],
+        [
+            "name": "bgcua_close",
+            "description": "Close a window opened by bgcua_open. Refuses any other window.",
+            "inputSchema": [
+                "type": "object",
+                "required": ["wid"],
+                "properties": ["wid": ["type": "integer"]]
+            ]
+        ],
+        [
             "name": "bgcua_windows",
             "description": "List macOS windows with wid, pid, app, title, and bounds (~3ms, zero focus change).",
             "inputSchema": [
@@ -105,7 +156,7 @@ enum MCPServer {
         ],
         [
             "name": "bgcua_batch",
-            "description": "Execute a deterministic multi-step background UI sequence (press, select, fill, wait_for, wait_gone, tree, capture, key, scroll, click_at) in ONE tool call with zero LLM round trips and zero cursor/focus stealing.",
+            "description": "Execute a deterministic multi-step background UI sequence (open, navigate, text, close, press, select, fill, wait_for, wait_gone, tree, capture, key, scroll, click_at) in ONE tool call with zero LLM round trips and zero cursor/focus stealing. Steps after an open use the window it made.",
             "inputSchema": [
                 "type": "object",
                 "required": ["steps"],
@@ -157,7 +208,7 @@ enum MCPServer {
                 "result": [
                     "protocolVersion": clientProto,
                     "capabilities": ["tools": [:]],
-                    "serverInfo": ["name": "bgcua", "version": "1.0.0"]
+                    "serverInfo": ["name": "bgcua", "version": "1.1.0"]
                 ]
             ])
 
@@ -242,10 +293,12 @@ enum MCPServer {
             }
             return encodeJSON(tr)
 
-        case "bgcua_capture":
+        case "bgcua_capture", "bgcua_open", "bgcua_navigate", "bgcua_text", "bgcua_close":
             var merged = args
-            merged["op"] = "capture"
-            let req = decodeArgs(merged, as: ActionRequest.self) ?? ActionRequest(op: "capture")
+            merged["op"] = String(name.dropFirst("bgcua_".count))
+            guard let req = decodeArgs(merged, as: ActionRequest.self) else {
+                return "{\"ok\":false,\"error\":\"Invalid arguments\"}"
+            }
             return encodeJSON(await Executor.runSingle(req, defaultTarget: nil))
 
         case "bgcua_act", "bgcua_wait":
@@ -281,7 +334,7 @@ struct BgCuaApp {
     static func main() async {
         let args = Array(CommandLine.arguments.dropFirst())
         guard let cmd = args.first else {
-            fputs("bgcua: usage: bgcua <mcp | windows | tree | capture | act | wait | batch> [json]\n", stderr)
+            fputs("bgcua: usage: bgcua <mcp | open | navigate | text | close | windows | tree | capture | act | wait | batch> [json]\n", stderr)
             exit(1)
         }
         if cmd == "mcp" {
@@ -296,6 +349,7 @@ struct BgCuaApp {
 
         let toolName: String
         switch cmd {
+        case "open", "navigate", "text", "close": toolName = "bgcua_\(cmd)"
         case "windows": toolName = "bgcua_windows"
         case "tree": toolName = "bgcua_tree"
         case "capture": toolName = "bgcua_capture"

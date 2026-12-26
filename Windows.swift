@@ -79,8 +79,11 @@ enum WindowManager {
     static func resolve(_ sel: WindowSelector) -> WindowInfo? {
         if let wid = sel.wid {
             let all = listWindows(includeEmptyTitles: true)
-            if let exact = all.first(where: { $0.wid == wid }) { return exact }
+            // A window id names one window. If it is gone, say so: falling through would act on some other window.
+            return all.first(where: { $0.wid == wid })
         }
+        // No selector is a mistake in the call, not a request for the largest window on screen
+        if sel.pid == nil, (sel.app ?? "").isEmpty, (sel.titleContains ?? "").isEmpty { return nil }
         var matches = listWindows(appFilter: sel.app, titleFilter: sel.titleContains, pidFilter: sel.pid, includeEmptyTitles: false)
         if matches.isEmpty, sel.titleContains == nil, (sel.app != nil || sel.pid != nil) {
             matches = listWindows(appFilter: sel.app, titleFilter: nil, pidFilter: sel.pid, includeEmptyTitles: true)

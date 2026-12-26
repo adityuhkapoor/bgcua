@@ -12,13 +12,17 @@ Zero-dependency pure Swift macOS CLI and MCP server for parallel background Comp
 | `AXEngine.swift` | Scoped, cached `AXUIElement` + `_AXUIElementGetWindow` | Enables `AXEnhancedUserInterface` and `AXManualAccessibility` per PID with a `1 s` IPC timeout, resolves exact windows by `CGWindowID`, batches attribute reads via `AXUIElementCopyMultipleAttributeValues`, scopes `content` snapshots via BFS to `AXSheet` / `AXWebArea`, and caches up to 12 live handle snapshots in RAM for `<2 ms` lookups. |
 | `BackgroundInput.swift` | Direct AX actions + SkyLight `SLEventPostToPid` | Prefers `AXPress`, `AXSelected` / `AXSelectedRows` (walking up to enclosing `AXRow` / `AXOutlineRow`), and `AXSetValue`. Falls back to PID- and `CGWindowID`-targeted `CGEvent`s (fields `41`, `91`, `92`) routed to the resolved element/XPC extension PID (`AXUIElementGetPid` / `AXUIElementCopyElementAtPosition`) via `SkyLight.framework`'s `SLEventPostToPid` (or `CGEvent.postToPid`), with an off-screen `(-1, -1)` primer click to satisfy Chromium/Electron user-activation checks without cursor warp. |
 | `Capture.swift` | `ScreenCaptureKit` (`SCScreenshotManager`) | Uses `SCContentFilter(desktopIndependentWindow:)` to capture occluded, background, or Incognito windows without raising them, scaled to `maxWidth` (default `1280`) as PNG or JPEG. |
+| `Browser.swift` | Browser windows bgcua owns | Opens a window behind everything, tucked behind the Dock, and loads pages in it. Refuses windows it did not open, and its own while the user is in them. |
+| `Bridge.swift` | BrowserMCP extension calls over stdio MCP | `chrome.windows.create({focused: false})` and `chrome.tabs.update`: the ways to make a window and load a page without the browser becoming the front app. |
+| `Front.swift` | SkyLight `_SLPSGetFrontProcess` | Which app and window the user is in. Works for Electron apps and without a run loop. |
 | `BatchEngine.swift` | Deterministic `100 ms` AX polling + sequential `batch` | `wait_for` and `wait_gone` poll the live AX tree every `100 ms` instead of blind sleeps; `batch` executes multi-step UI sequences in a single call with `stopOnError`. |
-| `MCPServer.swift` | Stdio JSON-RPC 2.0 MCP server + CLI entrypoint | Exposes 6 MCP tools over newline-delimited JSON-RPC (`bgcua mcp`) and identical CLI subcommands. |
+| `MCPServer.swift` | Stdio JSON-RPC 2.0 MCP server + CLI entrypoint | Exposes 10 MCP tools over newline-delimited JSON-RPC (`bgcua mcp`) and identical CLI subcommands. |
 
 ## Requirements
 
 - macOS 14+ (required for `SCScreenshotManager`)
 - Xcode Command Line Tools (`swiftc`)
+- For `open`, `navigate` and `close` only: the BrowserMCP extension (`browsermcp setup`). Everything else has no dependency. Set `BGCUA_BROWSERMCP` if the `browsermcp` command is not on `PATH`.
 
 ## macOS Permissions
 
@@ -63,7 +67,7 @@ If your MCP host does not inherit `~/.local/bin` in `PATH`, pass the absolute pa
 Every MCP tool maps 1:1 to a CLI subcommand accepting a single JSON argument:
 
 ```sh
-bgcua <mcp | windows | tree | capture | act | wait | batch> [json]
+bgcua <mcp | open | navigate | text | close | windows | tree | capture | act | wait | batch> [json]
 ```
 
 ### Window Selector Parameters
@@ -75,9 +79,39 @@ Shared by `tree`, `capture`, `act`, `wait`, and `batch` (as default target):
 - `app` (`string`): Case-insensitive substring match against app name or bundle ID.
 - `titleContains` (`string`): Case-insensitive substring match against window title.
 
-When multiple windows match without `wid`, on-screen windows and larger areas are preferred.
+When multiple windows match without `wid`, on-screen windows and larger areas are preferred. A `wid` that no longer exists, or a call with no selector at all, is an error: bgcua never picks another window instead.
+
+### Working in a browser without interrupting anyone
+
+```sh
+bgcua open '{"url":"https://example.com"}'                 # -> window.wid
+bgcua text '{"wid":1234}'                                  # read it
+bgcua navigate '{"wid":1234,"url":"https://example.org"}'  # same window, next page
+bgcua close '{"wid":1234}'
+```
+
+- The window opens behind every other window in the user's signed-in browser. The front app and the keyboard do not change.
+- Do not use `cmd+n`, the New Window menu item or AppleScript for this. Each makes the browser the front app and moves the keyboard to it. `key` refuses `cmd+n`.
+- The window's bottom edge sits behind the Dock. A window that is wholly covered is no longer drawn, so its screenshot is black and its tree has no page. With the Dock hidden or on a side there is no such strip, and a covered window may read empty.
+- `navigate` and `close` refuse windows bgcua did not open. While the user is in a window bgcua opened, only reading it is allowed.
+
+`tests/focus_probe.swift` prints every change of front app, keyboard window and window order while something runs.
 
 ### Tools
+
+#### `bgcua_open` / `bgcua open`
+- Required: `url`. Optional: `width` (default `1200`), `height` (default `800`), `timeoutMs` (page load, default `15000`). In a `batch`, later steps use the new window.
+
+#### `bgcua_navigate` / `bgcua navigate`
+- Required: `wid`, `url`. Optional: `timeoutMs` (default `15000`).
+
+#### `bgcua_text` / `bgcua text`
+Window content as plain text, one line per block.
+
+- Parameters: window selector, `scope`, `maxChars` (default `20000`; `truncated` says when it was reached).
+
+#### `bgcua_close` / `bgcua close`
+- Required: `wid`.
 
 #### 1. `bgcua_windows` / `bgcua windows`
 List standard macOS windows.
@@ -138,7 +172,7 @@ bgcua wait '{"wid":1234,"op":"wait_for","role":"AXButton","text":"Continue","tim
 #### 6. `bgcua_batch` / `bgcua batch`
 Execute an ordered array of steps in a single call.
 
-- Required: `steps` (`array` of action objects supporting `press`, `select`, `fill`, `click_at`, `key`, `scroll`, `wait_for`, `wait_gone`, `tree`, `capture`, and `sleep` with `ms` clamped to `0..30000`).
+- Required: `steps` (`array` of action objects supporting `open`, `navigate`, `text`, `close`, `press`, `select`, `fill`, `click_at`, `key`, `scroll`, `wait_for`, `wait_gone`, `tree`, `capture`, and `sleep` with `ms` clamped to `0..30000`).
 - Optional: default window selector (`wid`, `pid`, `app`, `titleContains` inherited by steps that omit them), `stopOnError` (`boolean`, default `true`).
 
 ```sh
