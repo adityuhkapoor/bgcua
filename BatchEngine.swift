@@ -2,7 +2,7 @@ import Foundation
 import ApplicationServices
 
 struct ActionRequest: Codable {
-    var op: String // press | select | fill | click_at | key | scroll | wait_for | wait_gone | tree | capture | sleep
+    var op: String // press | select | fill | click_at | key | scroll | wait_for | wait_gone | tree | capture | sleep | open | navigate | text | close
     var wid: UInt32?
     var pid: Int32?
     var app: String?
@@ -31,6 +31,10 @@ struct ActionRequest: Codable {
     var outPath: String?
     var maxWidth: Int?
     var ms: Int?
+    var url: String?
+    var width: Double?
+    var height: Double?
+    var maxChars: Int?
 }
 
 struct ActionOutcome: Codable {
@@ -42,6 +46,9 @@ struct ActionOutcome: Codable {
     var node: NodeInfo?
     var tree: TreeResult?
     var capture: CaptureResult?
+    var window: WindowInfo?
+    var text: String?
+    var truncated: Bool?
 }
 
 enum Executor {
@@ -55,6 +62,15 @@ enum Executor {
             return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "sleep", message: "slept \(dur)ms")
         }
 
+        if req.op == "open" {
+            do {
+                let r = try await Browser.open(url: req.url ?? "", width: req.width, height: req.height, timeoutMs: req.timeoutMs ?? 15_000)
+                return landed(req, r.win, r.loaded, ms)
+            } catch {
+                return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: describe(error))
+            }
+        }
+
         let sel = WindowSelector(
             wid: req.wid ?? defaultTarget?.wid,
             pid: req.pid ?? defaultTarget?.pid,
@@ -65,6 +81,9 @@ enum Executor {
             return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: "Window not found for selector")
         }
         let scope = req.scope ?? "content"
+        if !readOnlyOps.contains(req.op), let why = Browser.blocked(win) {
+            return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: why)
+        }
 
         switch req.op {
         case "tree":
@@ -77,6 +96,24 @@ enum Executor {
                 return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "ax", tree: tr)
             }
             return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: "Failed to read AX tree for wid \(win.wid)")
+
+        case "text":
+            guard let r = AXEngine.shared.readText(win: win, scope: scope, maxChars: max(1, req.maxChars ?? 20_000)) else {
+                return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: "Failed to read text for wid \(win.wid)")
+            }
+            return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "ax", text: r.text, truncated: r.truncated)
+
+        case "navigate", "close":
+            do {
+                if req.op == "close" {
+                    try Browser.close(win)
+                    return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "extension")
+                }
+                let done = try Browser.navigate(win, url: req.url ?? "", timeoutMs: req.timeoutMs ?? 15_000)
+                return landed(req, win, done, ms)
+            } catch {
+                return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: describe(error))
+            }
 
         case "capture":
             let out = req.outPath ?? "/tmp/bgcua-\(win.wid)-\(Int(Date().timeIntervalSince1970 * 1000)).png"
@@ -219,6 +256,11 @@ enum Executor {
             guard let k = req.key else {
                 return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: "key required")
             }
+            let mods = Set((req.modifiers ?? []).map { $0.lowercased() })
+            if !mods.isDisjoint(with: ["cmd", "command", "meta"]), k.lowercased() == "n" {
+                return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(),
+                                     message: "cmd+n puts a new window in front of the user and takes their keyboard. Use op=open for a browser window")
+            }
             let ok = BackgroundInput.pressKey(pid: win.pid, wid: win.wid, key: k, modifiers: req.modifiers ?? [])
             return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_key")
 
@@ -227,11 +269,23 @@ enum Executor {
         }
     }
 
+    private static let readOnlyOps: Set<String> = ["tree", "capture", "text", "wait_for", "wait_gone"]
+
+    private static func describe(_ e: Error) -> String { (e as? Browser.Failure)?.message ?? e.localizedDescription }
+
+    private static func landed(_ req: ActionRequest, _ win: WindowInfo, _ done: Bool, _ ms: () -> Double) -> ActionOutcome {
+        let now = WindowManager.resolve(WindowSelector(wid: win.wid)) ?? win
+        return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "extension",
+                             message: done ? nil : "still loading", window: now)
+    }
+
     static func runBatch(_ steps: [ActionRequest], defaultTarget: WindowSelector?, stopOnError: Bool = true) async -> [ActionOutcome] {
         var out: [ActionOutcome] = []
+        var defaultTarget = defaultTarget
         for step in steps {
             let r = await runSingle(step, defaultTarget: defaultTarget)
             out.append(r)
+            if step.op == "open", let w = r.window { defaultTarget = WindowSelector(wid: w.wid) } // later steps use the new window
             if stopOnError && !r.ok { break }
         }
         return out
