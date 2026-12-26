@@ -124,7 +124,8 @@ final class AXEngine {
         guard let axWin = findAXWindow(win: win) else { return nil }
         let root = (scope == "window") ? axWin : findContentRoot(window: axWin)
         let inline: Set<String> = ["AXStaticText", "AXLink", "AXButton", "AXImage"]
-        let attrs = [kAXRoleAttribute as String, kAXValueAttribute as String, kAXChildrenAttribute as String]
+        let leafLabelRoles: Set<String> = ["AXButton", "AXLink", "AXMenuItem", "AXCheckBox", "AXRadioButton", "AXHeading"]
+        let attrs = [kAXRoleAttribute as String, kAXValueAttribute as String, kAXTitleAttribute as String, kAXChildrenAttribute as String]
         var lines: [String] = []
         var line = "", count = 0, walked = 0, truncated = false
 
@@ -143,18 +144,54 @@ final class AXEngine {
             let role = (a[kAXRoleAttribute as String] as? String) ?? ""
             if skipSubtreeRoles.contains(role) { return }
             if role == "AXStaticText" {
-                line += " " + (extractValueString(a[kAXValueAttribute as String]) ?? "")
+                let s = extractValueString(a[kAXValueAttribute as String]) ?? (a[kAXTitleAttribute as String] as? String) ?? ""
+                line += " " + s
                 return
             }
             let block = !inline.contains(role)
             if block { flush() }
-            for c in (a[kAXChildrenAttribute as String] as? [AXUIElement]) ?? [] { walk(c, depth + 1) }
+            let beforeLines = lines.count
+            let beforeLineLen = line.count
+            let children = (a[kAXChildrenAttribute as String] as? [AXUIElement]) ?? []
+            for c in children { walk(c, depth + 1) }
+            // Leaf interactive controls (e.g. ARIA buttons/links whose text lives only on AXTitle)
+            if lines.count == beforeLines && line.count == beforeLineLen && leafLabelRoles.contains(role) {
+                if let t = trimStr(a[kAXTitleAttribute as String] as? String) {
+                    line += " " + t
+                }
+            }
             if block { flush() }
         }
         walk(root, 0)
         flush()
         let text = lines.joined(separator: "\n")
         return (String(text.prefix(maxChars)), truncated || text.count > maxChars)
+    }
+
+    /// Screen rect of the window's AXWebArea in macOS logical points (1:1 with CDP viewport DIP coordinates), or nil for non-web windows.
+    func webAreaRect(win: WindowInfo) -> RectInfo? {
+        guard let axWin = findAXWindow(win: win) else { return nil }
+        guard let webArea = findWebArea(window: axWin) else { return nil }
+        return copyRect(webArea)
+    }
+
+    private func findWebArea(window: AXUIElement) -> AXUIElement? {
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var visited = 0
+        while !queue.isEmpty && visited < 120 {
+            let (el, depth) = queue.removeFirst()
+            visited += 1
+            let role = copyString(el, kAXRoleAttribute) ?? ""
+            if role == "AXWebArea" { return el }
+            if depth < 8 {
+                for child in copyChildren(el) {
+                    let cRole = copyString(child, kAXRoleAttribute) ?? ""
+                    if cRole == "AXToolbar" || cRole == "AXTabGroup" { continue }
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return nil
     }
 
     private func findContentRoot(window: AXUIElement) -> AXUIElement {
@@ -382,7 +419,12 @@ final class AXEngine {
             }
             if ok, let tl = textLow, !tl.isEmpty {
                 let hay = "\(title ?? "") \(desc ?? "") \(val ?? "")".lowercased()
-                if !hay.contains(tl) { ok = false }
+                if !hay.contains(tl) {
+                    let parts = tl.split(separator: "|").map { String($0) }.filter { !$0.isEmpty }
+                    if parts.count <= 1 || !parts.contains(where: { hay.contains($0) }) {
+                        ok = false
+                    }
+                }
             }
 
             if ok {

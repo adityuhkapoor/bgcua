@@ -103,7 +103,7 @@ enum MCPServer {
         ],
         [
             "name": "bgcua_act",
-            "description": "Perform one background UI action (press, select, fill, click_at, key, scroll) without moving the cursor or stealing window focus. Prefers direct AXPress/AXSelected/AXSetValue (~2ms) with automatic PID-targeted CGEvent fallback (including hosted XPC element PID resolution).",
+            "description": "Perform one background UI action (press, select, fill, click_at, key, scroll) without moving the cursor or stealing window focus. Prefers direct AXPress/AXSelected (~2ms) with trusted CDP input routing for bridged browser windows (immune to occluded same-PID windows and React/MUI controlled inputs/menus) and PID-targeted CGEvent fallback for native apps.",
             "inputSchema": [
                 "type": "object",
                 "required": ["op"],
@@ -117,7 +117,7 @@ enum MCPServer {
                     "snapshotId": ["type": "string"],
                     "id": ["type": "string", "description": "Element ID from bgcua_tree (e.g. e12)"],
                     "role": ["type": "string"],
-                    "text": ["type": "string", "description": "Case-insensitive text match if id omitted"],
+                    "text": ["type": "string", "description": "Case-insensitive text match if id omitted (supports pipe-separated alternatives like 'Saved|Updated')"],
                     "exactText": ["type": "string"],
                     "nth": ["type": "integer"],
                     "value": ["type": "string"],
@@ -148,7 +148,7 @@ enum MCPServer {
                     "titleContains": ["type": "string"],
                     "scope": ["type": "string", "enum": ["content", "window"]],
                     "role": ["type": "string"],
-                    "text": ["type": "string"],
+                    "text": ["type": "string", "description": "Case-insensitive match (supports pipe-separated alternatives like 'Saved|Updated')"],
                     "exactText": ["type": "string"],
                     "timeoutMs": ["type": "integer", "description": "Default 6000"]
                 ]

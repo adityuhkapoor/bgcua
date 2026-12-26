@@ -13,7 +13,7 @@ Zero-dependency pure Swift macOS CLI and MCP server for parallel background Comp
 | `BackgroundInput.swift` | Direct AX actions + SkyLight `SLEventPostToPid` | Prefers `AXPress`, `AXSelected` / `AXSelectedRows` (walking up to enclosing `AXRow` / `AXOutlineRow`), and `AXSetValue`. Falls back to PID- and `CGWindowID`-targeted `CGEvent`s (fields `41`, `91`, `92`) routed to the resolved element/XPC extension PID (`AXUIElementGetPid` / `AXUIElementCopyElementAtPosition`) via `SkyLight.framework`'s `SLEventPostToPid` (or `CGEvent.postToPid`), with an off-screen `(-1, -1)` primer click to satisfy Chromium/Electron user-activation checks without cursor warp. |
 | `Capture.swift` | `ScreenCaptureKit` (`SCScreenshotManager`) | Uses `SCContentFilter(desktopIndependentWindow:)` to capture occluded, background, or Incognito windows without raising them, scaled to `maxWidth` (default `1280`) as PNG or JPEG. |
 | `Browser.swift` | Browser windows bgcua owns | Opens a window behind everything, tucked behind the Dock, and loads pages in it. Refuses windows it did not open, and its own while the user is in them. |
-| `Bridge.swift` | BrowserMCP extension calls over stdio MCP | `chrome.windows.create({focused: false})` and `chrome.tabs.update`: the ways to make a window and load a page without the browser becoming the front app. |
+| `Bridge.swift` | BrowserMCP extension + CDP calls over stdio MCP | `chrome.windows.create({focused: false})`, `chrome.tabs.update`, and zoom-normalized CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent` / `Input.insertText` routed straight to the target tab (immune to occluded same-PID browser windows and React/MUI controlled inputs/menus). |
 | `Front.swift` | SkyLight `_SLPSGetFrontProcess` | Which app and window the user is in. Works for Electron apps and without a run loop. |
 | `BatchEngine.swift` | Deterministic `100 ms` AX polling + sequential `batch` | `wait_for` and `wait_gone` poll the live AX tree every `100 ms` instead of blind sleeps; `batch` executes multi-step UI sequences in a single call with `stopOnError`. |
 | `MCPServer.swift` | Stdio JSON-RPC 2.0 MCP server + CLI entrypoint | Exposes 10 MCP tools over newline-delimited JSON-RPC (`bgcua mcp`) and identical CLI subcommands. |
@@ -145,9 +145,9 @@ Perform a single background UI action.
 
 - Required: `op` — `"press"` | `"select"` | `"fill"` | `"click_at"` | `"key"` | `"scroll"`.
 - Target resolution (`press`, `select`, `fill`): cached `id` (+ optional `snapshotId`) or live query (`scope`, `role`, `text`, `exactText`, `nth`).
-- `press` options: `delivery` (`"auto"` default | `"ax"` | `"event"`), `right` (`boolean`), `doubleClick` (`boolean`).
+- `press` options: `delivery` (`"auto"` default | `"ax"` | `"event"`), `right` (`boolean`), `doubleClick` (`boolean`). For bridged Chromium windows, `delivery: "event"`, `AXPress` failures, and web roles where `AXPress` silently no-ops (`AXMenuItem`, `AXRow`, `AXOutlineRow`, `AXCell`) route through trusted CDP clicks normalized by page zoom.
 - `select` options: `selected` (`boolean`, default `true`), `delivery` (`"auto"` default | `"ax"` | `"event"`). Sets `AXSelected` (or parent `AXSelectedRows`), automatically walking up to 6 ancestor hops to find an enclosing `AXRow` / `AXOutlineRow` when targeting child text inside a native table or outline.
-- `fill` options: `value` (`string`). Tries `AXSetValue`, then falls back to `AXFocused` + `Cmd+A` + PID-targeted Unicode typing.
+- `fill` options: `value` (`string`), `delivery` (`"auto"` default | `"ax"` | `"event"`). For bridged browser windows (`delivery != "ax"`), focuses the target via CDP, clears existing text, and inserts `value` via `Input.insertText` so React/MUI controlled inputs always fire trusted `input` events; falls back to `AXSetValue` and `AXFocused` + `Cmd+A` + PID-targeted typing for native apps.
 - `click_at` options: window-relative `x`, `y` (`number`), `right` (`boolean`), `doubleClick` (`boolean`). Automatically resolves hosted XPC extension PIDs at `(x, y)` via `AXUIElementCopyElementAtPosition`.
 - `scroll` options: optional window-relative `x`, `y` (defaults to window center), `deltaY` (`integer`, default `-240`), `deltaX` (`integer`, default `0`).
 - `key` options: `key` (`"enter"`, `"return"`, `"tab"`, `"space"`, `"delete"`, `"backspace"`, `"escape"`, `"esc"`, `"left"`, `"right"`, `"up"`, `"down"`, `"home"`, `"end"`, `"pageup"`, `"pagedown"`, `"a"`–`"z"`), `modifiers` (`["cmd"|"command"|"meta", "shift", "alt"|"option", "ctrl"|"control"]`).
@@ -163,7 +163,7 @@ bgcua act '{"wid":1234,"op":"key","key":"enter"}'
 Poll the live AX tree every `100 ms` until a matching element appears or disappears.
 
 - Required: `op` — `"wait_for"` | `"wait_gone"`.
-- Parameters: window selector, `scope`, `role`, `text`, `exactText`, `nth`, `timeoutMs` (`integer`, default `6000`).
+- Parameters: window selector, `scope`, `role`, `text` (supports pipe-separated alternatives like `"Saved|Updated"`), `exactText`, `nth`, `timeoutMs` (`integer`, default `6000`).
 
 ```sh
 bgcua wait '{"wid":1234,"op":"wait_for","role":"AXButton","text":"Continue","timeoutMs":5000}'
