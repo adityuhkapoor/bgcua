@@ -159,7 +159,8 @@ enum Executor {
                 return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: "Element not found")
             }
             let mode = req.delivery ?? "auto"
-            if mode == "auto" || mode == "ax" {
+            let preferCdp = (mode == "event") || (mode == "auto" && webRolePrefersCDP(t.info.role))
+            if mode == "ax" || (mode == "auto" && !preferCdp) {
                 let res = AXEngine.shared.performAXPress(t.el)
                 if res.ok {
                     return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "ax:\(res.actionUsed ?? "AXPress")", node: t.info)
@@ -168,13 +169,30 @@ enum Executor {
                     return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: "AXPress failed (code \(res.error))", node: t.info)
                 }
             }
-            // Background PID-targeted coordinate click fallback (resolves hosted XPC element PID when present)
+            // Browser CDP dispatch (immune to occluded same-PID windows and React/MUI AXPress no-ops)
             if let r = AXEngine.shared.copyRect(t.el) ?? t.info.rect {
                 let cx = r.x + r.w / 2.0
                 let cy = r.y + r.h / 2.0
+                if let vp = viewportPoint(win: win, gx: cx, gy: cy) {
+                    if (try? Bridge.click(window: vp.browserId, x: vp.vx, y: vp.vy, right: req.right ?? false, doubleClick: req.doubleClick ?? false)) != nil {
+                        return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "cdp_click(\(Int(vp.vx)),\(Int(vp.vy)),win=\(vp.browserId))", node: t.info)
+                    }
+                }
+                if preferCdp && mode == "auto" {
+                    let res = AXEngine.shared.performAXPress(t.el)
+                    if res.ok {
+                        return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "ax:\(res.actionUsed ?? "AXPress")", node: t.info)
+                    }
+                }
                 let targetPid = AXEngine.shared.elementPid(t.el) ?? win.pid
                 let ok = BackgroundInput.clickAt(pid: targetPid, wid: win.wid, x: cx, y: cy, right: req.right ?? false, doubleClick: req.doubleClick ?? false)
                 return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_click(\(Int(cx)),\(Int(cy)),pid=\(targetPid))", node: t.info)
+            }
+            if preferCdp && mode == "auto" {
+                let res = AXEngine.shared.performAXPress(t.el)
+                if res.ok {
+                    return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "ax:\(res.actionUsed ?? "AXPress")", node: t.info)
+                }
             }
             return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: "AXPress failed and element has no rect", node: t.info)
 
@@ -205,6 +223,11 @@ enum Executor {
             if let r = AXEngine.shared.copyRect(t.el) ?? t.info.rect {
                 let cx = r.x + r.w / 2.0
                 let cy = r.y + r.h / 2.0
+                if let vp = viewportPoint(win: win, gx: cx, gy: cy) {
+                    if (try? Bridge.click(window: vp.browserId, x: vp.vx, y: vp.vy)) != nil {
+                        return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "cdp_click(\(Int(vp.vx)),\(Int(vp.vy)),win=\(vp.browserId))", node: t.info)
+                    }
+                }
                 let targetPid = AXEngine.shared.elementPid(t.el) ?? win.pid
                 let ok = BackgroundInput.clickAt(pid: targetPid, wid: win.wid, x: cx, y: cy)
                 return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_click(\(Int(cx)),\(Int(cy)),pid=\(targetPid))", node: t.info)
@@ -225,6 +248,14 @@ enum Executor {
             guard let t = target else {
                 return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(), message: "Element not found for fill")
             }
+            let mode = req.delivery ?? "auto"
+            // In web pages, CDP focus + select-all + Input.insertText fires trusted input/change events so React/MUI controlled inputs always update
+            if mode != "ax", let r = AXEngine.shared.copyRect(t.el) ?? t.info.rect,
+               let vp = viewportPoint(win: win, gx: r.x + r.w / 2.0, gy: r.y + r.h / 2.0) {
+                if (try? Bridge.fill(window: vp.browserId, x: vp.vx, y: vp.vy, value: val)) != nil {
+                    return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "cdp_fill(\(Int(vp.vx)),\(Int(vp.vy)),win=\(vp.browserId))", node: t.info)
+                }
+            }
             let setRes = AXEngine.shared.performAXSetValue(t.el, value: val)
             if setRes.ok {
                 return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "ax:AXSetValue", node: t.info)
@@ -241,6 +272,11 @@ enum Executor {
             }
             let gx = win.x + rx
             let gy = win.y + ry
+            if req.delivery != "ax", let vp = viewportPoint(win: win, gx: gx, gy: gy) {
+                if (try? Bridge.click(window: vp.browserId, x: vp.vx, y: vp.vy, right: req.right ?? false, doubleClick: req.doubleClick ?? false)) != nil {
+                    return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "cdp_click(\(Int(vp.vx)),\(Int(vp.vy)),win=\(vp.browserId))")
+                }
+            }
             let targetPid = AXEngine.shared.pidAtPoint(win: win, x: gx, y: gy)
             let ok = BackgroundInput.clickAt(pid: targetPid, wid: win.wid, x: gx, y: gy, right: req.right ?? false, doubleClick: req.doubleClick ?? false)
             return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_click(\(Int(gx)),\(Int(gy)),pid=\(targetPid))")
@@ -248,8 +284,15 @@ enum Executor {
         case "scroll":
             let gx = win.x + (req.x ?? (win.w / 2.0))
             let gy = win.y + (req.y ?? (win.h / 2.0))
+            let dy = req.deltaY ?? -240
+            let dx = req.deltaX ?? 0
+            if req.delivery != "ax", let vp = viewportPoint(win: win, gx: gx, gy: gy) {
+                if (try? Bridge.scroll(window: vp.browserId, x: vp.vx, y: vp.vy, deltaX: dx, deltaY: dy)) != nil {
+                    return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "cdp_scroll(\(Int(vp.vx)),\(Int(vp.vy)),win=\(vp.browserId))")
+                }
+            }
             let targetPid = AXEngine.shared.pidAtPoint(win: win, x: gx, y: gy)
-            let ok = BackgroundInput.scrollAt(pid: targetPid, wid: win.wid, x: gx, y: gy, deltaY: req.deltaY ?? -240, deltaX: req.deltaX ?? 0)
+            let ok = BackgroundInput.scrollAt(pid: targetPid, wid: win.wid, x: gx, y: gy, deltaY: dy, deltaX: dx)
             return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_scroll(pid=\(targetPid))")
 
         case "key":
@@ -261,6 +304,11 @@ enum Executor {
                 return ActionOutcome(op: req.op, ok: false, elapsedMs: ms(),
                                      message: "cmd+n puts a new window in front of the user and takes their keyboard. Use op=open for a browser window")
             }
+            if req.delivery != "ax", let browserId = Browser.resolveBrowserId(win) {
+                if (try? Bridge.key(window: browserId, key: k, modifiers: req.modifiers ?? [])) != nil {
+                    return ActionOutcome(op: req.op, ok: true, elapsedMs: ms(), method: "cdp_key(win=\(browserId))")
+                }
+            }
             let ok = BackgroundInput.pressKey(pid: win.pid, wid: win.wid, key: k, modifiers: req.modifiers ?? [])
             return ActionOutcome(op: req.op, ok: ok, elapsedMs: ms(), method: "cg_pid_key")
 
@@ -270,6 +318,21 @@ enum Executor {
     }
 
     private static let readOnlyOps: Set<String> = ["tree", "capture", "text", "wait_for", "wait_gone"]
+
+    /// Web roles where Chromium AXPress commonly returns success without firing React/MUI/ARIA click handlers.
+    private static func webRolePrefersCDP(_ role: String) -> Bool {
+        role == "AXMenuItem" || role == "AXRow" || role == "AXOutlineRow" || role == "AXCell"
+    }
+
+    /// Maps a global screen point into CDP viewport coordinates for a bridged browser window, or nil if outside AXWebArea / not bridged.
+    private static func viewportPoint(win: WindowInfo, gx: Double, gy: Double) -> (browserId: Int, vx: Double, vy: Double)? {
+        guard let browserId = Browser.resolveBrowserId(win),
+              let web = AXEngine.shared.webAreaRect(win: win) else { return nil }
+        let vx = gx - web.x
+        let vy = gy - web.y
+        guard vx >= 0 && vx <= web.w && vy >= 0 && vy <= web.h else { return nil }
+        return (browserId, vx, vy)
+    }
 
     private static func describe(_ e: Error) -> String { (e as? Browser.Failure)?.message ?? e.localizedDescription }
 

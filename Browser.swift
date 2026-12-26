@@ -25,6 +25,24 @@ enum Browser {
         return o
     }
 
+    /// Chrome window id for a window opened by bgcua_open, or nil.
+    static func ownedBrowserId(_ win: WindowInfo) -> Int? {
+        owned(win)?.browserId
+    }
+
+    /// True for Chromium-family browsers that can host the BrowserMCP extension.
+    static func isChromium(_ win: WindowInfo) -> Bool {
+        let b = win.bundleId.lowercased()
+        return b.contains("chrome") || b.contains("chromium") || b.contains("brave") || b.contains("arc") || b.contains("edge")
+    }
+
+    /// Resolves the browser window id for CDP input routing: exact owned id first, else a unique bounds+title match.
+    static func resolveBrowserId(_ win: WindowInfo) -> Int? {
+        if let id = ownedBrowserId(win) { return id }
+        guard isChromium(win) else { return nil }
+        return try? Bridge.findWindow(bounds: CGRect(x: win.x, y: win.y, width: win.w, height: win.h), title: win.title)
+    }
+
     /// Why an op must not touch this window now, or nil. The person at the Mac can move into a window bgcua opened;
     /// while it is the one in front of them, it is theirs.
     static func blocked(_ win: WindowInfo) -> String? {
