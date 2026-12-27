@@ -36,13 +36,75 @@ priv fn viewport_point(
     gy: f64,
 ) -> Option<ViewportTarget> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
     let .Some(browser_id) = bgcua.browser.resolve_browser_id(mut state, win) else { return .None }
-    let .Some(web) = bgcua.macos.web_area_rect(win) else { return .None }
+    let web_opt = match bgcua.macos.web_area_rect(win) {
+        .Some(w) => Option.Some(w),
+        .None => bgcua.bridge.viewport_rect(mut state, browser_id, win),
+    }
+    let .Some(web) = web_opt else { return .None }
     let vx = gx - web.x
     let vy = gy - web.y
     if vx >= 0.0 && vx <= web.w && vy >= 0.0 && vy <= web.h {
         .Some(ViewportTarget { browser_id, vx, vy })
     } else {
         .None
+    }
+}
+
+/// Returns the Chromium browser window id when a bridged browser window is occluded
+/// (macOS dropped AXWebArea or emptied its children) so content reads, screenshots,
+/// and actions can seamlessly fall back to CDP without stealing focus.
+pub fn occluded_browser_id(
+    mut state: bgcua.types.BridgeState,
+    win: bgcua.types.WindowInfo,
+    scope: str,
+) -> Option<i64> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+    if scope != "content" { return .None }
+    if !bgcua.browser.is_chromium(win) { return .None }
+    if bgcua.macos.web_area_populated(win) { return .None }
+    bgcua.browser.resolve_browser_id(mut state, win)
+}
+
+priv fn cdp_target_for_req(
+    mut state: bgcua.types.BridgeState,
+    win: bgcua.types.WindowInfo,
+    scope: str,
+    req: bgcua.types.ActionRequest,
+) -> Option<(i64, bgcua.bridge.CdpLiveHit)> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+    if req.id is .Some(nid) {
+        let want_cdp_snap = match req.snapshot_id {
+            .Some(sid) => sid.starts_with("cdp_"),
+            .None => false,
+        }
+        if want_cdp_snap {
+            if bgcua.bridge.lookup_cached_node(state, req.snapshot_id, nid) is .Some(cached) {
+                return .Some((cached.browser_id, bgcua.bridge.CdpLiveHit {
+                    vx: cached.vx, vy: cached.vy, info_json: cached.info_json,
+                }))
+            }
+            return .None
+        }
+        if occluded_browser_id(mut state, win, scope).is_some() {
+            if bgcua.bridge.lookup_cached_node(state, req.snapshot_id, nid) is .Some(cached) {
+                return .Some((cached.browser_id, bgcua.bridge.CdpLiveHit {
+                    vx: cached.vx, vy: cached.vy, info_json: cached.info_json,
+                }))
+            }
+        }
+        return .None
+    }
+    let .Some(bid) = occluded_browser_id(mut state, win, scope) else { return .None }
+    let role = req.role ?? ""
+    let text = req.text ?? ""
+    let exact = req.exact_text ?? ""
+    let nth = req.nth ?? 0i32
+    let hit_opt: Option<bgcua.bridge.CdpLiveHit> = try {
+        bgcua.bridge.find_live(mut state, bid, win, role, text, exact, nth, true)?
+    } catch {
+        bgcua.bridge.BridgeError { .. } => Option.None
+    }
+    match hit_opt {
+        .Some(hit) => .Some((bid, hit)),
+        .None => .None,
     }
 }
 
@@ -179,9 +241,33 @@ pub fn run_single(
 
     match req.op {
         "tree" => {
-            let io_flag: i32 = if (req.interactive_only ?? false) { 1i32 } else { 0i32 }
+            let io_bool = req.interactive_only ?? false
+            let filter_str = req.filter ?? ""
+            if occluded_browser_id(mut state, win, scope) is .Some(bid) {
+                let cdp_tree_opt: Option<str> = try {
+                    Option.Some(bgcua.bridge.snapshot_tree(mut state, bid, win, io_bool, filter_str, 400i32)?)
+                } catch {
+                    bgcua.bridge.BridgeError { .. } => Option.None
+                }
+                if cdp_tree_opt is .Some(tree_json) {
+                    return bgcua.types.ActionOutcome {
+                        op: req.op.clone(),
+                        ok: true,
+                        elapsed_ms: elapsed_ms(timer),
+                        method: .Some("cdp"),
+                        message: .None,
+                        node_json: .None,
+                        tree_json: .Some(tree_json),
+                        capture_json: .None,
+                        window: .None,
+                        text: .None,
+                        truncated: .None,
+                    }
+                }
+            }
+            let io_flag: i32 = if io_bool { 1i32 } else { 0i32 }
             let raw = bgcua.macos.take_buf(bgcua.macos.MacSys.ax_tree(
-                win.wid, win.pid, win.title, scope, io_flag, req.filter ?? "", 28i32, 400i32,
+                win.wid, win.pid, win.title, scope, io_flag, filter_str, 28i32, 400i32,
             ))
             match raw {
                 .Some(tree_json) => bgcua.types.ActionOutcome {
@@ -203,6 +289,28 @@ pub fn run_single(
 
         "text" => {
             let mc = std.num.max(1i32, req.max_chars ?? 20000i32)
+            if occluded_browser_id(mut state, win, scope) is .Some(bid) {
+                let cdp_txt_opt: Option<bgcua.bridge.CdpTextResult> = try {
+                    Option.Some(bgcua.bridge.read_text(mut state, bid, mc)?)
+                } catch {
+                    bgcua.bridge.BridgeError { .. } => Option.None
+                }
+                if cdp_txt_opt is .Some(res) {
+                    return bgcua.types.ActionOutcome {
+                        op: req.op.clone(),
+                        ok: true,
+                        elapsed_ms: elapsed_ms(timer),
+                        method: .Some("cdp"),
+                        message: .None,
+                        node_json: .None,
+                        tree_json: .None,
+                        capture_json: .None,
+                        window: .None,
+                        text: .Some(res.text),
+                        truncated: .Some(res.truncated),
+                    }
+                }
+            }
             let raw_opt = bgcua.macos.take_buf(bgcua.macos.MacSys.ax_read_text(
                 win.wid, win.pid, win.title, scope, mc,
             ))
@@ -257,39 +365,87 @@ pub fn run_single(
             let now_ms = std.time.wall_ns() / 1000000i64
             let out_path = req.out_path ?? "/tmp/bgcua-${win.wid}-$now_ms.png"
             let max_w = req.max_width ?? 1280i32
-            let raw_opt = bgcua.macos.take_buf(bgcua.macos.MacSys.capture(win.wid, out_path, max_w))
-            let .Some(raw) = raw_opt else {
-                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Capture failed")
-            }
-            let parsed = try {
-                std.json.Value.parse(raw)?
-            } catch {
-                std.json.Bad { .. } => {
-                    return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Capture returned invalid JSON")
+            // Occluded Chromium windows stop compositing on macOS (ScreenCaptureKit returns a black viewport);
+            // capture the live page directly via CDP Page.captureScreenshot instead.
+            if occluded_browser_id(mut state, win, "content") is .Some(bid) {
+                let cdp_cap_opt: Option<bgcua.bridge.CdpCaptureResult> = try {
+                    Option.Some(bgcua.bridge.capture_screenshot(mut state, bid, out_path, max_w)?)
+                } catch {
+                    bgcua.bridge.BridgeError { .. } => Option.None
+                }
+                if cdp_cap_opt is .Some(c) {
+                    let cap_json = "{\"path\":${std.json.encode(c.path)},\"wid\":${win.wid},\"width\":${c.width},\"height\":${c.height},\"elapsedMs\":${std.json.encode(c.elapsed_ms)}}"
+                    return bgcua.types.ActionOutcome {
+                        op: req.op.clone(),
+                        ok: true,
+                        elapsed_ms: elapsed_ms(timer),
+                        method: .Some("cdp_screenshot"),
+                        message: .None,
+                        node_json: .None,
+                        tree_json: .None,
+                        capture_json: .Some(cap_json),
+                        window: .None,
+                        text: .None,
+                        truncated: .None,
+                    }
                 }
             }
-            if !(bgcua.types.jbool(parsed, "ok") ?? false) {
-                let err_msg = bgcua.types.jstr(parsed, "error") ?? "Capture failed"
-                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err_msg)
+            let raw_opt = bgcua.macos.take_buf(bgcua.macos.MacSys.capture(win.wid, out_path, max_w))
+            if raw_opt is .Some(raw) {
+                let parsed_opt: Option<std.json.Value> = try {
+                    Option.Some(std.json.Value.parse(raw)?)
+                } catch {
+                    std.json.Bad { .. } => Option.None
+                }
+                if parsed_opt is .Some(parsed) {
+                    if bgcua.types.jbool(parsed, "ok") ?? false {
+                        let cap_path = bgcua.types.jstr(parsed, "path") ?? out_path
+                        let cap_w = bgcua.types.ji64(parsed, "width") ?? 0i64
+                        let cap_h = bgcua.types.ji64(parsed, "height") ?? 0i64
+                        let cap_el = bgcua.types.jf64(parsed, "elapsedMs") ?? 0.0
+                        let cap_json = "{\"path\":${std.json.encode(cap_path)},\"wid\":${win.wid},\"width\":$cap_w,\"height\":$cap_h,\"elapsedMs\":${std.json.encode(cap_el)}}"
+                        return bgcua.types.ActionOutcome {
+                            op: req.op.clone(),
+                            ok: true,
+                            elapsed_ms: elapsed_ms(timer),
+                            method: .Some("screencapturekit"),
+                            message: .None,
+                            node_json: .None,
+                            tree_json: .None,
+                            capture_json: .Some(cap_json),
+                            window: .None,
+                            text: .None,
+                            truncated: .None,
+                        }
+                    }
+                    let err_msg = bgcua.types.jstr(parsed, "error") ?? "Capture failed"
+                    if bgcua.browser.resolve_browser_id(mut state, win) is .Some(bid) {
+                        let cdp_cap_opt: Option<bgcua.bridge.CdpCaptureResult> = try {
+                            Option.Some(bgcua.bridge.capture_screenshot(mut state, bid, out_path, max_w)?)
+                        } catch {
+                            bgcua.bridge.BridgeError { .. } => Option.None
+                        }
+                        if cdp_cap_opt is .Some(c) {
+                            let cap_json = "{\"path\":${std.json.encode(c.path)},\"wid\":${win.wid},\"width\":${c.width},\"height\":${c.height},\"elapsedMs\":${std.json.encode(c.elapsed_ms)}}"
+                            return bgcua.types.ActionOutcome {
+                                op: req.op.clone(),
+                                ok: true,
+                                elapsed_ms: elapsed_ms(timer),
+                                method: .Some("cdp_screenshot"),
+                                message: .None,
+                                node_json: .None,
+                                tree_json: .None,
+                                capture_json: .Some(cap_json),
+                                window: .None,
+                                text: .None,
+                                truncated: .None,
+                            }
+                        }
+                    }
+                    return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err_msg)
+                }
             }
-            let cap_path = bgcua.types.jstr(parsed, "path") ?? out_path
-            let cap_w = bgcua.types.ji64(parsed, "width") ?? 0i64
-            let cap_h = bgcua.types.ji64(parsed, "height") ?? 0i64
-            let cap_el = bgcua.types.jf64(parsed, "elapsedMs") ?? 0.0
-            let cap_json = "{\"path\":${std.json.encode(cap_path)},\"wid\":${win.wid},\"width\":$cap_w,\"height\":$cap_h,\"elapsedMs\":${std.json.encode(cap_el)}}"
-            bgcua.types.ActionOutcome {
-                op: req.op.clone(),
-                ok: true,
-                elapsed_ms: elapsed_ms(timer),
-                method: .Some("screencapturekit"),
-                message: .None,
-                node_json: .None,
-                tree_json: .None,
-                capture_json: .Some(cap_json),
-                window: .None,
-                text: .None,
-                truncated: .None,
-            }
+            bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Capture failed")
         }
 
         "wait_for" | "wait_gone" => {
@@ -299,43 +455,88 @@ pub fn run_single(
             let text = req.text ?? ""
             let exact = req.exact_text ?? ""
             let nth = req.nth ?? 0i32
+            let use_cdp_bid = occluded_browser_id(mut state, win, scope)
             while true {
-                let hit_opt = bgcua.macos.parse_ax_hit(bgcua.macos.take_buf(bgcua.macos.MacSys.ax_find_live(
-                    win.wid, win.pid, win.title, scope, role, text, exact, nth,
-                )))
-                match hit_opt {
-                    .Some(hit) => {
-                        bgcua.macos.MacSys.ax_release(hit.handle)
-                        if want_present {
-                            return bgcua.types.ActionOutcome {
-                                op: req.op.clone(),
-                                ok: true,
-                                elapsed_ms: elapsed_ms(timer),
-                                method: .Some("ax_poll"),
-                                message: .None,
-                                node_json: .Some(hit.info_json),
-                                tree_json: .None,
-                                capture_json: .None,
-                                window: .None,
-                                text: .None,
-                                truncated: .None,
+                if use_cdp_bid is .Some(bid) {
+                    let hit_opt: Option<bgcua.bridge.CdpLiveHit> = try {
+                        bgcua.bridge.find_live(mut state, bid, win, role, text, exact, nth, false)?
+                    } catch {
+                        bgcua.bridge.BridgeError { .. } => Option.None
+                    }
+                    match hit_opt {
+                        .Some(hit) => {
+                            if want_present {
+                                return bgcua.types.ActionOutcome {
+                                    op: req.op.clone(),
+                                    ok: true,
+                                    elapsed_ms: elapsed_ms(timer),
+                                    method: .Some("cdp_poll"),
+                                    message: .None,
+                                    node_json: .Some(hit.info_json),
+                                    tree_json: .None,
+                                    capture_json: .None,
+                                    window: .None,
+                                    text: .None,
+                                    truncated: .None,
+                                }
+                            }
+                        }
+                        .None => {
+                            if !want_present {
+                                return bgcua.types.ActionOutcome {
+                                    op: req.op.clone(),
+                                    ok: true,
+                                    elapsed_ms: elapsed_ms(timer),
+                                    method: .Some("cdp_poll"),
+                                    message: .Some("element gone"),
+                                    node_json: .None,
+                                    tree_json: .None,
+                                    capture_json: .None,
+                                    window: .None,
+                                    text: .None,
+                                    truncated: .None,
+                                }
                             }
                         }
                     }
-                    .None => {
-                        if !want_present {
-                            return bgcua.types.ActionOutcome {
-                                op: req.op.clone(),
-                                ok: true,
-                                elapsed_ms: elapsed_ms(timer),
-                                method: .Some("ax_poll"),
-                                message: .Some("element gone"),
-                                node_json: .None,
-                                tree_json: .None,
-                                capture_json: .None,
-                                window: .None,
-                                text: .None,
-                                truncated: .None,
+                } else {
+                    let hit_opt = bgcua.macos.parse_ax_hit(bgcua.macos.take_buf(bgcua.macos.MacSys.ax_find_live(
+                        win.wid, win.pid, win.title, scope, role, text, exact, nth,
+                    )))
+                    match hit_opt {
+                        .Some(hit) => {
+                            bgcua.macos.MacSys.ax_release(hit.handle)
+                            if want_present {
+                                return bgcua.types.ActionOutcome {
+                                    op: req.op.clone(),
+                                    ok: true,
+                                    elapsed_ms: elapsed_ms(timer),
+                                    method: .Some("ax_poll"),
+                                    message: .None,
+                                    node_json: .Some(hit.info_json),
+                                    tree_json: .None,
+                                    capture_json: .None,
+                                    window: .None,
+                                    text: .None,
+                                    truncated: .None,
+                                }
+                            }
+                        }
+                        .None => {
+                            if !want_present {
+                                return bgcua.types.ActionOutcome {
+                                    op: req.op.clone(),
+                                    ok: true,
+                                    elapsed_ms: elapsed_ms(timer),
+                                    method: .Some("ax_poll"),
+                                    message: .Some("element gone"),
+                                    node_json: .None,
+                                    tree_json: .None,
+                                    capture_json: .None,
+                                    window: .None,
+                                    text: .None,
+                                    truncated: .None,
+                                }
                             }
                         }
                     }
@@ -349,12 +550,60 @@ pub fn run_single(
         }
 
         "press" => {
+            let mode = req.delivery ?? "auto"
+            let want_live_cdp = req.id.is_none() && (
+                occluded_browser_id(mut state, win, scope).is_some()
+                || (mode == "event" && scope == "content" && bgcua.browser.is_chromium(win)
+                    && (req.text.is_some() || req.exact_text.is_some() || req.role.is_some()))
+            )
+            if want_live_cdp {
+                if bgcua.browser.resolve_browser_id(mut state, win) is .Some(bid) {
+                    let click_opts = bgcua.bridge.ClickOptions { right: req.right ?? false, double_click: req.double_click ?? false }
+                    let hit_opt: Option<bgcua.bridge.CdpLiveHit> = try {
+                        bgcua.bridge.click_live(
+                            mut state, bid, win,
+                            req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
+                            click_opts,
+                        )?
+                    } catch {
+                        bgcua.bridge.BridgeError { .. } => Option.None
+                    }
+                    if hit_opt is .Some(hit) {
+                        let ivx = hit.vx.to_i64()
+                        let ivy = hit.vy.to_i64()
+                        return bgcua.types.ActionOutcome {
+                            op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                            method: .Some("cdp_click($ivx,$ivy,win=$bid)"), message: .None,
+                            node_json: .Some(hit.info_json),
+                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        }
+                    }
+                }
+            }
+            if cdp_target_for_req(mut state, win, scope, req) is .Some((bid, hit)) {
+                let cdp_ok = try {
+                    let click_opts = bgcua.bridge.ClickOptions { right: req.right ?? false, double_click: req.double_click ?? false }
+                    bgcua.bridge.click(mut state, bid, hit.vx, hit.vy, click_opts)?
+                    true
+                } catch {
+                    bgcua.bridge.BridgeError { .. } => false
+                }
+                if cdp_ok {
+                    let ivx = hit.vx.to_i64()
+                    let ivy = hit.vy.to_i64()
+                    return bgcua.types.ActionOutcome {
+                        op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                        method: .Some("cdp_click($ivx,$ivy,win=$bid)"), message: .None,
+                        node_json: .Some(hit.info_json),
+                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                    }
+                }
+            }
             let .Some(hit) = resolve_target_element(win, scope, req) else {
                 return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Element not found")
             }
             defer bgcua.macos.MacSys.ax_release(hit.handle)
 
-            let mode = req.delivery ?? "auto"
             let role = bgcua.types.role_from_node_json(hit.info_json)
             let prefer_cdp = (mode == "event") || (mode == "auto" && web_role_prefers_cdp(role))
 
@@ -437,6 +686,32 @@ pub fn run_single(
                     }
                 }
             }
+            // Off-screen or occluded web elements in AX often lack a bounding rect;
+            // locate and scroll them into view via CDP so we can click reliably.
+            if mode != "ax" {
+                if bgcua.browser.resolve_browser_id(mut state, win) is .Some(bid) {
+                    let click_opts = bgcua.bridge.ClickOptions { right: req.right ?? false, double_click: req.double_click ?? false }
+                    let cdp_hit_opt: Option<bgcua.bridge.CdpLiveHit> = try {
+                        bgcua.bridge.click_live(
+                            mut state, bid, win,
+                            req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
+                            click_opts,
+                        )?
+                    } catch {
+                        bgcua.bridge.BridgeError { .. } => Option.None
+                    }
+                    if cdp_hit_opt is .Some(ch) {
+                        let ivx = ch.vx.to_i64()
+                        let ivy = ch.vy.to_i64()
+                        return bgcua.types.ActionOutcome {
+                            op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                            method: .Some("cdp_click($ivx,$ivy,win=$bid)"), message: .None,
+                            node_json: .Some(ch.info_json),
+                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        }
+                    }
+                }
+            }
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                 method: .None, message: .Some("AXPress failed and element has no rect"),
@@ -446,6 +721,25 @@ pub fn run_single(
         }
 
         "select" => {
+            if cdp_target_for_req(mut state, win, scope, req) is .Some((bid, hit)) {
+                let cdp_ok = try {
+                    let click_opts = bgcua.bridge.ClickOptions { right: false, double_click: false }
+                    bgcua.bridge.click(mut state, bid, hit.vx, hit.vy, click_opts)?
+                    true
+                } catch {
+                    bgcua.bridge.BridgeError { .. } => false
+                }
+                if cdp_ok {
+                    let ivx = hit.vx.to_i64()
+                    let ivy = hit.vy.to_i64()
+                    return bgcua.types.ActionOutcome {
+                        op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                        method: .Some("cdp_click($ivx,$ivy,win=$bid)"), message: .None,
+                        node_json: .Some(hit.info_json),
+                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                    }
+                }
+            }
             let .Some(hit) = resolve_target_element(win, scope, req) else {
                 return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Element not found for select")
             }
@@ -518,6 +812,47 @@ pub fn run_single(
 
         "fill" => {
             let val = req.value ?? ""
+            if req.id.is_none() {
+                if occluded_browser_id(mut state, win, scope) is .Some(bid) {
+                    let hit_opt: Option<bgcua.bridge.CdpLiveHit> = try {
+                        bgcua.bridge.fill_live(
+                            mut state, bid, win,
+                            req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
+                            val,
+                        )?
+                    } catch {
+                        bgcua.bridge.BridgeError { .. } => Option.None
+                    }
+                    if hit_opt is .Some(hit) {
+                        let ivx = hit.vx.to_i64()
+                        let ivy = hit.vy.to_i64()
+                        return bgcua.types.ActionOutcome {
+                            op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                            method: .Some("cdp_fill($ivx,$ivy,win=$bid)"), message: .None,
+                            node_json: .Some(hit.info_json),
+                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        }
+                    }
+                }
+            }
+            if cdp_target_for_req(mut state, win, scope, req) is .Some((bid, hit)) {
+                let cdp_ok = try {
+                    bgcua.bridge.fill(mut state, bid, hit.vx, hit.vy, val)?
+                    true
+                } catch {
+                    bgcua.bridge.BridgeError { .. } => false
+                }
+                if cdp_ok {
+                    let ivx = hit.vx.to_i64()
+                    let ivy = hit.vy.to_i64()
+                    return bgcua.types.ActionOutcome {
+                        op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                        method: .Some("cdp_fill($ivx,$ivy,win=$bid)"), message: .None,
+                        node_json: .Some(hit.info_json),
+                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                    }
+                }
+            }
             let .Some(hit) = resolve_target_element(win, scope, req) else {
                 return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Element not found for fill")
             }
@@ -548,6 +883,26 @@ pub fn run_single(
                                 node_json: .Some(hit.info_json.clone()),
                                 tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
                             }
+                        }
+                    }
+                } else if bgcua.browser.resolve_browser_id(mut state, win) is .Some(bid) {
+                    let cdp_hit_opt: Option<bgcua.bridge.CdpLiveHit> = try {
+                        bgcua.bridge.fill_live(
+                            mut state, bid, win,
+                            req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
+                            val,
+                        )?
+                    } catch {
+                        bgcua.bridge.BridgeError { .. } => Option.None
+                    }
+                    if cdp_hit_opt is .Some(ch) {
+                        let ivx = ch.vx.to_i64()
+                        let ivy = ch.vy.to_i64()
+                        return bgcua.types.ActionOutcome {
+                            op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                            method: .Some("cdp_fill($ivx,$ivy,win=$bid)"), message: .None,
+                            node_json: .Some(ch.info_json),
+                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
                         }
                     }
                 }

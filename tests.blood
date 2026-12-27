@@ -157,3 +157,43 @@ test "sleep batch and json roundtrip" {
         assert parsed.is_array() && parsed.len() == 1u64
     }
 }
+
+test "cdp cached node lookup and base64 image writer" {
+    provide { std.sys.Host, bgcua.macos.MacSys } {
+        let state = bgcua.types.BridgeState.new()
+        state.cdp_nodes.push(bgcua.types.CdpCachedNode {
+            snapshot_id: "cdp_s1",
+            node_id: "e1",
+            browser_id: 42i64,
+            vx: 120.5,
+            vy: 240.0,
+            info_json: "{\"id\":\"e1\",\"role\":\"AXButton\",\"title\":\"Continue\"}",
+        })
+        state.cdp_nodes.push(bgcua.types.CdpCachedNode {
+            snapshot_id: "cdp_s2",
+            node_id: "e1",
+            browser_id: 42i64,
+            vx: 300.0,
+            vy: 400.0,
+            info_json: "{\"id\":\"e1\",\"role\":\"AXButton\",\"title\":\"Submit\"}",
+        })
+
+        let hit_explicit = bgcua.bridge.lookup_cached_node(state, .Some("cdp_s1"), "e1")
+        assert hit_explicit is .Some(n) && n.vx == 120.5 && n.info_json.contains("Continue")
+
+        let hit_latest = bgcua.bridge.lookup_cached_node(state, .None, "e1")
+        assert hit_latest is .Some(n) && n.vx == 300.0 && n.info_json.contains("Submit")
+
+        let hit_missing = bgcua.bridge.lookup_cached_node(state, .Some("cdp_s1"), "e99")
+        assert hit_missing.is_none()
+
+        bgcua.bridge.shutdown(move state)
+
+        // 1x1 transparent PNG in base64
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+        let out_path = "/tmp/bgcua-unit-test-b64.png"
+        let raw_opt = bgcua.macos.take_buf(bgcua.macos.MacSys.write_base64_image(png_b64, out_path, 1280i32))
+        assert raw_opt is .Some(raw) && raw.contains("\"ok\":true") && raw.contains("\"width\":1")
+        let _ = try { std.sys.Fs.remove(out_path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}

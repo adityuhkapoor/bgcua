@@ -329,7 +329,7 @@ priv fn with_active_tab(
     body: str,
     timeout_ms: i64,
 ) -> std.json.Value needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
-    let script = "await (async () => {\n  const tabs = await browser.chrome.call(\"tabs.query\", [{windowId: $window_id, active: true}]);\n  if (!tabs || !tabs[0]) throw new Error(\"no active tab in window $window_id\");\n  const tid = tabs[0].id;\n  const zoom = (await browser.chrome.call(\"tabs.getZoom\", [tid])) || 1;\n  const controlled = await browser.tabs.list();\n  const existing = (controlled || []).find(x => x.tabId === tid);\n  const tab = existing ? await browser.tabs.get(existing.id) : await browser.user.claimTab({tabId: tid});\n  try {\n$body\n  } finally {\n    if (!existing) await tab.release().catch(() => {});\n  }\n})()"
+    let script = "await (async () => {\n  const tabs = await browser.chrome.call(\"tabs.query\", [{windowId: $window_id, active: true}]);\n  if (!tabs || !tabs[0]) throw new Error(\"no active tab in window $window_id\");\n  const tid = tabs[0].id;\n  const zoom = (await browser.chrome.call(\"tabs.getZoom\", [tid])) || 1;\n  const controlled = await browser.tabs.list();\n  const existing = (controlled || []).find(x => x.tabId === tid);\n  const tab = existing ? await browser.tabs.get(existing.id) : await browser.user.claimTab({tabId: tid});\n  if (!existing) await new Promise(r => setTimeout(r, 80));\n  try {\n$body\n  } finally {\n    if (!existing) await tab.release().catch(() => {});\n  }\n})()"
     run_js(mut state, script, timeout_ms)?
 }
 
@@ -375,7 +375,11 @@ pub fn scroll(
     let ys = std.json.encode(y)
     let ndx = -(delta_x.to_i64())
     let ndy = -(delta_y.to_i64())
-    let body = "  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseWheel\", x: $xs / zoom, y: $ys / zoom, deltaX: $ndx, deltaY: $ndy});\n  return true;"
+    let head = "  const x = $xs / zoom, y = $ys / zoom, dx = $ndx, dy = $ndy;\n"
+    let mid = "  const before = await tab.evaluate(() => ({ x: window.scrollX || 0, y: window.scrollY || 0 }));\n"
+    let wheel = "  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseWheel\", x, y, deltaX: dx, deltaY: dy});\n"
+    let fallback = "  await new Promise(r => setTimeout(r, 80));\n  const after = await tab.evaluate(() => ({ x: window.scrollX || 0, y: window.scrollY || 0 }));\n  if (before && after && before.x === after.x && before.y === after.y && (dx !== 0 || dy !== 0)) {\n    const expr = \"(() => { const px=\" + x + \", py=\" + y + \", sdx=\" + dx + \", sdy=\" + dy + \"; let el = document.elementFromPoint(px, py); while (el && el !== document.body && el !== document.documentElement) { const st = getComputedStyle(el); const canY = sdy !== 0 && el.scrollHeight > el.clientHeight && (st.overflowY === 'auto' || st.overflowY === 'scroll'); const canX = sdx !== 0 && el.scrollWidth > el.clientWidth && (st.overflowX === 'auto' || st.overflowX === 'scroll'); if (canY || canX) { el.scrollBy(sdx, sdy); return true; } el = el.parentElement; } window.scrollBy(sdx, sdy); return true; })()\";\n    await tab.cdp.send(\"Runtime.evaluate\", { expression: expr, returnByValue: true });\n  }\n  return true;"
+    let body = "$head$mid$wheel$fallback"
     let _ = with_active_tab(mut state, window_id, body, 15000i64)?
 }
 
@@ -399,4 +403,757 @@ pub fn key(
     }
     let body = "  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"rawKeyDown\", modifiers: ${spec.mod_mask}, key: $qkey, code: $qcode, windowsVirtualKeyCode: ${spec.vk}, nativeVirtualKeyCode: ${spec.vk}$text_part});$char_step\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"keyUp\", modifiers: ${spec.mod_mask}, key: $qkey, code: $qcode, windowsVirtualKeyCode: ${spec.vk}, nativeVirtualKeyCode: ${spec.vk}});\n  return true;"
     let _ = with_active_tab(mut state, window_id, body, 15000i64)?
+}
+
+pub struct CdpTextResult {
+    pub text: str,
+    pub truncated: bool,
+}
+
+pub struct CdpLiveHit {
+    pub vx: f64,
+    pub vy: f64,
+    pub info_json: str,
+}
+
+pub struct CdpCaptureResult {
+    pub path: str,
+    pub width: i64,
+    pub height: i64,
+    pub elapsed_ms: f64,
+}
+
+pub fn lookup_cached_node(
+    state: bgcua.types.BridgeState,
+    snapshot_id: Option<str>,
+    node_id: str,
+) -> Option<bgcua.types.CdpCachedNode> {
+    if snapshot_id is .Some(sid) {
+        if !sid.is_empty() {
+            let i = state.cdp_nodes.len()
+            while i > 0u64 {
+                i = i - 1u64
+                let item = state.cdp_nodes[i]
+                if item.snapshot_id == sid && item.node_id == node_id {
+                    return .Some(item.clone())
+                }
+            }
+            return .None
+        }
+    }
+    if state.cdp_nodes.is_empty() { return .None }
+    let latest_sid = state.cdp_nodes[state.cdp_nodes.len() - 1u64].snapshot_id
+    let i = state.cdp_nodes.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let item = state.cdp_nodes[i]
+        if item.snapshot_id == latest_sid && item.node_id == node_id {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+/// Computes the tab viewport rect in macOS screen logical points from Chrome window bounds and CDP viewport metrics.
+pub fn viewport_rect(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    win: bgcua.types.WindowInfo,
+) -> Option<bgcua.types.RectInfo> needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } {
+    let body = r#"
+      const m = await tab.evaluate(() => ({ w: window.innerWidth || 0, h: window.innerHeight || 0 }));
+      return { w: (m && m.w ? m.w : 0) * zoom, h: (m && m.h ? m.h : 0) * zoom };
+    "#
+    let res_opt: Option<std.json.Value> = try {
+        Option.Some(with_active_tab(mut state, window_id, body, 10000i64)?)
+    } catch {
+        BridgeError { .. } => Option.None
+    }
+    let .Some(res) = res_opt else { return .None }
+    let vw = bgcua.types.jf64(res, "w") ?? 0.0
+    let vh = bgcua.types.jf64(res, "h") ?? 0.0
+    if vw <= 0.0 || vh <= 0.0 { return .None }
+    let vy = win.y + (win.h - vh)
+    .Some(bgcua.types.RectInfo { x: win.x, y: vy, w: vw, h: vh })
+}
+
+/// Reads visible page text + leaf ARIA control labels directly from the active tab DOM (works even when Chrome is occluded).
+pub fn read_text(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    max_chars: i32,
+) -> CdpTextResult needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let mc = std.num.max(1i32, max_chars)
+    let head = "  const res = await tab.evaluate(() => {\n    const maxChars = $mc;\n"
+    let rest = r#"
+        const root = document.body || document.documentElement;
+        if (!root) return { text: "", truncated: false };
+        const raw = (root.innerText || "").replace(/\r\n/g, "\n");
+        const lines = [];
+        const seen = new Set();
+        for (const ln of raw.split("\n")) {
+          const s = ln.replace(/\s+/g, " ").trim();
+          if (s) {
+            lines.push(s);
+            seen.add(s);
+          }
+        }
+        const leafSel = 'button, a[href], [role="button"], [role="link"], [role="menuitem"], [role="checkbox"], [role="radio"], [role="heading"]';
+        const walkRoot = (node) => {
+          if (!node || !node.querySelectorAll) return;
+          for (const el of node.querySelectorAll(leafSel)) {
+            const st = getComputedStyle(el);
+            if (!st || st.display === "none" || st.visibility === "hidden") continue;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 && r.height <= 0) continue;
+            const inner = (el.innerText || "").trim();
+            if (!inner) {
+              const lbl = (el.getAttribute("aria-label") || el.getAttribute("title") || "").replace(/\s+/g, " ").trim();
+              if (lbl && !seen.has(lbl)) {
+                lines.push(lbl);
+                seen.add(lbl);
+              }
+            }
+          }
+          for (const el of node.querySelectorAll("*")) {
+            if (el.shadowRoot) walkRoot(el.shadowRoot);
+          }
+        };
+        walkRoot(root);
+        const full = lines.join("\n");
+        const truncated = full.length > maxChars;
+        return { text: truncated ? full.slice(0, maxChars) : full, truncated };
+      });
+      return res || { text: "", truncated: false };
+    "#
+    let body = "$head$rest"
+    let res = with_active_tab(mut state, window_id, body, 15000i64)?
+    CdpTextResult {
+        text: bgcua.types.jstr(res, "text") ?? "",
+        truncated: bgcua.types.jbool(res, "truncated") ?? false,
+    }
+}
+
+priv const CDP_DOM_WALKER_JS: str = r#"
+  const mapRole = (el) => {
+    const ar = (el.getAttribute && (el.getAttribute("role") || "").trim().toLowerCase()) || "";
+    const roleMap = {
+      button: "AXButton", link: "AXLink", checkbox: "AXCheckBox", radio: "AXRadioButton",
+      textbox: "AXTextField", searchbox: "AXSearchField", combobox: "AXComboBox",
+      menuitem: "AXMenuItem", menuitemcheckbox: "AXMenuItem", menuitemradio: "AXMenuItem",
+      tab: "AXTab", switch: "AXSwitch", slider: "AXSlider", heading: "AXHeading",
+      row: "AXRow", cell: "AXCell", gridcell: "AXCell", listbox: "AXPopUpButton",
+      option: "AXMenuItem", spinbutton: "AXIncrementor"
+    };
+    if (ar && roleMap[ar]) return roleMap[ar];
+    const tag = (el.tagName || "").toLowerCase();
+    if (tag === "button") return "AXButton";
+    if (tag === "a" && el.hasAttribute("href")) return "AXLink";
+    if (tag === "textarea") return "AXTextArea";
+    if (tag === "select") return "AXPopUpButton";
+    if (tag === "input") {
+      const tp = (el.type || "text").toLowerCase();
+      if (tp === "checkbox") return "AXCheckBox";
+      if (tp === "radio") return "AXRadioButton";
+      if (tp === "submit" || tp === "button" || tp === "reset") return "AXButton";
+      if (tp === "password") return "AXSecureTextField";
+      if (tp === "search") return "AXSearchField";
+      if (tp === "range") return "AXSlider";
+      if (tp === "hidden") return "";
+      return "AXTextField";
+    }
+    if (/^h[1-6]$/.test(tag)) return "AXHeading";
+    if (tag === "tr") return "AXRow";
+    if (tag === "td" || tag === "th") return "AXCell";
+    return "AXStaticText";
+  };
+  const interactiveRoles = new Set([
+    "AXButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXTextField",
+    "AXTextArea", "AXComboBox", "AXPopUpButton", "AXMenuButton", "AXMenuItem",
+    "AXTab", "AXSwitch", "AXSlider", "AXDisclosureTriangle", "AXIncrementor",
+    "AXSearchField", "AXSecureTextField"
+  ]);
+  const trimStr = (s) => {
+    if (typeof s !== "string") return null;
+    const t = s.replace(/\s+/g, " ").trim();
+    if (!t) return null;
+    return t.length > 260 ? t.slice(0, 260) + "..." : t;
+  };
+  const labelFor = (el) => {
+    const al = el.getAttribute && el.getAttribute("aria-label");
+    if (al && al.trim()) return trimStr(al);
+    const lby = el.getAttribute && el.getAttribute("aria-labelledby");
+    if (lby) {
+      const parts = lby.split(/\s+/).map(id => {
+        const ref = document.getElementById(id);
+        return ref ? (ref.innerText || ref.textContent || "").trim() : "";
+      }).filter(Boolean);
+      if (parts.length) return trimStr(parts.join(" "));
+    }
+    if (el.id) {
+      try {
+        const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+        if (lbl) {
+          const lt = (lbl.innerText || lbl.textContent || "").trim();
+          if (lt) return trimStr(lt);
+        }
+      } catch (_) {}
+    }
+    if (el.closest) {
+      const wrap = el.closest("label");
+      if (wrap) {
+        const wt = (wrap.innerText || wrap.textContent || "").trim();
+        if (wt) return trimStr(wt);
+      }
+    }
+    if ((el.tagName || "").toLowerCase() === "input" && (el.type === "checkbox" || el.type === "radio")) {
+      let p = el.parentElement;
+      for (let hop = 0; hop < 3 && p; hop++) {
+        const lbl = p.querySelector && p.querySelector("label");
+        if (lbl) {
+          const lt = (lbl.innerText || lbl.textContent || "").trim();
+          if (lt) return trimStr(lt);
+        }
+        p = p.parentElement;
+      }
+    }
+    if (el.placeholder) return trimStr(el.placeholder);
+    if (el.title) return trimStr(el.title);
+    const tag = (el.tagName || "").toLowerCase();
+    if (tag === "input" && (el.type === "submit" || el.type === "button")) return trimStr(el.value);
+    if (tag === "input" || tag === "textarea" || tag === "select") return trimStr(el.name || "");
+    const txt = (el.innerText || el.textContent || "").trim();
+    return trimStr(txt);
+  };
+  const valueFor = (el, role) => {
+    const tag = (el.tagName || "").toLowerCase();
+    if (tag === "input" && (el.type === "checkbox" || el.type === "radio")) return el.checked ? "1" : "0";
+    if (tag === "input" || tag === "textarea" || tag === "select") return trimStr(String(el.value ?? ""));
+    if (el.isContentEditable) return trimStr(el.innerText || "");
+    if (role === "AXStaticText" || role === "AXHeading") return trimStr(el.innerText || "");
+    return null;
+  };
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.hidden || el.getAttribute("aria-hidden") === "true") return false;
+    const st = getComputedStyle(el);
+    if (!st || st.display === "none" || st.visibility === "hidden") return false;
+    const tag = (el.tagName || "").toLowerCase();
+    const isOverlayInput = tag === "input" && (el.type === "checkbox" || el.type === "radio");
+    if (!isOverlayInput && parseFloat(st.opacity) === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const collectElements = (root) => {
+    const out = [];
+    const stack = [root];
+    while (stack.length && out.length < 6000) {
+      const cur = stack.pop();
+      if (!cur) continue;
+      if (cur.nodeType === 1) {
+        const tag = (cur.tagName || "").toLowerCase();
+        if (tag === "script" || tag === "style" || tag === "noscript" || tag === "svg") continue;
+        out.push(cur);
+        if (cur.shadowRoot) stack.push(cur.shadowRoot);
+      }
+      const ch = cur.children;
+      if (ch) {
+        for (let i = ch.length - 1; i >= 0; i--) stack.push(ch[i]);
+      }
+    }
+    return out;
+  };
+"#
+
+/// Snapshots the active tab's visible DOM/ARIA tree via CDP (occluded-window fallback for bgcua_tree)
+/// and caches each node's viewport center in BridgeState so subsequent bgcua_act(id=...) calls work.
+pub fn snapshot_tree(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    win: bgcua.types.WindowInfo,
+    interactive_only: bool,
+    filter: str,
+    max_nodes: i32,
+) -> str needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let timer = std.time.Timer.start()
+    let io_js = if interactive_only { "true" } else { "false" }
+    let qfilter = quote(filter)
+    let wx = std.json.encode(win.x)
+    let wy = std.json.encode(win.y)
+    let wh = std.json.encode(win.h)
+    let max_n = std.num.max(1i32, max_nodes)
+
+    let eval_head = "  const __cfgJson = JSON.stringify({ interactiveOnly: $io_js, filter: $qfilter, maxNodes: $max_n, winX: $wx, winY: $wy, winH: $wh, zoom });\n  const __expr = \"(() => { const cfg = \" + __cfgJson + \";\" + "
+    let walker_q = quote(CDP_DOM_WALKER_JS)
+    let eval_body = r#"
+      const root = document.body || document.documentElement;
+      if (!root) return { walked: 0, nodes: [] };
+      const all = collectElements(root);
+      const filterParts = (cfg.filter || "").toLowerCase().split("|").map(s => s.trim()).filter(Boolean);
+      const nodes = [];
+      let walked = 0;
+      const vh = (window.innerHeight || 0) * cfg.zoom;
+      const vpY = cfg.winY + (cfg.winH - vh);
+      for (const el of all) {
+        if (nodes.length >= cfg.maxNodes) break;
+        walked++;
+        const role = mapRole(el);
+        if (!role) continue;
+        const roleInteractive = interactiveRoles.has(role);
+        const isRow = role === "AXRow" || role === "AXOutlineRow";
+        const isLeafText = role === "AXStaticText" && el.children.length === 0 && (el.textContent || "").trim().length > 0;
+        const isHeading = role === "AXHeading";
+        if (!roleInteractive && !isRow && !isLeafText && !isHeading) continue;
+        if (!isVisible(el)) continue;
+        const title = labelFor(el);
+        const desc = trimStr(el.getAttribute && el.getAttribute("aria-description"));
+        const val = valueFor(el, role);
+        const hasContent = !!(title || desc || val);
+        if (!roleInteractive && !hasContent && !isRow) continue;
+
+        let filterPassed = true;
+        let roleMatchedFilter = false;
+        if (filterParts.length > 0) {
+          const rLow = role.toLowerCase();
+          roleMatchedFilter = filterParts.some(p => rLow.includes(p));
+          const hay = [rLow, (title || "").toLowerCase(), (desc || "").toLowerCase(), (val || "").toLowerCase()].join(" ");
+          filterPassed = roleMatchedFilter || filterParts.some(p => hay.includes(p));
+        }
+        if (!filterPassed) continue;
+        const include = cfg.interactiveOnly
+          ? (roleInteractive || (isRow && roleMatchedFilter))
+          : (roleInteractive || hasContent || (isRow && roleMatchedFilter));
+        if (!include) continue;
+
+        const r = el.getBoundingClientRect();
+        const cx = (r.left + r.width / 2) * cfg.zoom;
+        const cy = (r.top + r.height / 2) * cfg.zoom;
+        const id = "e" + (nodes.length + 1);
+        const disabled = !!el.disabled || el.getAttribute("aria-disabled") === "true";
+        const selectedAttr = el.getAttribute("aria-selected") || el.getAttribute("aria-checked");
+        const selected = selectedAttr === "true" ? true : (selectedAttr === "false" ? false : (typeof el.checked === "boolean" ? el.checked : null));
+        const info = {
+          id,
+          role,
+          enabled: !disabled,
+          focused: document.activeElement === el,
+          actions: roleInteractive ? ["AXPress"] : [],
+          rect: {
+            x: Math.round(cfg.winX + r.left * cfg.zoom),
+            y: Math.round(vpY + r.top * cfg.zoom),
+            w: Math.round(r.width * cfg.zoom),
+            h: Math.round(r.height * cfg.zoom)
+          }
+        };
+        if (title) info.title = title;
+        if (desc) info.desc = desc;
+        if (val !== null) info.value = val;
+        if (selected !== null) info.selected = selected;
+        nodes.push({ info, vx: cx, vy: cy });
+      }
+      return { walked, nodes };
+    "#
+    let eval_body_q = quote(eval_body)
+    let body = "$eval_head$walker_q + $eval_body_q + \"})()\";\n  const evalRes = await tab.cdp.send(\"Runtime.evaluate\", { expression: __expr, returnByValue: true });\n  return (evalRes && evalRes.result && evalRes.result.value) ? evalRes.result.value : { walked: 0, nodes: [] };"
+    let res = with_active_tab(mut state, window_id, body, 15000i64)?
+
+    state.cdp_snap_seq = state.cdp_snap_seq + 1i64
+    let snap_id = "cdp_s${state.cdp_snap_seq}"
+    if state.cdp_nodes.len() > 1200u64 {
+        state.cdp_nodes.clear()
+    }
+
+    let walked = bgcua.types.ji64(res, "walked") ?? 0i64
+    let nodes_buf = std.bytes.Bytes.with_capacity(1024u64)
+    nodes_buf.push_byte('[')
+    let returned: i64 = 0i64
+    match res.get_view("nodes") {
+        .Some(nv) if nv.is_array() => {
+            let n = nv.len()
+            let i: u64 = 0u64
+            while i < n {
+                if nv.at_view(i) is .Some(item) {
+                    let info_json = match item.get_view("info") {
+                        .Some(iv) => iv.encode(),
+                        .None => "{}",
+                    }
+                    let nid = match item.get_view("info") {
+                        .Some(iv) => bgcua.types.jstr(iv, "id") ?? "",
+                        .None => "",
+                    }
+                    let vx = bgcua.types.jf64(item, "vx") ?? 0.0
+                    let vy = bgcua.types.jf64(item, "vy") ?? 0.0
+                    if returned > 0i64 { nodes_buf.push_byte(',') }
+                    nodes_buf.push_str(info_json)
+                    returned = returned + 1i64
+                    if !nid.is_empty() {
+                        state.cdp_nodes.push(bgcua.types.CdpCachedNode {
+                            snapshot_id: snap_id.clone(),
+                            node_id: nid,
+                            browser_id: window_id,
+                            vx,
+                            vy,
+                            info_json,
+                        })
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        _ => {}
+    }
+    nodes_buf.push_byte(']')
+    let nodes_json = try { nodes_buf.to_str()? } catch { std.Malformed { .. } => "[]" }
+    let elapsed = bgcua.types.round_tenths(timer.elapsed_ns().to_f64() / 1000000.0)
+    "{\"snapshotId\":${quote(snap_id)},\"wid\":${win.wid},\"pid\":${win.pid},\"title\":${quote(win.title)},\"scope\":\"content\",\"method\":\"cdp\",\"elapsedMs\":${std.json.encode(elapsed)},\"totalWalked\":$walked,\"returned\":$returned,\"nodes\":$nodes_json}"
+}
+
+/// Finds a live matching DOM element in the active tab via CDP, optionally scrolling it into view,
+/// and returns its zoom-scaled viewport center (vx, vy) plus NodeInfo JSON.
+pub fn find_live(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    win: bgcua.types.WindowInfo,
+    role: str,
+    text: str,
+    exact_text: str,
+    nth: i32,
+    scroll_into_view: bool,
+) -> Option<CdpLiveHit> needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let qrole = quote(role)
+    let qtext = quote(text)
+    let qexact = quote(exact_text)
+    let scroll_js = if scroll_into_view { "true" } else { "false" }
+    let wx = std.json.encode(win.x)
+    let wy = std.json.encode(win.y)
+    let wh = std.json.encode(win.h)
+
+    let eval_head = "  const __cfgJson = JSON.stringify({ role: $qrole, text: $qtext, exactText: $qexact, nth: $nth, scroll: $scroll_js, winX: $wx, winY: $wy, winH: $wh, zoom });\n  const __expr = \"(() => { const cfg = \" + __cfgJson + \";\" + "
+    let walker_q = quote(CDP_DOM_WALKER_JS)
+    let eval_body = r#"
+      const root = document.body || document.documentElement;
+      if (!root) return null;
+      const roleLow = (cfg.role || "").toLowerCase();
+      const textLow = (cfg.text || "").toLowerCase();
+      const exactLow = (cfg.exactText || "").toLowerCase();
+      const textParts = textLow.includes("|") ? textLow.split("|").map(s => s.trim()).filter(Boolean) : [];
+      const all = collectElements(root);
+      let matchIdx = 0;
+      const vh = (window.innerHeight || 0) * cfg.zoom;
+      const vpY = cfg.winY + (cfg.winH - vh);
+      for (const el of all) {
+        const role = mapRole(el);
+        if (!role) continue;
+        const roleInteractive = interactiveRoles.has(role);
+        const isRow = role === "AXRow" || role === "AXOutlineRow";
+        const isLeafText = role === "AXStaticText" && el.children.length === 0 && (el.textContent || "").trim().length > 0;
+        const isHeading = role === "AXHeading";
+        if (!roleInteractive && !isRow && !isLeafText && !isHeading) continue;
+        if (!isVisible(el)) continue;
+
+        const title = labelFor(el);
+        const desc = trimStr(el.getAttribute && el.getAttribute("aria-description"));
+        const val = valueFor(el, role);
+
+        let ok = true;
+        if (roleLow && !role.toLowerCase().includes(roleLow)) ok = false;
+        if (ok && exactLow) {
+          const cands = [title, desc, val].filter(Boolean).map(s => s.toLowerCase());
+          if (!cands.includes(exactLow)) ok = false;
+        }
+        if (ok && textLow) {
+          const hay = [title || "", desc || "", val || ""].join(" ").toLowerCase();
+          if (!hay.includes(textLow)) {
+            if (textParts.length <= 1 || !textParts.some(p => hay.includes(p))) ok = false;
+          }
+        }
+        if (!ok) continue;
+
+        if (matchIdx === cfg.nth) {
+          if (cfg.scroll && typeof el.scrollIntoView === "function") {
+            el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+          }
+          const r = el.getBoundingClientRect();
+          const cx = (r.left + r.width / 2) * cfg.zoom;
+          const cy = (r.top + r.height / 2) * cfg.zoom;
+          const disabled = !!el.disabled || el.getAttribute("aria-disabled") === "true";
+          const info = {
+            id: "live",
+            role,
+            enabled: !disabled,
+            focused: document.activeElement === el,
+            actions: roleInteractive ? ["AXPress"] : [],
+            rect: {
+              x: Math.round(cfg.winX + r.left * cfg.zoom),
+              y: Math.round(vpY + r.top * cfg.zoom),
+              w: Math.round(r.width * cfg.zoom),
+              h: Math.round(r.height * cfg.zoom)
+            }
+          };
+          if (title) info.title = title;
+          if (desc) info.desc = desc;
+          if (val !== null) info.value = val;
+          return { vx: cx, vy: cy, info };
+        }
+        matchIdx++;
+      }
+      return null;
+    "#
+    let eval_body_q = quote(eval_body)
+    let body = "$eval_head$walker_q + $eval_body_q + \"})()\";\n  const evalRes = await tab.cdp.send(\"Runtime.evaluate\", { expression: __expr, returnByValue: true });\n  return (evalRes && evalRes.result && evalRes.result.value) ? evalRes.result.value : null;"
+    let res = with_active_tab(mut state, window_id, body, 12000i64)?
+    if !res.is_object() { return .None }
+    let .Some(vx) = bgcua.types.jf64(res, "vx") else { return .None }
+    let .Some(vy) = bgcua.types.jf64(res, "vy") else { return .None }
+    let info_json = match res.get_view("info") {
+        .Some(iv) => iv.encode(),
+        .None => "{}",
+    }
+    .Some(CdpLiveHit { vx, vy, info_json })
+}
+
+/// Finds a live DOM element, scrolls it into view, and dispatches a trusted CDP click
+/// inside a single claimed-tab session so Chrome's debugger infobar cannot shift coordinates mid-action.
+pub fn click_live(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    win: bgcua.types.WindowInfo,
+    role: str,
+    text: str,
+    exact_text: str,
+    nth: i32,
+    opts: ClickOptions,
+) -> Option<CdpLiveHit> needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let qrole = quote(role)
+    let qtext = quote(text)
+    let qexact = quote(exact_text)
+    let wx = std.json.encode(win.x)
+    let wy = std.json.encode(win.y)
+    let wh = std.json.encode(win.h)
+    let btn = if opts.right { "right" } else { "left" }
+    let buttons = if opts.right { 2i64 } else { 1i64 }
+    let clicks = if opts.double_click { 2i64 } else { 1i64 }
+
+    let eval_head = "  const __cfgJson = JSON.stringify({ role: $qrole, text: $qtext, exactText: $qexact, nth: $nth, scroll: true, winX: $wx, winY: $wy, winH: $wh, zoom });\n  const __expr = \"(() => { const cfg = \" + __cfgJson + \";\" + "
+    let walker_q = quote(CDP_DOM_WALKER_JS)
+    let eval_body = r#"
+      const root = document.body || document.documentElement;
+      if (!root) return null;
+      const roleLow = (cfg.role || "").toLowerCase();
+      const textLow = (cfg.text || "").toLowerCase();
+      const exactLow = (cfg.exactText || "").toLowerCase();
+      const textParts = textLow.includes("|") ? textLow.split("|").map(s => s.trim()).filter(Boolean) : [];
+      const all = collectElements(root);
+      let matchIdx = 0;
+      const vh = (window.innerHeight || 0) * cfg.zoom;
+      const vpY = cfg.winY + (cfg.winH - vh);
+      for (const el of all) {
+        const role = mapRole(el);
+        if (!role) continue;
+        const roleInteractive = interactiveRoles.has(role);
+        const isRow = role === "AXRow" || role === "AXOutlineRow";
+        const isLeafText = role === "AXStaticText" && el.children.length === 0 && (el.textContent || "").trim().length > 0;
+        const isHeading = role === "AXHeading";
+        if (!roleInteractive && !isRow && !isLeafText && !isHeading) continue;
+        if (!isVisible(el)) continue;
+        const title = labelFor(el);
+        const desc = trimStr(el.getAttribute && el.getAttribute("aria-description"));
+        const val = valueFor(el, role);
+        let ok = true;
+        if (roleLow && !role.toLowerCase().includes(roleLow)) ok = false;
+        if (ok && exactLow) {
+          const cands = [title, desc, val].filter(Boolean).map(s => s.toLowerCase());
+          if (!cands.includes(exactLow)) ok = false;
+        }
+        if (ok && textLow) {
+          const hay = [title || "", desc || "", val || ""].join(" ").toLowerCase();
+          if (!hay.includes(textLow)) {
+            if (textParts.length <= 1 || !textParts.some(p => hay.includes(p))) ok = false;
+          }
+        }
+        if (!ok) continue;
+        if (matchIdx === cfg.nth) {
+          if (typeof el.scrollIntoView === "function") {
+            el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+          }
+          const r = el.getBoundingClientRect();
+          const cx = (r.left + r.width / 2) * cfg.zoom;
+          const cy = (r.top + r.height / 2) * cfg.zoom;
+          const disabled = !!el.disabled || el.getAttribute("aria-disabled") === "true";
+          const info = {
+            id: "live",
+            role,
+            enabled: !disabled,
+            focused: document.activeElement === el,
+            actions: roleInteractive ? ["AXPress"] : [],
+            rect: {
+              x: Math.round(cfg.winX + r.left * cfg.zoom),
+              y: Math.round(vpY + r.top * cfg.zoom),
+              w: Math.round(r.width * cfg.zoom),
+              h: Math.round(r.height * cfg.zoom)
+            }
+          };
+          if (title) info.title = title;
+          if (desc) info.desc = desc;
+          if (val !== null) info.value = val;
+          return { vx: cx, vy: cy, info };
+        }
+        matchIdx++;
+      }
+      return null;
+    "#
+    let eval_body_q = quote(eval_body)
+    let tail = "  const evalRes = await tab.cdp.send(\"Runtime.evaluate\", { expression: __expr, returnByValue: true });\n  const hit = (evalRes && evalRes.result && evalRes.result.value) ? evalRes.result.value : null;\n  if (!hit) return null;\n  const x = hit.vx / zoom, y = hit.vy / zoom;\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseMoved\", x, y, button: \"none\", buttons: 0});\n  for (let c = 1; c <= $clicks; c++) {\n    await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mousePressed\", x, y, button: \"$btn\", buttons: $buttons, clickCount: c});\n    await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseReleased\", x, y, button: \"$btn\", buttons: 0, clickCount: c});\n  }\n  return hit;"
+    let body = "$eval_head$walker_q + $eval_body_q + \"})()\";\n$tail"
+    let res = with_active_tab(mut state, window_id, body, 15000i64)?
+    if !res.is_object() { return .None }
+    let .Some(vx) = bgcua.types.jf64(res, "vx") else { return .None }
+    let .Some(vy) = bgcua.types.jf64(res, "vy") else { return .None }
+    let info_json = match res.get_view("info") {
+        .Some(iv) => iv.encode(),
+        .None => "{}",
+    }
+    .Some(CdpLiveHit { vx, vy, info_json })
+}
+
+/// Finds a live DOM input, scrolls it into view, focuses/clears it, and inserts value via trusted CDP
+/// inside a single claimed-tab session.
+pub fn fill_live(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    win: bgcua.types.WindowInfo,
+    role: str,
+    text: str,
+    exact_text: str,
+    nth: i32,
+    value: str,
+) -> Option<CdpLiveHit> needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let qrole = quote(role)
+    let qtext = quote(text)
+    let qexact = quote(exact_text)
+    let qval = quote(value)
+    let wx = std.json.encode(win.x)
+    let wy = std.json.encode(win.y)
+    let wh = std.json.encode(win.h)
+
+    let eval_head = "  const __cfgJson = JSON.stringify({ role: $qrole, text: $qtext, exactText: $qexact, nth: $nth, scroll: true, winX: $wx, winY: $wy, winH: $wh, zoom });\n  const __expr = \"(() => { const cfg = \" + __cfgJson + \";\" + "
+    let walker_q = quote(CDP_DOM_WALKER_JS)
+    let eval_body = r#"
+      const root = document.body || document.documentElement;
+      if (!root) return null;
+      const roleLow = (cfg.role || "").toLowerCase();
+      const textLow = (cfg.text || "").toLowerCase();
+      const exactLow = (cfg.exactText || "").toLowerCase();
+      const textParts = textLow.includes("|") ? textLow.split("|").map(s => s.trim()).filter(Boolean) : [];
+      const all = collectElements(root);
+      let matchIdx = 0;
+      const vh = (window.innerHeight || 0) * cfg.zoom;
+      const vpY = cfg.winY + (cfg.winH - vh);
+      for (const el of all) {
+        const role = mapRole(el);
+        if (!role) continue;
+        const roleInteractive = interactiveRoles.has(role);
+        const isRow = role === "AXRow" || role === "AXOutlineRow";
+        const isLeafText = role === "AXStaticText" && el.children.length === 0 && (el.textContent || "").trim().length > 0;
+        const isHeading = role === "AXHeading";
+        if (!roleInteractive && !isRow && !isLeafText && !isHeading) continue;
+        if (!isVisible(el)) continue;
+        const title = labelFor(el);
+        const desc = trimStr(el.getAttribute && el.getAttribute("aria-description"));
+        const val = valueFor(el, role);
+        let ok = true;
+        if (roleLow && !role.toLowerCase().includes(roleLow)) ok = false;
+        if (ok && exactLow) {
+          const cands = [title, desc, val].filter(Boolean).map(s => s.toLowerCase());
+          if (!cands.includes(exactLow)) ok = false;
+        }
+        if (ok && textLow) {
+          const hay = [title || "", desc || "", val || ""].join(" ").toLowerCase();
+          if (!hay.includes(textLow)) {
+            if (textParts.length <= 1 || !textParts.some(p => hay.includes(p))) ok = false;
+          }
+        }
+        if (!ok) continue;
+        if (matchIdx === cfg.nth) {
+          if (typeof el.scrollIntoView === "function") {
+            el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+          }
+          const r = el.getBoundingClientRect();
+          const cx = (r.left + r.width / 2) * cfg.zoom;
+          const cy = (r.top + r.height / 2) * cfg.zoom;
+          const disabled = !!el.disabled || el.getAttribute("aria-disabled") === "true";
+          const info = {
+            id: "live",
+            role,
+            enabled: !disabled,
+            focused: document.activeElement === el,
+            actions: roleInteractive ? ["AXPress"] : [],
+            rect: {
+              x: Math.round(cfg.winX + r.left * cfg.zoom),
+              y: Math.round(vpY + r.top * cfg.zoom),
+              w: Math.round(r.width * cfg.zoom),
+              h: Math.round(r.height * cfg.zoom)
+            }
+          };
+          if (title) info.title = title;
+          if (desc) info.desc = desc;
+          if (val !== null) info.value = val;
+          return { vx: cx, vy: cy, info };
+        }
+        matchIdx++;
+      }
+      return null;
+    "#
+    let eval_body_q = quote(eval_body)
+    let tail = "  const evalRes = await tab.cdp.send(\"Runtime.evaluate\", { expression: __expr, returnByValue: true });\n  const hit = (evalRes && evalRes.result && evalRes.result.value) ? evalRes.result.value : null;\n  if (!hit) return null;\n  const x = hit.vx / zoom, y = hit.vy / zoom, val = $qval;\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseMoved\", x, y, button: \"none\", buttons: 0});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mousePressed\", x, y, button: \"left\", buttons: 1, clickCount: 1});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseReleased\", x, y, button: \"left\", buttons: 0, clickCount: 1});\n  await tab.evaluate(() => {\n    const el = document.activeElement;\n    if (!el) return;\n    if (typeof el.select === \"function\") el.select();\n    else if (el.isContentEditable) document.execCommand(\"selectAll\");\n  });\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"rawKeyDown\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"keyUp\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  if (val.length > 0) {\n    await tab.cdp.send(\"Input.insertText\", {text: val});\n  }\n  return hit;"
+    let body = "$eval_head$walker_q + $eval_body_q + \"})()\";\n$tail"
+    let res = with_active_tab(mut state, window_id, body, 15000i64)?
+    if !res.is_object() { return .None }
+    let .Some(vx) = bgcua.types.jf64(res, "vx") else { return .None }
+    let .Some(vy) = bgcua.types.jf64(res, "vy") else { return .None }
+    let info_json = match res.get_view("info") {
+        .Some(iv) => iv.encode(),
+        .None => "{}",
+    }
+    .Some(CdpLiveHit { vx, vy, info_json })
+}
+
+/// Captures the active tab directly via CDP Page.captureScreenshot (produces a live screenshot even when macOS occludes Chrome).
+pub fn capture_screenshot(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    out_path: str,
+    max_width: i32,
+) -> CdpCaptureResult needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let timer = std.time.Timer.start()
+    let body = r#"
+      const shot = await tab.cdp.send("Page.captureScreenshot", { format: "png" });
+      return shot && shot.data ? shot.data : "";
+    "#
+    let res = with_active_tab(mut state, window_id, body, 15000i64)?
+    let .Some(b64) = res.as_str() else {
+        fail BridgeError { message: "CDP Page.captureScreenshot returned no image data" }
+    }
+    if b64.is_empty() {
+        fail BridgeError { message: "CDP Page.captureScreenshot returned empty image data" }
+    }
+    let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.write_base64_image(b64, out_path, max_width)) else {
+        fail BridgeError { message: "Failed to write CDP screenshot to $out_path" }
+    }
+    let parsed = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => { fail BridgeError { message: "Invalid JSON from write_base64_image" } }
+    }
+    if !(bgcua.types.jbool(parsed, "ok") ?? false) {
+        let err = bgcua.types.jstr(parsed, "error") ?? "Failed to write CDP screenshot"
+        fail BridgeError { message: err }
+    }
+    let elapsed = bgcua.types.round_tenths(timer.elapsed_ns().to_f64() / 1000000.0)
+    CdpCaptureResult {
+        path: bgcua.types.jstr(parsed, "path") ?? out_path,
+        width: bgcua.types.ji64(parsed, "width") ?? 0i64,
+        height: bgcua.types.ji64(parsed, "height") ?? 0i64,
+        elapsed_ms: elapsed,
+    }
 }

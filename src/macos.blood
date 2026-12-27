@@ -16,6 +16,7 @@ pub shareable extern service MacSys {
     fn dock_frame(mut out_x: f64, mut out_y: f64, mut out_w: f64, mut out_h: f64) -> i32 = "bgcua_sys_dock_frame";
 
     // Accessibility engine
+    fn ax_web_area_populated(wid: u32, pid: i32, title: [u8]) -> i32 = "bgcua_sys_ax_web_area_populated";
     fn ax_web_area_rect(
         wid: u32,
         pid: i32,
@@ -87,8 +88,9 @@ pub shareable extern service MacSys {
     fn type_text(pid: i32, wid: u32, text: [u8]) -> i32 = "bgcua_sys_type_text";
     fn press_key(pid: i32, wid: u32, keycode: u16, flags_mask: u64) -> i32 = "bgcua_sys_press_key";
 
-    // ScreenCaptureKit capture
+    // ScreenCaptureKit capture & base64 image writer (for CDP screenshot fallback)
     fn capture(wid: u32, out_path: [u8], max_width: i32) -> u64 = "bgcua_sys_capture";
+    fn write_base64_image(b64: [u8], out_path: [u8], max_width: i32) -> u64 = "bgcua_sys_write_base64_image";
 
     // Persistent child process pipe (BrowserMCP stdio)
     fn proc_start(exe: [u8], arg0: [u8]) -> u64 = "bgcua_sys_proc_start";
@@ -126,6 +128,10 @@ pub fn dock_frame() -> Option<bgcua.types.RectInfo> needs { MacSys } {
     } else {
         .None
     }
+}
+
+pub fn web_area_populated(win: bgcua.types.WindowInfo) -> bool needs { MacSys } {
+    MacSys.ax_web_area_populated(win.wid, win.pid, win.title) != 0i32
 }
 
 pub fn web_area_rect(win: bgcua.types.WindowInfo) -> Option<bgcua.types.RectInfo> needs { MacSys } {
