@@ -160,17 +160,28 @@ pub fn ActionOutcome.ok_simple(op: str, elapsed_ms: f64, method: str) -> ActionO
     }
 }
 
+pub struct CdpCachedNode {
+    pub snapshot_id: str,
+    pub node_id: str,
+    pub browser_id: i64,
+    pub vx: f64,
+    pub vy: f64,
+    pub info_json: str,
+}
+
 pub linear struct BridgeState {
     pub proc_handle: u64,
     pub last_id: i64,
+    pub cdp_snap_seq: i64,
+    pub cdp_nodes: Vec<CdpCachedNode>,
 }
 
 pub fn BridgeState.new() -> BridgeState {
-    BridgeState { proc_handle: 0u64, last_id: 0i64 }
+    BridgeState { proc_handle: 0u64, last_id: 0i64, cdp_snap_seq: 0i64, cdp_nodes: [] }
 }
 
 pub fn BridgeState.into_handle(move state: BridgeState) -> u64 {
-    let BridgeState { proc_handle, last_id: _ } = state
+    let BridgeState { proc_handle, last_id: _, cdp_snap_seq: _, cdp_nodes: _ } = state
     proc_handle
 }
 

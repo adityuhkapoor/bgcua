@@ -211,10 +211,21 @@ pub fn dispatch_tool(
                 return "{\"ok\":false,\"error\":\"Window not found\"}"
             }
             let scope = bgcua.types.jstr(args, "scope") ?? "content"
-            let io_flag: i32 = if (bgcua.types.jbool(args, "interactiveOnly") ?? false) { 1i32 } else { 0i32 }
+            let io_bool = bgcua.types.jbool(args, "interactiveOnly") ?? false
             let filter = bgcua.types.jstr(args, "filter") ?? ""
             let max_depth = bgcua.types.ji32(args, "maxDepth") ?? 28i32
             let max_nodes = bgcua.types.ji32(args, "maxNodes") ?? 400i32
+            if bgcua.executor.occluded_browser_id(mut state, win, scope) is .Some(bid) {
+                let cdp_tree_opt: Option<str> = try {
+                    Option.Some(bgcua.bridge.snapshot_tree(mut state, bid, win, io_bool, filter, max_nodes)?)
+                } catch {
+                    bgcua.bridge.BridgeError { .. } => Option.None
+                }
+                if cdp_tree_opt is .Some(tree_json) {
+                    return tree_json
+                }
+            }
+            let io_flag: i32 = if io_bool { 1i32 } else { 0i32 }
             match bgcua.macos.take_buf(bgcua.macos.MacSys.ax_tree(
                 win.wid, win.pid, win.title, scope, io_flag, filter, max_depth, max_nodes,
             )) {

@@ -496,7 +496,7 @@ static AXUIElementRef ax_find_web_area(AXUIElementRef window) {
     NSMutableArray *queue = [NSMutableArray arrayWithObject:@[(__bridge id)window, @0]];
     NSUInteger head = 0;
     int visited = 0;
-    while (head < queue.count && visited < 120) {
+    while (head < queue.count && visited < 500) {
         NSArray *pair = queue[head++];
         AXUIElementRef el = (__bridge AXUIElementRef)pair[0];
         int depth = [pair[1] intValue];
@@ -506,7 +506,7 @@ static AXUIElementRef ax_find_web_area(AXUIElementRef window) {
             CFRetain(el);
             return el;
         }
-        if (depth < 8) {
+        if (depth < 18) {
             for (id childObj in ax_copy_children(el)) {
                 AXUIElementRef child = (__bridge AXUIElementRef)childObj;
                 NSString *cRole = ax_copy_string(child, kAXRoleAttribute) ?: @"";
@@ -523,7 +523,7 @@ static AXUIElementRef ax_find_content_root(AXUIElementRef window) {
     NSUInteger head = 0;
     AXUIElementRef webArea = NULL;
     int visited = 0;
-    while (head < queue.count && visited < 120) {
+    while (head < queue.count && visited < 500) {
         NSArray *pair = queue[head++];
         AXUIElementRef el = (__bridge AXUIElementRef)pair[0];
         int depth = [pair[1] intValue];
@@ -538,7 +538,7 @@ static AXUIElementRef ax_find_content_root(AXUIElementRef window) {
             CFRetain(webArea);
             break;
         }
-        if (depth < 8) {
+        if (depth < 18) {
             for (id childObj in ax_copy_children(el)) {
                 AXUIElementRef child = (__bridge AXUIElementRef)childObj;
                 NSString *cRole = ax_copy_string(child, kAXRoleAttribute) ?: @"";
@@ -575,6 +575,23 @@ int32_t bgcua_sys_dock_frame(double *out_x, double *out_y, double *out_w, double
             }
         }
         return 0;
+    }
+}
+
+int32_t bgcua_sys_ax_web_area_populated(
+    uint32_t wid, int32_t pid,
+    const uint8_t *title_ptr, size_t title_len
+) {
+    @autoreleasepool {
+        NSString *title = nsstr_from_slice(title_ptr, title_len);
+        AXUIElementRef axWin = ax_find_window(wid, pid, title);
+        if (!axWin) return 0;
+        AXUIElementRef webArea = ax_find_web_area(axWin);
+        CFRelease(axWin);
+        if (!webArea) return 0;
+        NSArray *children = ax_copy_children(webArea);
+        CFRelease(webArea);
+        return children.count > 0 ? 1 : 0;
     }
 }
 
@@ -1381,6 +1398,123 @@ int32_t bgcua_sys_press_key(int32_t pid, uint32_t wid, uint16_t keycode, uint64_
 // 6. Window Capture (ScreenCaptureKit + ImageIO)
 // ============================================================================
 
+// Pump the main RunLoop while awaiting ScreenCaptureKit callbacks on the main thread;
+// blocking the main thread on dispatch_semaphore_wait prevents SCScreenshotManager from
+// delivering its completion after NSApplication initializes CGS.
+static BOOL sc_wait_async(volatile int32_t *done_flag, dispatch_semaphore_t sem, double timeout_sec) {
+    if ([NSThread isMainThread]) {
+        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + timeout_sec;
+        while (!__atomic_load_n(done_flag, __ATOMIC_ACQUIRE)) {
+            double rem = deadline - CFAbsoluteTimeGetCurrent();
+            if (rem <= 0.0) return NO;
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, rem < 0.02 ? rem : 0.02, true);
+        }
+        return YES;
+    }
+    int64_t ns = (int64_t)(timeout_sec * (double)NSEC_PER_SEC);
+    return dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, ns)) == 0;
+}
+
+static BOOL write_cgimage_to_path(CGImageRef cgImage, NSString *outPath, int32_t max_width, size_t *outW, size_t *outH, NSString **errOut) {
+    CGImageRef imageToWrite = CGImageRetain(cgImage);
+    size_t srcW = CGImageGetWidth(imageToWrite);
+    size_t srcH = CGImageGetHeight(imageToWrite);
+    if (max_width > 0 && (int32_t)srcW > max_width && srcW > 0 && srcH > 0) {
+        size_t dstW = (size_t)max_width;
+        size_t dstH = (size_t)MAX(1, (int)llround((double)srcH * ((double)max_width / (double)srcW)));
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(NULL, dstW, dstH, 8, 0, cs, (uint32_t)kCGImageAlphaPremultipliedLast);
+        CGColorSpaceRelease(cs);
+        if (ctx) {
+            CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+            CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)dstW, (CGFloat)dstH), imageToWrite);
+            CGImageRef scaled = CGBitmapContextCreateImage(ctx);
+            CGContextRelease(ctx);
+            if (scaled) {
+                CGImageRelease(imageToWrite);
+                imageToWrite = scaled;
+            }
+        }
+    }
+
+    NSURL *url = [NSURL fileURLWithPath:outPath];
+    NSError *dirErr = nil;
+    [[NSFileManager defaultManager] createDirectoryAtURL:[url URLByDeletingLastPathComponent]
+                             withIntermediateDirectories:YES
+                                              attributes:nil
+                                                   error:&dirErr];
+    if (dirErr) {
+        CGImageRelease(imageToWrite);
+        if (errOut) *errOut = dirErr.localizedDescription;
+        return NO;
+    }
+
+    NSString *lower = [outPath lowercaseString];
+    BOOL isJpg = [lower hasSuffix:@".jpg"] || [lower hasSuffix:@".jpeg"];
+    CFStringRef uti = (__bridge CFStringRef)(isJpg ? UTTypeJPEG.identifier : UTTypePNG.identifier);
+    CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, uti, 1, NULL);
+    if (!dest) {
+        CGImageRelease(imageToWrite);
+        if (errOut) *errOut = [NSString stringWithFormat:@"Failed to create image destination at %@", outPath];
+        return NO;
+    }
+    if (isJpg) {
+        NSDictionary *props = @{ (id)kCGImageDestinationLossyCompressionQuality: @(0.85) };
+        CGImageDestinationAddImage(dest, imageToWrite, (__bridge CFDictionaryRef)props);
+    } else {
+        CGImageDestinationAddImage(dest, imageToWrite, NULL);
+    }
+    BOOL ok = CGImageDestinationFinalize(dest);
+    if (outW) *outW = CGImageGetWidth(imageToWrite);
+    if (outH) *outH = CGImageGetHeight(imageToWrite);
+    CFRelease(dest);
+    CGImageRelease(imageToWrite);
+    if (!ok && errOut) {
+        *errOut = [NSString stringWithFormat:@"Failed to write screenshot to %@", outPath];
+    }
+    return ok;
+}
+
+uint64_t bgcua_sys_write_base64_image(
+    const uint8_t *b64_ptr, size_t b64_len,
+    const uint8_t *out_ptr, size_t out_len,
+    int32_t max_width
+) {
+    @autoreleasepool {
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+        NSString *b64 = nsstr_from_slice(b64_ptr, b64_len);
+        NSString *outPath = nsstr_from_slice(out_ptr, out_len);
+        NSData *raw = [[NSData alloc] initWithBase64EncodedString:b64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        if (!raw || raw.length == 0) {
+            return buf_store_json(@{ @"ok": @NO, @"error": @"Invalid base64 screenshot payload" });
+        }
+        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)raw, NULL);
+        if (!src) {
+            return buf_store_json(@{ @"ok": @NO, @"error": @"Failed to decode screenshot image" });
+        }
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+        CFRelease(src);
+        if (!img) {
+            return buf_store_json(@{ @"ok": @NO, @"error": @"Failed to extract CGImage from screenshot" });
+        }
+        size_t imgW = 0, imgH = 0;
+        NSString *errMsg = nil;
+        BOOL ok = write_cgimage_to_path(img, outPath, max_width, &imgW, &imgH, &errMsg);
+        CGImageRelease(img);
+        if (!ok) {
+            return buf_store_json(@{ @"ok": @NO, @"error": errMsg ?: @"Failed to write screenshot" });
+        }
+        double elapsed = round((CFAbsoluteTimeGetCurrent() - t0) * 10000.0) / 10.0;
+        return buf_store_json(@{
+            @"ok": @YES,
+            @"path": outPath,
+            @"width": @(imgW),
+            @"height": @(imgH),
+            @"elapsedMs": @(elapsed),
+        });
+    }
+}
+
 uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len, int32_t max_width) {
     @autoreleasepool {
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
@@ -1395,6 +1529,7 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
         });
 
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block volatile int32_t contentDone = 0;
         __block SCShareableContent *shareable = nil;
         __block NSError *contentErr = nil;
 
@@ -1403,9 +1538,11 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
                                                      completionHandler:^(SCShareableContent *content, NSError *error) {
             shareable = content;
             contentErr = error;
+            __atomic_store_n(&contentDone, 1, __ATOMIC_RELEASE);
             dispatch_semaphore_signal(sem);
+            CFRunLoopWakeUp(CFRunLoopGetMain());
         }];
-        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC))) != 0) {
+        if (!sc_wait_async(&contentDone, sem, 10.0)) {
             return buf_store_json(@{ @"ok": @NO, @"error": @"ScreenCaptureKit timed out listing shareable windows" });
         }
 
@@ -1438,6 +1575,8 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
         cfg.showsCursor = NO;
         cfg.captureResolution = SCCaptureResolutionBest;
 
+        dispatch_semaphore_t capSem = dispatch_semaphore_create(0);
+        __block volatile int32_t capDone = 0;
         __block CGImageRef cgImage = NULL;
         __block NSError *capErr = nil;
         [SCScreenshotManager captureImageWithFilter:filter
@@ -1445,9 +1584,11 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
                                   completionHandler:^(CGImageRef image, NSError *error) {
             if (image) cgImage = CGImageRetain(image);
             capErr = error;
-            dispatch_semaphore_signal(sem);
+            __atomic_store_n(&capDone, 1, __ATOMIC_RELEASE);
+            dispatch_semaphore_signal(capSem);
+            CFRunLoopWakeUp(CFRunLoopGetMain());
         }];
-        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC))) != 0) {
+        if (!sc_wait_async(&capDone, capSem, 10.0)) {
             return buf_store_json(@{ @"ok": @NO, @"error": @"SCScreenshotManager timed out capturing window" });
         }
 
@@ -1456,39 +1597,13 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
             return buf_store_json(@{ @"ok": @NO, @"error": msg });
         }
 
-        NSURL *url = [NSURL fileURLWithPath:outPath];
-        NSError *dirErr = nil;
-        [[NSFileManager defaultManager] createDirectoryAtURL:[url URLByDeletingLastPathComponent]
-                                 withIntermediateDirectories:YES
-                                                  attributes:nil
-                                                       error:&dirErr];
-        if (dirErr) {
-            CGImageRelease(cgImage);
-            return buf_store_json(@{ @"ok": @NO, @"error": dirErr.localizedDescription });
-        }
-
-        NSString *lower = [outPath lowercaseString];
-        BOOL isJpg = [lower hasSuffix:@".jpg"] || [lower hasSuffix:@".jpeg"];
-        CFStringRef uti = (__bridge CFStringRef)(isJpg ? UTTypeJPEG.identifier : UTTypePNG.identifier);
-        CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, uti, 1, NULL);
-        if (!dest) {
-            CGImageRelease(cgImage);
-            return buf_store_json(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Failed to create image destination at %@", outPath] });
-        }
-        if (isJpg) {
-            NSDictionary *props = @{ (id)kCGImageDestinationLossyCompressionQuality: @(0.85) };
-            CGImageDestinationAddImage(dest, cgImage, (__bridge CFDictionaryRef)props);
-        } else {
-            CGImageDestinationAddImage(dest, cgImage, NULL);
-        }
-        BOOL ok = CGImageDestinationFinalize(dest);
-        size_t imgW = CGImageGetWidth(cgImage);
-        size_t imgH = CGImageGetHeight(cgImage);
-        CFRelease(dest);
+        size_t imgW = 0, imgH = 0;
+        NSString *errMsg = nil;
+        BOOL ok = write_cgimage_to_path(cgImage, outPath, 0, &imgW, &imgH, &errMsg);
         CGImageRelease(cgImage);
 
         if (!ok) {
-            return buf_store_json(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Failed to write screenshot to %@", outPath] });
+            return buf_store_json(@{ @"ok": @NO, @"error": errMsg ?: @"Failed to write screenshot" });
         }
 
         double elapsed = round((CFAbsoluteTimeGetCurrent() - t0) * 10000.0) / 10.0;
