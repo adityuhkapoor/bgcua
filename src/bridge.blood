@@ -407,6 +407,98 @@ pub fn run_js(
     }
 }
 
+pub fn native_socket_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BGCUA_NATIVE_SOCKET") is .Some(p) {
+        if !p.is_empty() { return p }
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "$home/Library/Caches/bgcua/bridge.sock"
+}
+
+priv fn bridge_mode() -> str needs { std.sys.Env } {
+    bgcua.types.to_ascii_lower(std.sys.Env.var("BGCUA_BRIDGE") ?? "auto")
+}
+
+/// Attempts a call over bgcua's first-party Native Messaging Unix socket.
+/// Returns `.Some(value)` on success, `.None` if the native host is not connected
+/// (allowing `auto` mode to fall back), or fails with `BridgeError` if the extension
+/// returned an error or `BGCUA_BRIDGE=native` was explicitly required.
+priv fn try_native_call(
+    req_json: str,
+    timeout_ms: i64,
+) -> Option<std.json.Value> needs { std.sys.Env, bgcua.macos.MacSys } fails { BridgeError } {
+    let mode = bridge_mode()
+    if mode == "browsermcp" { return .None }
+    let sock = native_socket_path()
+    let raw_opt = bgcua.macos.take_buf(bgcua.macos.MacSys.sock_call(sock, req_json, timeout_ms))
+    let .Some(raw) = raw_opt else {
+        if mode == "native" {
+            fail BridgeError {
+                message: "bgcua native extension is not connected at $sock; run `bgcua extension install` and load the unpacked extension in chrome://extensions"
+            }
+        }
+        return .None
+    }
+    let parsed = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail BridgeError { message: "bgcua native extension returned invalid JSON" }
+        }
+    }
+    if !(bgcua.types.jbool(parsed, "ok") ?? false) {
+        let err = bgcua.types.jstr(parsed, "error") ?? "native extension command failed"
+        fail BridgeError { message: "bgcua native extension error: $err" }
+    }
+    match parsed.get_view("value") {
+        .Some(v) => {
+            let val = try { std.json.Value.parse(v.encode())? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            .Some(val)
+        }
+        .None => .Some(std.json.Value.Null),
+    }
+}
+
+priv fn try_native_call_secret(
+    tmpl_json: str,
+    file_path: str,
+    opts: SecretFillOptions,
+    timeout_ms: i64,
+) -> Option<std.json.Value> needs { std.sys.Env, bgcua.macos.MacSys } fails { BridgeError } {
+    let mode = bridge_mode()
+    if mode == "browsermcp" { return .None }
+    let sock = native_socket_path()
+    let t_flag: i32 = if opts.trim_newline { 1i32 } else { 0i32 }
+    let d_flag: i32 = if opts.delete_after_read { 1i32 } else { 0i32 }
+    let raw_opt = bgcua.macos.take_buf(bgcua.macos.MacSys.sock_call_secret(
+        sock, tmpl_json, "__BGCUA_SECRET_B64__", file_path, t_flag, d_flag, timeout_ms,
+    ))
+    let .Some(raw) = raw_opt else {
+        if mode == "native" {
+            fail BridgeError { message: "bgcua native secret injection failed (details redacted)" }
+        }
+        return .None
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(raw)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let .Some(parsed) = parsed_opt else {
+        fail BridgeError { message: "bgcua native secret injection failed (details redacted)" }
+    }
+    if !(bgcua.types.jbool(parsed, "ok") ?? false) {
+        fail BridgeError { message: "bgcua native secret injection failed (details redacted)" }
+    }
+    match parsed.get_view("value") {
+        .Some(v) => {
+            let val = try { std.json.Value.parse(v.encode())? } catch { std.json.Bad { .. } => std.json.Value.Null }
+            .Some(val)
+        }
+        .None => .Some(std.json.Value.Null),
+    }
+}
+
 pub fn make_window(
     mut state: bgcua.types.BridgeState,
     url: str,
@@ -416,6 +508,17 @@ pub fn make_window(
     let top = frame.y.to_i64()
     let width = frame.w.to_i64()
     let height = frame.h.to_i64()
+    let native_req = "{\"cmd\":\"make_window\",\"url\":${quote(url)},\"left\":$left,\"top\":$top,\"width\":$width,\"height\":$height}"
+    if try_native_call(native_req, 20000i64)? is .Some(made) {
+        if made.is_array() && made.len() == 2u64 {
+            if made.at_view(0u64) is .Some(v) {
+                if v.as_i64() is .Some(wid) {
+                    if wid >= 0i64 { return wid }
+                }
+            }
+        }
+        fail BridgeError { message: "The bgcua native extension made no window: ${made.encode()}" }
+    }
     let code = "await (async () => {\n  const made = await browser.chrome.call(\"windows.create\", [{url: ${quote(url)}, focused: false, state: \"normal\", left: $left, top: $top, width: $width, height: $height}]);\n  return [made.id, made.tabs[0].id];\n})()"
     let made = run_js(mut state, code, 20000i64)?
     if !made.is_array() || made.len() != 2u64 {
@@ -443,6 +546,10 @@ pub fn load(
     url: str,
     timeout_ms: i64,
 ) -> bool needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let native_req = "{\"cmd\":\"load\",\"windowId\":$window_id,\"url\":${quote(url)},\"timeoutMs\":$timeout_ms}"
+    if try_native_call(native_req, timeout_ms + 10000i64)? is .Some(v) {
+        return v.as_bool() ?? false
+    }
     let code = "await (async () => {\n  const t = (await browser.chrome.call(\"tabs.query\", [{windowId: $window_id, active: true}]))[0];\n  await browser.chrome.call(\"tabs.update\", [t.id, {url: ${quote(url)}}]);\n  const end = Date.now() + $timeout_ms;\n  let done = false;\n  while (!done && Date.now() < end) {\n    await new Promise(r => setTimeout(r, 150));\n    const n = await browser.chrome.call(\"tabs.get\", [t.id]);\n    done = n.status === \"complete\" && !n.pendingUrl;\n  }\n  return done;\n})()"
     let v = run_js(mut state, code, timeout_ms + 10000i64)?
     v.as_bool() ?? false
@@ -452,6 +559,10 @@ pub fn close_window(
     mut state: bgcua.types.BridgeState,
     window_id: i64,
 ) needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let native_req = "{\"cmd\":\"close_window\",\"windowId\":$window_id}"
+    if try_native_call(native_req, 10000i64)?.is_some() {
+        return
+    }
     let code = "await browser.chrome.call(\"windows.remove\", [$window_id]); true"
     let _ = run_js(mut state, code, 20000i64)?
 }
@@ -465,6 +576,10 @@ pub fn find_window(
     let by = bgcua.types.round_i64(bounds.y)
     let bw = bgcua.types.round_i64(bounds.w)
     let bh = bgcua.types.round_i64(bounds.h)
+    let native_req = "{\"cmd\":\"find_window\",\"bx\":$bx,\"by\":$by,\"bw\":$bw,\"bh\":$bh,\"title\":${quote(title)}}"
+    if try_native_call(native_req, 8000i64)? is .Some(v) {
+        return v.as_i64()
+    }
     let code = "await (async () => {\n  const wins = await browser.chrome.call(\"windows.getAll\", [{populate: true}]);\n  const bx = $bx, by = $by, bw = $bw, bh = $bh;\n  const wantTitle = ${quote(title)}.toLowerCase();\n  const near = (a, b) => typeof a === \"number\" && Math.abs(a - b) <= 6;\n  let hits = (wins || []).filter(w => w.state !== \"minimized\" && near(w.left, bx) && near(w.top, by) && near(w.width, bw) && near(w.height, bh));\n  if (hits.length > 1 && wantTitle) {\n    const byTitle = hits.filter(w => {\n      const t = (w.tabs || []).find(x => x.active);\n      const tt = (t && t.title ? t.title : \"\").toLowerCase();\n      return tt && (wantTitle.includes(tt) || tt.includes(wantTitle));\n    });\n    if (byTitle.length > 0) hits = byTitle;\n  }\n  if (hits.length === 1) return hits[0].id;\n  return null;\n})()"
     let res = run_js(mut state, code, 8000i64)?
     res.as_i64()
@@ -487,11 +602,17 @@ pub fn click(
     y: f64,
     opts: ClickOptions,
 ) needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let xs = std.json.encode(x)
+    let ys = std.json.encode(y)
+    let r_js = if opts.right { "true" } else { "false" }
+    let d_js = if opts.double_click { "true" } else { "false" }
+    let native_req = "{\"cmd\":\"click_at\",\"windowId\":$window_id,\"x\":$xs,\"y\":$ys,\"right\":$r_js,\"doubleClick\":$d_js}"
+    if try_native_call(native_req, 15000i64)?.is_some() {
+        return
+    }
     let btn = if opts.right { "right" } else { "left" }
     let buttons = if opts.right { 2i64 } else { 1i64 }
     let clicks = if opts.double_click { 2i64 } else { 1i64 }
-    let xs = std.json.encode(x)
-    let ys = std.json.encode(y)
     let body = "  const x = $xs / zoom, y = $ys / zoom;\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseMoved\", x, y, button: \"none\", buttons: 0});\n  for (let c = 1; c <= $clicks; c++) {\n    await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mousePressed\", x, y, button: \"$btn\", buttons: $buttons, clickCount: c});\n    await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseReleased\", x, y, button: \"$btn\", buttons: 0, clickCount: c});\n  }\n  return true;"
     let _ = with_active_tab(mut state, window_id, body, 15000i64)?
 }
@@ -506,6 +627,10 @@ pub fn fill(
     let xs = std.json.encode(x)
     let ys = std.json.encode(y)
     let qval = quote(value)
+    let native_req = "{\"cmd\":\"fill_at\",\"windowId\":$window_id,\"x\":$xs,\"y\":$ys,\"value\":$qval}"
+    if try_native_call(native_req, 15000i64)?.is_some() {
+        return
+    }
     let body = "  const x = $xs / zoom, y = $ys / zoom, val = $qval;\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseMoved\", x, y, button: \"none\", buttons: 0});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mousePressed\", x, y, button: \"left\", buttons: 1, clickCount: 1});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseReleased\", x, y, button: \"left\", buttons: 0, clickCount: 1});\n  await tab.evaluate(() => {\n    const el = document.activeElement;\n    if (!el) return;\n    if (typeof el.select === \"function\") el.select();\n    else if (el.isContentEditable) document.execCommand(\"selectAll\");\n  });\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"rawKeyDown\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"keyUp\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  if (val.length > 0) {\n    await tab.cdp.send(\"Input.insertText\", {text: val});\n  }\n  return true;"
     let _ = with_active_tab(mut state, window_id, body, 15000i64)?
 }
@@ -523,6 +648,10 @@ pub fn fill_secret(
 ) needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
     let xs = std.json.encode(x)
     let ys = std.json.encode(y)
+    let native_tmpl = "{\"cmd\":\"fill_at\",\"windowId\":$window_id,\"x\":$xs,\"y\":$ys,\"secretB64\":\"__BGCUA_SECRET_B64__\",\"isSecret\":true}"
+    if try_native_call_secret(native_tmpl, file_path, opts, 15000i64)?.is_some() {
+        return
+    }
     let head = "  const x = $xs / zoom, y = $ys / zoom;\n"
     let rest = r#"
   const __b64 = "__BGCUA_SECRET_B64__";
@@ -560,6 +689,10 @@ pub fn scroll(
     let ys = std.json.encode(y)
     let ndx = -(delta_x.to_i64())
     let ndy = -(delta_y.to_i64())
+    let native_req = "{\"cmd\":\"scroll\",\"windowId\":$window_id,\"x\":$xs,\"y\":$ys,\"dx\":$ndx,\"dy\":$ndy}"
+    if try_native_call(native_req, 15000i64)?.is_some() {
+        return
+    }
     let head = "  const x = $xs / zoom, y = $ys / zoom, dx = $ndx, dy = $ndy;\n"
     let mid = "  const before = await tab.evaluate(() => ({ x: window.scrollX || 0, y: window.scrollY || 0 }));\n"
     let wheel = "  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseWheel\", x, y, deltaX: dx, deltaY: dy});\n"
@@ -577,6 +710,10 @@ pub fn key(
     let spec = cdp_key_spec(key_name, modifiers)
     let qkey = quote(spec.key)
     let qcode = quote(spec.code)
+    let native_req = "{\"cmd\":\"key\",\"windowId\":$window_id,\"key\":$qkey,\"code\":$qcode,\"vk\":${spec.vk},\"modMask\":${spec.mod_mask}}"
+    if try_native_call(native_req, 15000i64)?.is_some() {
+        return
+    }
     let text_part = match spec.text {
         .Some(t) => ", text: ${quote(t)}, unmodifiedText: ${quote(t)}",
         .None => "",
@@ -645,14 +782,24 @@ pub fn viewport_rect(
     window_id: i64,
     win: bgcua.types.WindowInfo,
 ) -> Option<bgcua.types.RectInfo> needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } {
-    let body = r#"
-      const m = await tab.evaluate(() => ({ w: window.innerWidth || 0, h: window.innerHeight || 0 }));
-      return { w: (m && m.w ? m.w : 0) * zoom, h: (m && m.h ? m.h : 0) * zoom };
-    "#
-    let res_opt: Option<std.json.Value> = try {
-        Option.Some(with_active_tab(mut state, window_id, body, 10000i64)?)
+    let native_opt: Option<std.json.Value> = try {
+        try_native_call("{\"cmd\":\"viewport\",\"windowId\":$window_id}", 8000i64)?
     } catch {
         BridgeError { .. } => Option.None
+    }
+    let res_opt: Option<std.json.Value> = match native_opt {
+        .Some(v) => Option.Some(v),
+        .None => {
+            let body = r#"
+              const m = await tab.evaluate(() => ({ w: window.innerWidth || 0, h: window.innerHeight || 0 }));
+              return { w: (m && m.w ? m.w : 0) * zoom, h: (m && m.h ? m.h : 0) * zoom };
+            "#
+            try {
+                Option.Some(with_active_tab(mut state, window_id, body, 10000i64)?)
+            } catch {
+                BridgeError { .. } => Option.None
+            }
+        }
     }
     let .Some(res) = res_opt else { return .None }
     let vw = bgcua.types.jf64(res, "w") ?? 0.0
@@ -669,6 +816,12 @@ pub fn read_text(
     max_chars: i32,
 ) -> CdpTextResult needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
     let mc = std.num.max(1i32, max_chars)
+    if try_native_call("{\"cmd\":\"read_text\",\"windowId\":$window_id,\"maxChars\":$mc}", 15000i64)? is .Some(res) {
+        return CdpTextResult {
+            text: bgcua.types.jstr(res, "text") ?? "",
+            truncated: bgcua.types.jbool(res, "truncated") ?? false,
+        }
+    }
     let head = "  const res = await tab.evaluate(() => {\n    const maxChars = $mc;\n"
     let rest = r#"
         const root = document.body || document.documentElement;
@@ -959,7 +1112,11 @@ pub fn snapshot_tree(
     "#
     let eval_body_q = quote(eval_body)
     let body = "$eval_head$walker_q + $eval_body_q + \"})()\";\n  const evalRes = await tab.cdp.send(\"Runtime.evaluate\", { expression: __expr, returnByValue: true });\n  return (evalRes && evalRes.result && evalRes.result.value) ? evalRes.result.value : { walked: 0, nodes: [] };"
-    let res = with_active_tab(mut state, window_id, body, 15000i64)?
+    let native_req = "{\"cmd\":\"snapshot_tree\",\"windowId\":$window_id,\"interactiveOnly\":$io_js,\"filter\":$qfilter,\"maxNodes\":$max_n,\"winX\":$wx,\"winY\":$wy,\"winH\":$wh}"
+    let res = match try_native_call(native_req, 15000i64)? {
+        .Some(v) => v,
+        .None => with_active_tab(mut state, window_id, body, 15000i64)?,
+    }
 
     state.cdp_snap_seq = state.cdp_snap_seq + 1i64
     let snap_id = "cdp_s${state.cdp_snap_seq}"
@@ -1105,7 +1262,11 @@ pub fn find_live(
     "#
     let eval_body_q = quote(eval_body)
     let body = "$eval_head$walker_q + $eval_body_q + \"})()\";\n  const evalRes = await tab.cdp.send(\"Runtime.evaluate\", { expression: __expr, returnByValue: true });\n  return (evalRes && evalRes.result && evalRes.result.value) ? evalRes.result.value : null;"
-    let res = with_active_tab(mut state, window_id, body, 12000i64)?
+    let native_req = "{\"cmd\":\"find_live\",\"windowId\":$window_id,\"role\":$qrole,\"text\":$qtext,\"exactText\":$qexact,\"nth\":$nth,\"scroll\":$scroll_js,\"winX\":$wx,\"winY\":$wy,\"winH\":$wh}"
+    let res = match try_native_call(native_req, 12000i64)? {
+        .Some(v) => v,
+        .None => with_active_tab(mut state, window_id, body, 12000i64)?,
+    }
     if !res.is_object() { return .None }
     let .Some(vx) = bgcua.types.jf64(res, "vx") else { return .None }
     let .Some(vy) = bgcua.types.jf64(res, "vy") else { return .None }
@@ -1209,7 +1370,13 @@ pub fn click_live(
     let eval_body_q = quote(eval_body)
     let tail = "  const evalRes = await tab.cdp.send(\"Runtime.evaluate\", { expression: __expr, returnByValue: true });\n  const hit = (evalRes && evalRes.result && evalRes.result.value) ? evalRes.result.value : null;\n  if (!hit) return null;\n  const x = hit.vx / zoom, y = hit.vy / zoom;\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseMoved\", x, y, button: \"none\", buttons: 0});\n  for (let c = 1; c <= $clicks; c++) {\n    await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mousePressed\", x, y, button: \"$btn\", buttons: $buttons, clickCount: c});\n    await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseReleased\", x, y, button: \"$btn\", buttons: 0, clickCount: c});\n  }\n  return hit;"
     let body = "$eval_head$walker_q + $eval_body_q + \"})()\";\n$tail"
-    let res = with_active_tab(mut state, window_id, body, 15000i64)?
+    let r_js = if opts.right { "true" } else { "false" }
+    let d_js = if opts.double_click { "true" } else { "false" }
+    let native_req = "{\"cmd\":\"click_live\",\"windowId\":$window_id,\"role\":$qrole,\"text\":$qtext,\"exactText\":$qexact,\"nth\":$nth,\"right\":$r_js,\"doubleClick\":$d_js,\"winX\":$wx,\"winY\":$wy,\"winH\":$wh}"
+    let res = match try_native_call(native_req, 15000i64)? {
+        .Some(v) => v,
+        .None => with_active_tab(mut state, window_id, body, 15000i64)?,
+    }
     if !res.is_object() { return .None }
     let .Some(vx) = bgcua.types.jf64(res, "vx") else { return .None }
     let .Some(vy) = bgcua.types.jf64(res, "vy") else { return .None }
@@ -1311,7 +1478,11 @@ pub fn fill_live(
     let eval_body_q = quote(eval_body)
     let tail = "  const evalRes = await tab.cdp.send(\"Runtime.evaluate\", { expression: __expr, returnByValue: true });\n  const hit = (evalRes && evalRes.result && evalRes.result.value) ? evalRes.result.value : null;\n  if (!hit) return null;\n  const x = hit.vx / zoom, y = hit.vy / zoom, val = $qval;\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseMoved\", x, y, button: \"none\", buttons: 0});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mousePressed\", x, y, button: \"left\", buttons: 1, clickCount: 1});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseReleased\", x, y, button: \"left\", buttons: 0, clickCount: 1});\n  await tab.evaluate(() => {\n    const el = document.activeElement;\n    if (!el) return;\n    if (typeof el.select === \"function\") el.select();\n    else if (el.isContentEditable) document.execCommand(\"selectAll\");\n  });\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"rawKeyDown\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"keyUp\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  if (val.length > 0) {\n    await tab.cdp.send(\"Input.insertText\", {text: val});\n  }\n  return hit;"
     let body = "$eval_head$walker_q + $eval_body_q + \"})()\";\n$tail"
-    let res = with_active_tab(mut state, window_id, body, 15000i64)?
+    let native_req = "{\"cmd\":\"fill_live\",\"windowId\":$window_id,\"role\":$qrole,\"text\":$qtext,\"exactText\":$qexact,\"nth\":$nth,\"value\":$qval,\"winX\":$wx,\"winY\":$wy,\"winH\":$wh}"
+    let res = match try_native_call(native_req, 15000i64)? {
+        .Some(v) => v,
+        .None => with_active_tab(mut state, window_id, body, 15000i64)?,
+    }
     if !res.is_object() { return .None }
     let .Some(vx) = bgcua.types.jf64(res, "vx") else { return .None }
     let .Some(vy) = bgcua.types.jf64(res, "vy") else { return .None }
@@ -1438,7 +1609,11 @@ pub fn fill_live_secret(
   return hit;
 "#
     let body = "$eval_head$walker_q + $eval_body_q + \"})()\";\n$tail"
-    let res = with_active_tab_secret(mut state, window_id, body, file_path, opts.trim_newline, opts.delete_after_read, 15000i64)?
+    let native_tmpl = "{\"cmd\":\"fill_live\",\"windowId\":$window_id,\"role\":$qrole,\"text\":$qtext,\"exactText\":$qexact,\"nth\":$nth,\"secretB64\":\"__BGCUA_SECRET_B64__\",\"isSecret\":true,\"winX\":$wx,\"winY\":$wy,\"winH\":$wh}"
+    let res = match try_native_call_secret(native_tmpl, file_path, opts, 15000i64)? {
+        .Some(v) => v,
+        .None => with_active_tab_secret(mut state, window_id, body, file_path, opts.trim_newline, opts.delete_after_read, 15000i64)?,
+    }
     if !res.is_object() { return .None }
     let .Some(vx) = bgcua.types.jf64(res, "vx") else { return .None }
     let .Some(vy) = bgcua.types.jf64(res, "vy") else { return .None }
@@ -1484,7 +1659,10 @@ pub fn collect_sensitive_window_rects(
     let tail_q = quote(body_tail)
     let body = "  const __cfgJson = JSON.stringify({ winH: $wh, zoom });\n  const __expr = \"(() => { const cfg = \" + __cfgJson + \";\" + $walker_q + $tail_q + \"})()\";\n  const evalRes = await tab.cdp.send(\"Runtime.evaluate\", { expression: __expr, returnByValue: true });\n  return (evalRes && evalRes.result && evalRes.result.value) ? evalRes.result.value : [];"
     let res_opt: Option<std.json.Value> = try {
-        Option.Some(with_active_tab(mut state, window_id, body, 8000i64)?)
+        match try_native_call("{\"cmd\":\"sensitive_rects\",\"windowId\":$window_id,\"winH\":$wh}", 8000i64)? {
+            .Some(v) => Option.Some(v),
+            .None => Option.Some(with_active_tab(mut state, window_id, body, 8000i64)?),
+        }
     } catch {
         BridgeError { .. } => Option.None
     }
@@ -1524,7 +1702,10 @@ pub fn capture_screenshot(
     "#
     let rect_tail_q = quote(rect_tail)
     let body = "  const __expr = \"(() => {\" + $walker_q + $rect_tail_q + \"})()\";\n  const mRes = await tab.cdp.send(\"Runtime.evaluate\", { expression: __expr, returnByValue: true });\n  const meta = (mRes && mRes.result && mRes.result.value) ? mRes.result.value : { rects: [], vw: 0, vh: 0 };\n  const shot = await tab.cdp.send(\"Page.captureScreenshot\", { format: \"png\" });\n  return { data: (shot && shot.data) ? shot.data : \"\", rects: meta.rects || [], vw: meta.vw || 0, vh: meta.vh || 0 };"
-    let res = with_active_tab(mut state, window_id, body, 15000i64)?
+    let res = match try_native_call("{\"cmd\":\"capture_tab\",\"windowId\":$window_id}", 15000i64)? {
+        .Some(v) => v,
+        .None => with_active_tab(mut state, window_id, body, 15000i64)?,
+    }
     let b64 = bgcua.types.jstr(res, "data") ?? ""
     if b64.is_empty() {
         fail BridgeError { message: "CDP Page.captureScreenshot returned empty image data" }

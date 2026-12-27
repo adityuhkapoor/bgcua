@@ -1,0 +1,144 @@
+namespace bgcua.extension
+
+pub const HOST_NAME: str = "com.bgcua.host"
+pub const EXTENSION_ID: str = "opnkieaeikcamimnlplcneafagnfahch"
+
+pub fn share_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "$home/.local/share/bgcua"
+}
+
+pub fn installed_extension_dir() -> str needs { std.sys.Env } {
+    let base = share_dir()
+    "$base/extension"
+}
+
+pub fn launcher_path() -> str needs { std.sys.Env } {
+    let base = share_dir()
+    "$base/bgcua-native-host"
+}
+
+pub fn host_manifest_json(launcher: str) -> str {
+    let qname = std.json.encode(HOST_NAME)
+    let qpath = std.json.encode(launcher)
+    let origin = "chrome-extension://$EXTENSION_ID/"
+    let qorigin = std.json.encode(origin)
+    "{\n  \"name\": $qname,\n  \"description\": \"bgcua first-party Native Messaging bridge\",\n  \"path\": $qpath,\n  \"type\": \"stdio\",\n  \"allowed_origins\": [\n    $qorigin\n  ]\n}\n"
+}
+
+priv fn write_manifest(dir: str, manifest_json: str) -> Option<str> needs { std.sys.Fs } {
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok { return .None }
+    let full = "$dir/$HOST_NAME.json"
+    let wr_ok = try {
+        std.sys.Fs.write(full, std.bytes.of_str(manifest_json))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if wr_ok { .Some(full) } else { .None }
+}
+
+priv fn path_exists_dir(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.list(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn install() -> str needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let base = share_dir()
+    let ext_dir = installed_extension_dir()
+    let launcher = launcher_path()
+    let exe = bgcua.macos.take_buf(bgcua.macos.MacSys.self_exe_path()) ?? "$home/.local/bin/bgcua"
+
+    let _ = try { std.sys.Fs.make_dir_all(base)?; true } catch { std.sys.IoError { .. } => false }
+
+    // Write tiny POSIX launcher (Chrome invokes native hosts with no subcommand args)
+    let script = "#!/bin/sh\nexec \"$exe\" native-host \"$@\"\n"
+    let launcher_ok = try {
+        std.sys.Fs.write(launcher, std.bytes.of_str(script))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !launcher_ok {
+        return "{\"ok\":false,\"error\":\"Failed to write native-host launcher at $launcher\"}"
+    }
+    let _ = bgcua.macos.MacSys.chmod_path(launcher, 493i32) // 0755
+
+    let manifest = host_manifest_json(launcher)
+    let written: Vec<str> = []
+
+    // Always install for Google Chrome
+    let chrome_dir = "$home/Library/Application Support/Google/Chrome/NativeMessagingHosts"
+    if write_manifest(chrome_dir, manifest) is .Some(p) { written.push(move p) }
+
+    // Also register for Chromium-family browsers present on this Mac
+    let extra_roots: Vec<str> = [
+        "$home/Library/Application Support/Chromium",
+        "$home/Library/Application Support/BraveSoftware/Brave-Browser",
+        "$home/Library/Application Support/Microsoft Edge",
+        "$home/Library/Application Support/Arc/User Data",
+    ]
+    for root in extra_roots {
+        if path_exists_dir(root) {
+            let nm_dir = "$root/NativeMessagingHosts"
+            if write_manifest(nm_dir, manifest) is .Some(p) { written.push(move p) }
+        }
+    }
+
+    let man_buf = std.bytes.Bytes.with_capacity(256u64)
+    man_buf.push_byte('[')
+    let i: u64 = 0u64
+    while i < written.len() {
+        if i > 0u64 { man_buf.push_byte(',') }
+        bgcua.types.push_json_str(mut man_buf, written[i])
+        i = i + 1u64
+    }
+    man_buf.push_byte(']')
+    let manifests_json = try { man_buf.to_str()? } catch { std.Malformed { .. } => "[]" }
+
+    let q_id = std.json.encode(EXTENSION_ID)
+    let q_ext = std.json.encode(ext_dir)
+    let q_launch = std.json.encode(launcher)
+    let q_sock = std.json.encode(bgcua.bridge.native_socket_path())
+    let q_next = std.json.encode("Open chrome://extensions, enable Developer Mode, click Load unpacked, and select $ext_dir")
+    "{\"ok\":true,\"hostName\":\"$HOST_NAME\",\"extensionId\":$q_id,\"extensionDir\":$q_ext,\"launcher\":$q_launch,\"socket\":$q_sock,\"manifests\":$manifests_json,\"nextStep\":$q_next}"
+}
+
+pub fn status() -> str needs { std.sys.Env, bgcua.macos.MacSys } {
+    let sock = bgcua.bridge.native_socket_path()
+    let q_sock = std.json.encode(sock)
+    let q_id = std.json.encode(EXTENSION_ID)
+    let q_ext = std.json.encode(installed_extension_dir())
+    let raw_opt = bgcua.macos.take_buf(bgcua.macos.MacSys.sock_call(sock, "{\"cmd\":\"ping\"}", 1500i64))
+    match raw_opt {
+        .Some(raw) => {
+            let parsed_opt: Option<std.json.Value> = try {
+                Option.Some(std.json.Value.parse(raw)?)
+            } catch {
+                std.json.Bad { .. } => Option.None
+            }
+            if parsed_opt is .Some(v) {
+                if bgcua.types.jbool(v, "ok") ?? false {
+                    let info_json = match v.get_view("value") {
+                        .Some(iv) => iv.encode(),
+                        .None => "{}",
+                    }
+                    return "{\"ok\":true,\"connected\":true,\"socket\":$q_sock,\"extensionId\":$q_id,\"extensionDir\":$q_ext,\"info\":$info_json}"
+                }
+            }
+            "{\"ok\":true,\"connected\":false,\"socket\":$q_sock,\"extensionId\":$q_id,\"extensionDir\":$q_ext}"
+        }
+        .None => "{\"ok\":true,\"connected\":false,\"socket\":$q_sock,\"extensionId\":$q_id,\"extensionDir\":$q_ext}",
+    }
+}

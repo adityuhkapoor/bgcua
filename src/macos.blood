@@ -126,6 +126,21 @@ pub shareable extern service MacSys {
     ) -> i32 = "bgcua_sys_proc_write_secret";
     fn proc_readline(handle: u64, timeout_ms: i64) -> u64 = "bgcua_sys_proc_readline";
     fn proc_close(handle: u64) = "bgcua_sys_proc_close";
+
+    // First-party Chrome Native Messaging host & Unix domain socket bridge
+    fn chmod_path(path: [u8], mode: i32) -> i32 = "bgcua_sys_chmod";
+    fn self_exe_path() -> u64 = "bgcua_sys_self_exe_path";
+    fn native_host_run(sock_path: [u8]) -> i32 = "bgcua_sys_native_host_run";
+    fn sock_call(sock_path: [u8], req: [u8], timeout_ms: i64) -> u64 = "bgcua_sys_sock_call";
+    fn sock_call_secret(
+        sock_path: [u8],
+        tmpl: [u8],
+        placeholder: [u8],
+        file: [u8],
+        trim_nl: i32,
+        delete_after: i32,
+        timeout_ms: i64,
+    ) -> u64 = "bgcua_sys_sock_call_secret";
 }
 
 pub fn take_buf(handle: u64) -> Option<str> needs { MacSys } {

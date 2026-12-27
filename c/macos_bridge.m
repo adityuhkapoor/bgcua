@@ -13,6 +13,8 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
@@ -22,8 +24,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -2685,5 +2689,508 @@ void bgcua_sys_proc_close(uint64_t handle) {
             g_proc_count--;
             return;
         }
+    }
+}
+
+// ============================================================================
+// 8. First-Party Chrome Native Messaging Host & Unix Domain Socket Bridge
+// ============================================================================
+
+#define BGCUA_NM_MAX_FRAME (32u * 1024u * 1024u)
+
+int32_t bgcua_sys_chmod(const uint8_t *path_ptr, size_t path_len, int32_t mode) {
+    if (!path_ptr || path_len == 0) return 0;
+    char *path = (char *)malloc(path_len + 1);
+    if (!path) return 0;
+    memcpy(path, path_ptr, path_len);
+    path[path_len] = '\0';
+    int ok = (chmod(path, (mode_t)mode) == 0) ? 1 : 0;
+    free(path);
+    return ok;
+}
+
+uint64_t bgcua_sys_self_exe_path(void) {
+    uint32_t sz = 0;
+    (void)_NSGetExecutablePath(NULL, &sz);
+    if (sz == 0) return 0;
+    char *raw = (char *)malloc(sz + 1);
+    if (!raw) return 0;
+    if (_NSGetExecutablePath(raw, &sz) != 0) {
+        free(raw);
+        return 0;
+    }
+    char resolved[PATH_MAX];
+    const char *out = realpath(raw, resolved) ? resolved : raw;
+    uint64_t h = buf_store_bytes((const uint8_t *)out, strlen(out));
+    free(raw);
+    return h;
+}
+
+static int write_all_fd(int fd, const uint8_t *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, data + sent, len - sent);
+        if (n > 0) {
+            sent += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            if (poll(&pfd, 1, 2000) <= 0) return 0;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int read_exact_fd(int fd, uint8_t *dst, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, dst + got, len - got);
+        if (n > 0) {
+            got += (size_t)n;
+        } else if (n == 0) {
+            return 0;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int nm_write_frame(int fd, const uint8_t *data, uint32_t len) {
+    uint8_t hdr[4];
+    hdr[0] = (uint8_t)(len & 0xFFu);
+    hdr[1] = (uint8_t)((len >> 8) & 0xFFu);
+    hdr[2] = (uint8_t)((len >> 16) & 0xFFu);
+    hdr[3] = (uint8_t)((len >> 24) & 0xFFu);
+    if (!write_all_fd(fd, hdr, 4)) return 0;
+    return write_all_fd(fd, data, len);
+}
+
+static volatile sig_atomic_t g_nm_stop = 0;
+static void nm_sig_handler(int sig) {
+    (void)sig;
+    g_nm_stop = 1;
+}
+
+typedef struct {
+    int fd;
+    uint8_t *rx;
+    size_t rx_len;
+    size_t rx_cap;
+    int64_t pending_id;
+    int waiting_reply;
+} BgSockClient;
+
+// Runs the Chrome Native Messaging host loop:
+// - Binds a user-private Unix domain socket at sock_path (0600).
+// - Relays newline-delimited JSON requests from local bgcua CLI/MCP clients to Chrome
+//   over 4-byte LE native-messaging framing on stdout, and routes replies from stdin
+//   back to the originating client socket.
+int32_t bgcua_sys_native_host_run(const uint8_t *sock_ptr, size_t sock_len) {
+    @autoreleasepool {
+        if (!sock_ptr || sock_len == 0 || sock_len >= sizeof(((struct sockaddr_un *)0)->sun_path)) {
+            return 1;
+        }
+        char sock_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
+        memcpy(sock_path, sock_ptr, sock_len);
+        sock_path[sock_len] = '\0';
+
+        NSString *nsPath = [NSString stringWithUTF8String:sock_path];
+        if (nsPath) {
+            NSString *dir = [nsPath stringByDeletingLastPathComponent];
+            [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+        }
+
+        signal(SIGPIPE, SIG_IGN);
+        g_nm_stop = 0;
+        signal(SIGTERM, nm_sig_handler);
+        signal(SIGINT, nm_sig_handler);
+
+        (void)unlink(sock_path);
+        int srv_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (srv_fd < 0) return 1;
+
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        memcpy(addr.sun_path, sock_path, sock_len + 1);
+        if (bind(srv_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            close(srv_fd);
+            return 1;
+        }
+        (void)chmod(sock_path, 0600);
+        if (listen(srv_fd, 32) != 0) {
+            close(srv_fd);
+            (void)unlink(sock_path);
+            return 1;
+        }
+
+        BgSockClient clients[32];
+        memset(clients, 0, sizeof(clients));
+        for (int i = 0; i < 32; i++) clients[i].fd = -1;
+        int64_t next_id = 1;
+
+        while (!g_nm_stop) {
+            struct pollfd pfds[34];
+            int p_map[34];
+            int nfds = 0;
+
+            pfds[nfds] = (struct pollfd){ .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
+            p_map[nfds++] = -1;
+            pfds[nfds] = (struct pollfd){ .fd = srv_fd, .events = POLLIN, .revents = 0 };
+            p_map[nfds++] = -2;
+
+            for (int i = 0; i < 32; i++) {
+                if (clients[i].fd >= 0 && !clients[i].waiting_reply) {
+                    pfds[nfds] = (struct pollfd){ .fd = clients[i].fd, .events = POLLIN, .revents = 0 };
+                    p_map[nfds++] = i;
+                }
+            }
+
+            int pr = poll(pfds, (nfds_t)nfds, 500);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (pr == 0) continue;
+
+            // 1. Incoming reply frame from Chrome Native Messaging stdin
+            if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+                uint8_t hdr[4];
+                if (!read_exact_fd(STDIN_FILENO, hdr, 4)) {
+                    break; // Chrome closed native messaging pipe
+                }
+                uint32_t frame_len = (uint32_t)hdr[0]
+                    | ((uint32_t)hdr[1] << 8)
+                    | ((uint32_t)hdr[2] << 16)
+                    | ((uint32_t)hdr[3] << 24);
+                if (frame_len == 0 || frame_len > BGCUA_NM_MAX_FRAME) {
+                    break;
+                }
+                uint8_t *payload = (uint8_t *)malloc(frame_len + 1);
+                if (!payload) break;
+                if (!read_exact_fd(STDIN_FILENO, payload, frame_len)) {
+                    free(payload);
+                    break;
+                }
+                payload[frame_len] = '\n';
+
+                @autoreleasepool {
+                    NSData *d = [NSData dataWithBytesNoCopy:payload length:frame_len freeWhenDone:NO];
+                    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+                    int64_t reply_id = -1;
+                    if ([obj isKindOfClass:[NSDictionary class]]) {
+                        NSNumber *idNum = ((NSDictionary *)obj)[@"id"];
+                        if ([idNum isKindOfClass:[NSNumber class]]) reply_id = [idNum longLongValue];
+                    }
+                    for (int i = 0; i < 32; i++) {
+                        if (clients[i].fd >= 0 && clients[i].waiting_reply && clients[i].pending_id == reply_id) {
+                            (void)write_all_fd(clients[i].fd, payload, frame_len + 1);
+                            close(clients[i].fd);
+                            free(clients[i].rx);
+                            clients[i].fd = -1;
+                            clients[i].rx = NULL;
+                            clients[i].rx_len = 0;
+                            clients[i].rx_cap = 0;
+                            clients[i].waiting_reply = 0;
+                            clients[i].pending_id = 0;
+                            break;
+                        }
+                    }
+                }
+                secret_secure_zero(payload, frame_len);
+                free(payload);
+            }
+
+            // 2. Accept new local bgcua client connection
+            if (pfds[1].revents & POLLIN) {
+                int cfd = accept(srv_fd, NULL, NULL);
+                if (cfd >= 0) {
+                    int slot = -1;
+                    for (int i = 0; i < 32; i++) {
+                        if (clients[i].fd < 0) { slot = i; break; }
+                    }
+                    if (slot >= 0) {
+                        clients[slot].fd = cfd;
+                        clients[slot].rx = NULL;
+                        clients[slot].rx_len = 0;
+                        clients[slot].rx_cap = 0;
+                        clients[slot].waiting_reply = 0;
+                        clients[slot].pending_id = 0;
+                    } else {
+                        close(cfd);
+                    }
+                }
+            }
+
+            // 3. Read newline-delimited request from clients and forward to Chrome stdout
+            for (int pi = 2; pi < nfds; pi++) {
+                if (!(pfds[pi].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+                int slot = p_map[pi];
+                BgSockClient *c = &clients[slot];
+                if (c->fd < 0) continue;
+
+                uint8_t tmp[4096];
+                ssize_t n = read(c->fd, tmp, sizeof(tmp));
+                if (n > 0) {
+                    size_t need = c->rx_len + (size_t)n;
+                    if (need > BGCUA_NM_MAX_FRAME) {
+                        close(c->fd); free(c->rx); c->fd = -1; c->rx = NULL;
+                        continue;
+                    }
+                    if (need > c->rx_cap) {
+                        size_t next = c->rx_cap == 0 ? 4096 : c->rx_cap * 2;
+                        while (next < need) next *= 2;
+                        uint8_t *grown = (uint8_t *)realloc(c->rx, next);
+                        if (!grown) { close(c->fd); free(c->rx); c->fd = -1; c->rx = NULL; continue; }
+                        c->rx = grown;
+                        c->rx_cap = next;
+                    }
+                    memcpy(c->rx + c->rx_len, tmp, (size_t)n);
+                    c->rx_len += (size_t)n;
+
+                    uint8_t *nl = (uint8_t *)memchr(c->rx, '\n', c->rx_len);
+                    if (nl) {
+                        size_t line_len = (size_t)(nl - c->rx);
+                        @autoreleasepool {
+                            NSData *lineData = [NSData dataWithBytesNoCopy:c->rx length:line_len freeWhenDone:NO];
+                            id parsed = [NSJSONSerialization JSONObjectWithData:lineData
+                                                                        options:NSJSONReadingMutableContainers
+                                                                          error:nil];
+                            if ([parsed isKindOfClass:[NSMutableDictionary class]]) {
+                                int64_t rid = next_id++;
+                                ((NSMutableDictionary *)parsed)[@"id"] = @(rid);
+                                NSData *framed = [NSJSONSerialization dataWithJSONObject:parsed
+                                                                                 options:NSJSONWritingWithoutEscapingSlashes
+                                                                                   error:nil];
+                                if (framed && framed.length <= BGCUA_NM_MAX_FRAME &&
+                                    nm_write_frame(STDOUT_FILENO, (const uint8_t *)framed.bytes, (uint32_t)framed.length)) {
+                                    c->pending_id = rid;
+                                    c->waiting_reply = 1;
+                                } else {
+                                    close(c->fd); c->fd = -1;
+                                }
+                            } else {
+                                const char *bad = "{\"ok\":false,\"error\":\"invalid request json\"}\n";
+                                (void)write_all_fd(c->fd, (const uint8_t *)bad, strlen(bad));
+                                close(c->fd); c->fd = -1;
+                            }
+                        }
+                        secret_secure_zero(c->rx, c->rx_len);
+                        free(c->rx);
+                        c->rx = NULL;
+                        c->rx_len = 0;
+                        c->rx_cap = 0;
+                    }
+                } else {
+                    close(c->fd);
+                    secret_secure_zero(c->rx, c->rx_len);
+                    free(c->rx);
+                    c->fd = -1;
+                    c->rx = NULL;
+                    c->rx_len = 0;
+                    c->rx_cap = 0;
+                }
+            }
+        }
+
+        for (int i = 0; i < 32; i++) {
+            if (clients[i].fd >= 0) close(clients[i].fd);
+            if (clients[i].rx) {
+                secret_secure_zero(clients[i].rx, clients[i].rx_len);
+                free(clients[i].rx);
+            }
+        }
+        close(srv_fd);
+        (void)unlink(sock_path);
+        return 0;
+    }
+}
+
+static uint64_t sock_roundtrip_connected(int fd, const uint8_t *payload, size_t payload_len, int64_t timeout_ms) {
+    if (!write_all_fd(fd, payload, payload_len)) {
+        close(fd);
+        return 0;
+    }
+
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + ((double)timeout_ms / 1000.0);
+    uint8_t *rx = NULL;
+    size_t rx_len = 0, rx_cap = 0;
+
+    for (;;) {
+        if (rx_len > 0) {
+            uint8_t *nl = (uint8_t *)memchr(rx, '\n', rx_len);
+            if (nl) {
+                size_t line_len = (size_t)(nl - rx);
+                uint64_t h = buf_store_bytes(rx, line_len);
+                free(rx);
+                close(fd);
+                return h;
+            }
+        }
+        double rem = deadline - CFAbsoluteTimeGetCurrent();
+        if (rem <= 0.0) break;
+        int poll_ms = (int)(rem * 1000.0);
+        if (poll_ms < 1) poll_ms = 1;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, poll_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+
+        uint8_t tmp[4096];
+        ssize_t n = read(fd, tmp, sizeof(tmp));
+        if (n > 0) {
+            size_t need = rx_len + (size_t)n;
+            if (need > BGCUA_NM_MAX_FRAME) break;
+            if (need > rx_cap) {
+                size_t next = rx_cap == 0 ? 8192 : rx_cap * 2;
+                while (next < need) next *= 2;
+                uint8_t *grown = (uint8_t *)realloc(rx, next);
+                if (!grown) break;
+                rx = grown;
+                rx_cap = next;
+            }
+            memcpy(rx + rx_len, tmp, (size_t)n);
+            rx_len += (size_t)n;
+        } else if (n == 0) {
+            if (rx_len > 0) {
+                uint64_t h = buf_store_bytes(rx, rx_len);
+                free(rx);
+                close(fd);
+                return h;
+            }
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    free(rx);
+    close(fd);
+    return 0;
+}
+
+static int sock_connect_unix(const char *sock_path) {
+    if (!sock_path || strlen(sock_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) return -1;
+    signal(SIGPIPE, SIG_IGN);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static uint64_t sock_roundtrip(const char *sock_path, const uint8_t *payload, size_t payload_len, int64_t timeout_ms) {
+    int fd = sock_connect_unix(sock_path);
+    if (fd < 0) return 0;
+    return sock_roundtrip_connected(fd, payload, payload_len, timeout_ms);
+}
+
+uint64_t bgcua_sys_sock_call(
+    const uint8_t *sock_ptr, size_t sock_len,
+    const uint8_t *req_ptr, size_t req_len,
+    int64_t timeout_ms
+) {
+    if (!sock_ptr || sock_len == 0 || !req_ptr || req_len == 0) return 0;
+    char *sock_path = (char *)malloc(sock_len + 1);
+    uint8_t *payload = (uint8_t *)malloc(req_len + 1);
+    if (!sock_path || !payload) {
+        free(sock_path);
+        free(payload);
+        return 0;
+    }
+    memcpy(sock_path, sock_ptr, sock_len);
+    sock_path[sock_len] = '\0';
+    memcpy(payload, req_ptr, req_len);
+    payload[req_len] = '\n';
+
+    uint64_t h = sock_roundtrip(sock_path, payload, req_len + 1, timeout_ms);
+    free(sock_path);
+    free(payload);
+    return h;
+}
+
+// Splices Base64(secret_file) into placeholder inside req_tmpl, sends over the first-party
+// native-host Unix socket, wipes all secret/payload buffers with memset_s, and returns the reply.
+// Connects to the Unix socket BEFORE reading/deleting file_path so fallback paths stay intact
+// when the native host is not running.
+uint64_t bgcua_sys_sock_call_secret(
+    const uint8_t *sock_ptr, size_t sock_len,
+    const uint8_t *tmpl_ptr, size_t tmpl_len,
+    const uint8_t *ph_ptr, size_t ph_len,
+    const uint8_t *file_ptr, size_t file_len,
+    int32_t trim_nl, int32_t delete_after,
+    int64_t timeout_ms
+) {
+    @autoreleasepool {
+        if (!sock_ptr || sock_len == 0 || !tmpl_ptr || !ph_ptr || ph_len == 0 || tmpl_len < ph_len) return 0;
+        const uint8_t *match = NULL;
+        for (size_t i = 0; i + ph_len <= tmpl_len; i++) {
+            if (memcmp(tmpl_ptr + i, ph_ptr, ph_len) == 0) {
+                match = tmpl_ptr + i;
+                break;
+            }
+        }
+        if (!match) return 0;
+
+        char *sock_path = (char *)malloc(sock_len + 1);
+        if (!sock_path) return 0;
+        memcpy(sock_path, sock_ptr, sock_len);
+        sock_path[sock_len] = '\0';
+        int fd = sock_connect_unix(sock_path);
+        free(sock_path);
+        if (fd < 0) return 0;
+
+        uint8_t *sec_bytes = NULL;
+        size_t sec_len = 0;
+        const char *errMsg = NULL;
+        if (!secret_read_file_bytes(file_ptr, file_len, trim_nl, delete_after, &sec_bytes, &sec_len, &errMsg)) {
+            close(fd);
+            return 0;
+        }
+        NSData *raw = [NSData dataWithBytesNoCopy:sec_bytes length:sec_len freeWhenDone:NO];
+        NSData *b64Data = [raw base64EncodedDataWithOptions:0];
+        const uint8_t *b64_bytes = (const uint8_t *)b64Data.bytes;
+        size_t b64_len = (size_t)b64Data.length;
+
+        size_t prefix_len = (size_t)(match - tmpl_ptr);
+        size_t suffix_len = tmpl_len - prefix_len - ph_len;
+        size_t total_len = prefix_len + b64_len + suffix_len + 1;
+        uint8_t *payload = (uint8_t *)malloc(total_len);
+        if (!payload) {
+            close(fd);
+            secret_secure_zero(sec_bytes, sec_len + 1);
+            free(sec_bytes);
+            return 0;
+        }
+        memcpy(payload, tmpl_ptr, prefix_len);
+        if (b64_len > 0 && b64_bytes) memcpy(payload + prefix_len, b64_bytes, b64_len);
+        memcpy(payload + prefix_len + b64_len, match + ph_len, suffix_len);
+        payload[total_len - 1] = '\n';
+
+        uint64_t h = sock_roundtrip_connected(fd, payload, total_len, timeout_ms);
+        secret_secure_zero(payload, total_len);
+        free(payload);
+        secret_secure_zero(sec_bytes, sec_len + 1);
+        free(sec_bytes);
+        return h;
     }
 }

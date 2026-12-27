@@ -11,7 +11,7 @@ Zero-dependency macOS CLI and MCP server for parallel background Computer Use, w
 | `src/windows.blood` | Window filtering, sorting & strict resolution | Filters layer-0 windows (`>= 50x50`) by `app`, `titleContains`, `pid`, and `includeEmptyTitles`; prefers on-screen and larger windows; never falls through on missing `wid` or empty selectors. |
 | `src/front.blood` | Front app & window lookup | Queries SkyLight `_SLPSGetFrontProcess` via `MacSys` — works for Electron apps and without a run loop. |
 | `src/browser.blood` | Owned browser window lifecycle & Dock placement | Tracks `bgcua`-opened windows in `~/Library/Caches/bgcua/windows/`, tucks new windows behind the Dock so macOS keeps rendering them, refuses unowned windows, and blocks mutating ops while the user is in front of an owned window. |
-| `src/bridge.blood` | BrowserMCP stdio JSON-RPC + CDP client | Persistent `browsermcp stdio` child managed via linear `BridgeState`; dispatches `chrome.windows.create({focused: false})`, `chrome.tabs.update`, and zoom-normalized CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent` / `Input.insertText` straight to the target tab. |
+| `src/bridge.blood` & `src/extension.blood` | First-party Native Messaging bridge (+ optional BrowserMCP fallback) | Talks to `bgcua`'s own MV3 Chrome extension (`extension/`) over a user-private `0600` Unix domain socket (`~/Library/Caches/bgcua/bridge.sock`) relayed by `bgcua native-host` — zero third-party deps and zero `chrome.debugger` infobar. Falls back to `browsermcp stdio` only when the first-party extension is not connected (`BGCUA_BRIDGE=auto`). |
 | `src/executor.blood` | Deterministic `100 ms` AX polling & 15-op `batch` engine | Routes `press` / `select` / `fill` / `click_at` / `scroll` / `key` across direct AX, trusted CDP (for bridged Chromium windows), and PID-targeted `CGEvent`s; blocks `cmd+n`; threads `wid` across steps after `open`. |
 | `src/mcp.blood` & `main.blood` | Stdio JSON-RPC 2.0 MCP server + CLI entrypoint | Exposes 10 MCP tools over newline-delimited JSON-RPC (`bgcua mcp`) and identical CLI subcommands. |
 | `src/macos.blood` & `c/macos_bridge.m` | Typed `extern service MacSys` + ARC Objective-C bridge | Thin macOS framework shim (`CoreGraphics`, `AppKit`, `ApplicationServices` batched `AXUIElement` + 12-snapshot handle cache, `SkyLight` `SLEventPostToPid` / `_SLPSGetFrontProcess`, `ScreenCaptureKit` `SCScreenshotManager`, `ImageIO`, and non-blocking `poll` pipe helpers). Zero `std.Unsafe` in Blood. |
@@ -21,7 +21,7 @@ Zero-dependency macOS CLI and MCP server for parallel background Computer Use, w
 - macOS 14+ (required for `SCScreenshotManager`)
 - [Blood](https://blood-lang.org/) compiler (`blood` v0.0.24+ on `PATH` or `~/.blood/bin/blood`)
 - Xcode Command Line Tools (`clang`)
-- For `open`, `navigate` and `close` only: the BrowserMCP extension (`browsermcp setup`). Everything else has no dependency. Set `BGCUA_BROWSERMCP` if the `browsermcp` command is not on `PATH`.
+- For background browser lifecycle (`open`, `navigate`, `close`) and occluded-tab fallback: install `bgcua`'s built-in first-party MV3 Chrome extension (`bgcua extension install` — zero third-party deps, zero `chrome.debugger` infobar). Legacy `browsermcp` remains an optional fallback in `BGCUA_BRIDGE=auto` mode. Set `BGCUA_BRIDGE=native` to require the first-party extension exclusively.
 
 ## macOS Permissions
 
@@ -37,7 +37,20 @@ Grant both permissions to the terminal app or MCP client host that spawns `bgcua
 blood test
 ```
 
-By default, `./build.sh` compiles the Objective-C macOS framework bridge (`c/macos_bridge.m`) and builds an optimized Blood release binary (`blood build --release`) to `~/.local/bin/bgcua`, creating the directory if needed. Override the install directory with `PREFIX`:
+By default, `./build.sh` compiles the Objective-C macOS framework bridge (`c/macos_bridge.m`), builds an optimized Blood release binary (`blood build --release`) to `~/.local/bin/bgcua`, and syncs the first-party MV3 extension assets to `~/.local/share/bgcua/extension`.
+
+### First-Party Chrome Extension Setup (Zero Third-Party Dependencies)
+
+```sh
+bgcua extension install   # registers com.bgcua.host native messaging manifest for Chrome/Brave/Edge/Arc
+```
+
+Then once in Chrome:
+1. Open `chrome://extensions` and enable **Developer mode**.
+2. Click **Load unpacked** and select `~/.local/share/bgcua/extension` (or run `bgcua extension path`).
+3. Verify with `bgcua extension status` (`"connected": true`).
+
+The extension uses only `nativeMessaging`, `tabs`, `scripting`, and `alarms` — no `"debugger"` permission and no `"started debugging this browser"` infobar.
 
 ```sh
 PREFIX=/usr/local/bin ./build.sh
