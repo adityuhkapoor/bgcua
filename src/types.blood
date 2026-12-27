@@ -132,6 +132,7 @@ pub struct ActionOutcome {
     pub window: Option<WindowInfo>,
     pub text: Option<str>,
     pub truncated: Option<bool>,
+    pub url: Option<str>,
 }
 
 pub fn ActionOutcome.fail_msg(op: str, elapsed_ms: f64, msg: str) -> ActionOutcome {
@@ -147,6 +148,7 @@ pub fn ActionOutcome.fail_msg(op: str, elapsed_ms: f64, msg: str) -> ActionOutco
         window: .None,
         text: .None,
         truncated: .None,
+        url: .None,
     }
 }
 
@@ -163,6 +165,7 @@ pub fn ActionOutcome.ok_simple(op: str, elapsed_ms: f64, method: str) -> ActionO
         window: .None,
         text: .None,
         truncated: .None,
+        url: .None,
     }
 }
 
@@ -418,6 +421,12 @@ pub fn push_outcome_json(mut out: std.bytes.Bytes, o: ActionOutcome) {
     if o.truncated is .Some(tr) {
         out.push_str(",\"truncated\":")
         push_json_bool(mut out, tr)
+    }
+    if o.url is .Some(u) {
+        if !u.is_empty() {
+            out.push_str(",\"url\":")
+            push_json_str(mut out, u)
+        }
     }
     out.push_byte('}')
 }
