@@ -390,7 +390,16 @@ pub fn run_single(
                     }
                 }
             }
-            let raw_opt = bgcua.macos.take_buf(bgcua.macos.MacSys.capture(win.wid, out_path, max_w))
+            let extra_rects = if bgcua.browser.is_chromium(win) {
+                if bgcua.browser.resolve_browser_id(mut state, win) is .Some(bid) {
+                    bgcua.bridge.collect_sensitive_window_rects(mut state, bid, win)
+                } else {
+                    "[]"
+                }
+            } else {
+                "[]"
+            }
+            let raw_opt = bgcua.macos.take_buf(bgcua.macos.MacSys.capture_masked(win.wid, win.pid, out_path, max_w, extra_rects))
             if raw_opt is .Some(raw) {
                 let parsed_opt: Option<std.json.Value> = try {
                     Option.Some(std.json.Value.parse(raw)?)
@@ -811,6 +820,146 @@ pub fn run_single(
         }
 
         "fill" => {
+            if req.value.is_some() && req.value_file.is_some() {
+                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Specify either value or valueFile, not both")
+            }
+            if req.value_file is .Some(vfile) {
+                if bgcua.macos.validate_secret_file(vfile) is .Some(err) {
+                    return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err)
+                }
+                let trim_nl = req.trim_newline ?? true
+                let delete_after = req.delete_after_read ?? false
+                let sec_opts = bgcua.bridge.SecretFillOptions { trim_newline: trim_nl, delete_after_read: delete_after }
+                let mode = req.delivery ?? "auto"
+
+                if req.id.is_none() {
+                    if occluded_browser_id(mut state, win, scope) is .Some(bid) {
+                        let hit_opt: Option<bgcua.bridge.CdpLiveHit> = try {
+                            bgcua.bridge.fill_live_secret(
+                                mut state, bid, win,
+                                req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
+                                vfile, sec_opts,
+                            )?
+                        } catch {
+                            bgcua.bridge.BridgeError { .. } => Option.None
+                        }
+                        if hit_opt is .Some(hit) {
+                            if bgcua.types.parse_rect_from_node_json(hit.info_json) is .Some(r) {
+                                bgcua.macos.MacSys.record_masked_rect(win.wid, r.x, r.y, r.w, r.h)
+                            }
+                            let ivx = hit.vx.to_i64()
+                            let ivy = hit.vy.to_i64()
+                            return bgcua.types.ActionOutcome {
+                                op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                                method: .Some("cdp_fill_secret($ivx,$ivy,win=$bid)"), message: .None,
+                                node_json: .Some(bgcua.types.redact_node_value_json(hit.info_json)),
+                                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                            }
+                        }
+                    }
+                }
+                if cdp_target_for_req(mut state, win, scope, req) is .Some((bid, hit)) {
+                    let cdp_ok = try {
+                        bgcua.bridge.fill_secret(mut state, bid, hit.vx, hit.vy, vfile, sec_opts)?
+                        true
+                    } catch {
+                        bgcua.bridge.BridgeError { .. } => false
+                    }
+                    if cdp_ok {
+                        if bgcua.types.parse_rect_from_node_json(hit.info_json) is .Some(r) {
+                            bgcua.macos.MacSys.record_masked_rect(win.wid, r.x, r.y, r.w, r.h)
+                        }
+                        let ivx = hit.vx.to_i64()
+                        let ivy = hit.vy.to_i64()
+                        return bgcua.types.ActionOutcome {
+                            op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                            method: .Some("cdp_fill_secret($ivx,$ivy,win=$bid)"), message: .None,
+                            node_json: .Some(bgcua.types.redact_node_value_json(hit.info_json)),
+                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        }
+                    }
+                }
+                let .Some(hit) = resolve_target_element(win, scope, req) else {
+                    return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Element not found for secret fill")
+                }
+                defer bgcua.macos.MacSys.ax_release(hit.handle)
+
+                if mode != "ax" {
+                    let rect_opt = match bgcua.macos.element_rect(hit.handle) {
+                        .Some(r) => Option.Some(r),
+                        .None => bgcua.types.parse_rect_from_node_json(hit.info_json),
+                    }
+                    if rect_opt is .Some(r) {
+                        let cx = r.x + (r.w / 2.0)
+                        let cy = r.y + (r.h / 2.0)
+                        if viewport_point(mut state, win, cx, cy) is .Some(vp) {
+                            let cdp_ok = try {
+                                bgcua.bridge.fill_secret(mut state, vp.browser_id, vp.vx, vp.vy, vfile, sec_opts)?
+                                true
+                            } catch {
+                                bgcua.bridge.BridgeError { .. } => false
+                            }
+                            if cdp_ok {
+                                bgcua.macos.MacSys.record_masked_rect(win.wid, r.x, r.y, r.w, r.h)
+                                let ivx = vp.vx.to_i64()
+                                let ivy = vp.vy.to_i64()
+                                return bgcua.types.ActionOutcome {
+                                    op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                                    method: .Some("cdp_fill_secret($ivx,$ivy,win=${vp.browser_id})"), message: .None,
+                                    node_json: .Some(bgcua.types.redact_node_value_json(hit.info_json)),
+                                    tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                                }
+                            }
+                        }
+                    } else if bgcua.browser.resolve_browser_id(mut state, win) is .Some(bid) {
+                        let cdp_hit_opt: Option<bgcua.bridge.CdpLiveHit> = try {
+                            bgcua.bridge.fill_live_secret(
+                                mut state, bid, win,
+                                req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
+                                vfile, sec_opts,
+                            )?
+                        } catch {
+                            bgcua.bridge.BridgeError { .. } => Option.None
+                        }
+                        if cdp_hit_opt is .Some(ch) {
+                            if bgcua.types.parse_rect_from_node_json(ch.info_json) is .Some(r) {
+                                bgcua.macos.MacSys.record_masked_rect(win.wid, r.x, r.y, r.w, r.h)
+                            }
+                            let ivx = ch.vx.to_i64()
+                            let ivy = ch.vy.to_i64()
+                            return bgcua.types.ActionOutcome {
+                                op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                                method: .Some("cdp_fill_secret($ivx,$ivy,win=$bid)"), message: .None,
+                                node_json: .Some(bgcua.types.redact_node_value_json(ch.info_json)),
+                                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                            }
+                        }
+                    }
+                }
+
+                let t_flag: i32 = if trim_nl { 1i32 } else { 0i32 }
+                let d_flag: i32 = if delete_after { 1i32 } else { 0i32 }
+                if bgcua.macos.MacSys.ax_set_value_from_file(hit.handle, win.wid, vfile, t_flag, d_flag) == 0i32 {
+                    return bgcua.types.ActionOutcome {
+                        op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                        method: .Some("ax:AXSetValue(secret)"), message: .None,
+                        node_json: .Some(bgcua.types.redact_node_value_json(hit.info_json)),
+                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                    }
+                }
+                let el_pid = bgcua.macos.MacSys.ax_element_pid(hit.handle)
+                let target_pid = if el_pid > 0i32 { el_pid } else { win.pid }
+                let _ = bgcua.macos.MacSys.ax_focus(hit.handle)
+                let _ = bgcua.macos.press_key_named(target_pid, win.wid, "a", ["cmd"])
+                let ok = bgcua.macos.MacSys.type_text_from_file(target_pid, win.wid, hit.handle, vfile, t_flag, d_flag) != 0i32
+                return bgcua.types.ActionOutcome {
+                    op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
+                    method: .Some("cg_pid_type_secret(pid=$target_pid)"),
+                    message: if ok { .None } else { .Some("Secret fill failed (details redacted)") },
+                    node_json: .Some(bgcua.types.redact_node_value_json(hit.info_json)),
+                    tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                }
+            }
             let val = req.value ?? ""
             if req.id.is_none() {
                 if occluded_browser_id(mut state, win, scope) is .Some(bid) {

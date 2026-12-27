@@ -53,6 +53,9 @@ pub struct ActionRequest {
     pub exact_text: Option<str>,
     pub nth: Option<i32>,
     pub value: Option<str>,
+    pub value_file: Option<str>,
+    pub trim_newline: Option<bool>,
+    pub delete_after_read: Option<bool>,
     pub selected: Option<bool>,
     pub x: Option<f64>,
     pub y: Option<f64>,
@@ -90,6 +93,9 @@ pub fn ActionRequest.new(op: str) -> ActionRequest {
         exact_text: .None,
         nth: .None,
         value: .None,
+        value_file: .None,
+        trim_newline: .None,
+        delete_after_read: .None,
         selected: .None,
         x: .None,
         y: .None,
@@ -457,6 +463,9 @@ pub fn parse_action_request(v: std.json.Value, forced_op: Option<str>) -> Option
     req.exact_text = jstr(v, "exactText")
     req.nth = ji32(v, "nth")
     req.value = jstr(v, "value")
+    req.value_file = jstr(v, "valueFile")
+    req.trim_newline = jbool(v, "trimNewline")
+    req.delete_after_read = jbool(v, "deleteAfterRead")
     req.selected = jbool(v, "selected")
     req.x = jf64(v, "x")
     req.y = jf64(v, "y")
@@ -517,4 +526,68 @@ pub fn parse_rect_from_node_json(node_json: str) -> Option<RectInfo> {
 pub fn role_from_node_json(node_json: str) -> str {
     let parsed = try { std.json.Value.parse(node_json)? } catch { std.json.Bad { .. } => { return "" } }
     jstr(parsed, "role") ?? ""
+}
+
+/// Replaces any `value` field in a serialized NodeInfo JSON object with `"[REDACTED]"`.
+pub fn redact_node_value_json(node_json: str) -> str {
+    let parsed = try { std.json.Value.parse(node_json)? } catch { std.json.Bad { .. } => { return "{\"id\":\"redacted\",\"value\":\"[REDACTED]\"}" } }
+    if !parsed.is_object() { return "{\"id\":\"redacted\",\"value\":\"[REDACTED]\"}" }
+    let out = std.bytes.Bytes.with_capacity(node_json.len() + 32u64)
+    out.push_byte('{')
+    let first = true
+    if jstr(parsed, "id") is .Some(v) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"id\":")
+        push_json_str(mut out, v)
+    }
+    if jstr(parsed, "role") is .Some(v) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"role\":")
+        push_json_str(mut out, v)
+    }
+    if jstr(parsed, "subrole") is .Some(v) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"subrole\":")
+        push_json_str(mut out, v)
+    }
+    if jstr(parsed, "title") is .Some(v) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"title\":")
+        push_json_str(mut out, v)
+    }
+    if jstr(parsed, "desc") is .Some(v) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"desc\":")
+        push_json_str(mut out, v)
+    }
+    if !first { out.push_byte(',') }
+    first = false
+    out.push_str("\"value\":\"[REDACTED]\"")
+    if jbool(parsed, "enabled") is .Some(b) {
+        out.push_str(",\"enabled\":")
+        push_json_bool(mut out, b)
+    }
+    if jbool(parsed, "focused") is .Some(b) {
+        out.push_str(",\"focused\":")
+        push_json_bool(mut out, b)
+    }
+    if jbool(parsed, "selected") is .Some(b) {
+        out.push_str(",\"selected\":")
+        push_json_bool(mut out, b)
+    }
+    if parsed.get_view("actions") is .Some(av) {
+        out.push_str(",\"actions\":")
+        out.push_str(av.encode())
+    }
+    if parsed.get_view("rect") is .Some(rv) {
+        out.push_str(",\"rect\":")
+        out.push_str(rv.encode())
+    }
+    out.push_byte('}')
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"id\":\"redacted\",\"value\":\"[REDACTED]\"}" }
 }

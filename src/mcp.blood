@@ -122,6 +122,9 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "exactText": {"type": "string"},
         "nth": {"type": "integer"},
         "value": {"type": "string"},
+        "valueFile": {"type": "string", "description": "Path to a local secret file (e.g. from T3 request_secret delivery:'file') to inject directly into op=fill without exposing secret bytes to the model or stdout. Automatically redacts matching secrets from all subsequent outputs and masks the field in screenshots."},
+        "trimNewline": {"type": "boolean", "description": "Strip trailing CR/LF from valueFile before injecting (default true)"},
+        "deleteAfterRead": {"type": "boolean", "description": "Zero-wipe and unlink valueFile immediately after reading (default false)"},
         "selected": {"type": "boolean", "description": "Target state for op=select (default true)"},
         "x": {"type": "number", "description": "Window-relative X for click_at/scroll"},
         "y": {"type": "number", "description": "Window-relative Y for click_at/scroll"},
@@ -186,6 +189,15 @@ pub fn compact_tools_schema() -> str {
 }
 
 pub fn dispatch_tool(
+    mut state: bgcua.types.BridgeState,
+    name: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+    let raw = dispatch_tool_raw(mut state, name, args)
+    bgcua.macos.redact_output_json(raw)
+}
+
+priv fn dispatch_tool_raw(
     mut state: bgcua.types.BridgeState,
     name: str,
     args: std.json.Value,
