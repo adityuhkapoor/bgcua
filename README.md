@@ -1,6 +1,6 @@
 # bgcua
 
-Zero-dependency pure Swift macOS CLI and MCP server for parallel background Computer Use.
+Zero-dependency macOS CLI and MCP server for parallel background Computer Use, written in [Blood](https://blood-lang.org/) with a minimal Objective-C macOS framework bridge.
 
 `bgcua` inspects, captures, and automates macOS application and browser windows without moving the physical cursor, stealing window focus, or interrupting foreground work.
 
@@ -8,20 +8,19 @@ Zero-dependency pure Swift macOS CLI and MCP server for parallel background Comp
 
 | Module | Mechanism | Notes |
 | --- | --- | --- |
-| `Windows.swift` | `CGWindowListCopyWindowInfo` + `NSWorkspace` | Lists layer-0 windows (`>= 50x50`) with `wid`, `pid`, `app`, `bundleId`, `title`, and bounds (~3 ms, zero focus change). |
-| `AXEngine.swift` | Scoped, cached `AXUIElement` + `_AXUIElementGetWindow` | Enables `AXEnhancedUserInterface` and `AXManualAccessibility` per PID with a `1 s` IPC timeout, resolves exact windows by `CGWindowID`, batches attribute reads via `AXUIElementCopyMultipleAttributeValues`, scopes `content` snapshots via BFS to `AXSheet` / `AXWebArea`, and caches up to 12 live handle snapshots in RAM for `<2 ms` lookups. |
-| `BackgroundInput.swift` | Direct AX actions + SkyLight `SLEventPostToPid` | Prefers `AXPress`, `AXSelected` / `AXSelectedRows` (walking up to enclosing `AXRow` / `AXOutlineRow`), and `AXSetValue`. Falls back to PID- and `CGWindowID`-targeted `CGEvent`s (fields `41`, `91`, `92`) routed to the resolved element/XPC extension PID (`AXUIElementGetPid` / `AXUIElementCopyElementAtPosition`) via `SkyLight.framework`'s `SLEventPostToPid` (or `CGEvent.postToPid`), with an off-screen `(-1, -1)` primer click to satisfy Chromium/Electron user-activation checks without cursor warp. |
-| `Capture.swift` | `ScreenCaptureKit` (`SCScreenshotManager`) | Uses `SCContentFilter(desktopIndependentWindow:)` to capture occluded, background, or Incognito windows without raising them, scaled to `maxWidth` (default `1280`) as PNG or JPEG. |
-| `Browser.swift` | Browser windows bgcua owns | Opens a window behind everything, tucked behind the Dock, and loads pages in it. Refuses windows it did not open, and its own while the user is in them. |
-| `Bridge.swift` | BrowserMCP extension + CDP calls over stdio MCP | `chrome.windows.create({focused: false})`, `chrome.tabs.update`, and zoom-normalized CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent` / `Input.insertText` routed straight to the target tab (immune to occluded same-PID browser windows and React/MUI controlled inputs/menus). |
-| `Front.swift` | SkyLight `_SLPSGetFrontProcess` | Which app and window the user is in. Works for Electron apps and without a run loop. |
-| `BatchEngine.swift` | Deterministic `100 ms` AX polling + sequential `batch` | `wait_for` and `wait_gone` poll the live AX tree every `100 ms` instead of blind sleeps; `batch` executes multi-step UI sequences in a single call with `stopOnError`. |
-| `MCPServer.swift` | Stdio JSON-RPC 2.0 MCP server + CLI entrypoint | Exposes 10 MCP tools over newline-delimited JSON-RPC (`bgcua mcp`) and identical CLI subcommands. |
+| `src/windows.blood` | Window filtering, sorting & strict resolution | Filters layer-0 windows (`>= 50x50`) by `app`, `titleContains`, `pid`, and `includeEmptyTitles`; prefers on-screen and larger windows; never falls through on missing `wid` or empty selectors. |
+| `src/front.blood` | Front app & window lookup | Queries SkyLight `_SLPSGetFrontProcess` via `MacSys` — works for Electron apps and without a run loop. |
+| `src/browser.blood` | Owned browser window lifecycle & Dock placement | Tracks `bgcua`-opened windows in `~/Library/Caches/bgcua/windows/`, tucks new windows behind the Dock so macOS keeps rendering them, refuses unowned windows, and blocks mutating ops while the user is in front of an owned window. |
+| `src/bridge.blood` | BrowserMCP stdio JSON-RPC + CDP client | Persistent `browsermcp stdio` child managed via linear `BridgeState`; dispatches `chrome.windows.create({focused: false})`, `chrome.tabs.update`, and zoom-normalized CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent` / `Input.insertText` straight to the target tab. |
+| `src/executor.blood` | Deterministic `100 ms` AX polling & 15-op `batch` engine | Routes `press` / `select` / `fill` / `click_at` / `scroll` / `key` across direct AX, trusted CDP (for bridged Chromium windows), and PID-targeted `CGEvent`s; blocks `cmd+n`; threads `wid` across steps after `open`. |
+| `src/mcp.blood` & `main.blood` | Stdio JSON-RPC 2.0 MCP server + CLI entrypoint | Exposes 10 MCP tools over newline-delimited JSON-RPC (`bgcua mcp`) and identical CLI subcommands. |
+| `src/macos.blood` & `c/macos_bridge.m` | Typed `extern service MacSys` + ARC Objective-C bridge | Thin macOS framework shim (`CoreGraphics`, `AppKit`, `ApplicationServices` batched `AXUIElement` + 12-snapshot handle cache, `SkyLight` `SLEventPostToPid` / `_SLPSGetFrontProcess`, `ScreenCaptureKit` `SCScreenshotManager`, `ImageIO`, and non-blocking `poll` pipe helpers). Zero `std.Unsafe` in Blood. |
 
 ## Requirements
 
 - macOS 14+ (required for `SCScreenshotManager`)
-- Xcode Command Line Tools (`swiftc`)
+- [Blood](https://blood-lang.org/) compiler (`blood` v0.0.24+ on `PATH` or `~/.blood/bin/blood`)
+- Xcode Command Line Tools (`clang`)
 - For `open`, `navigate` and `close` only: the BrowserMCP extension (`browsermcp setup`). Everything else has no dependency. Set `BGCUA_BROWSERMCP` if the `browsermcp` command is not on `PATH`.
 
 ## macOS Permissions
@@ -31,13 +30,14 @@ Grant both permissions to the terminal app or MCP client host that spawns `bgcua
 1. **Accessibility** (`System Settings -> Privacy & Security -> Accessibility`) — required for AX tree reads, `AXPress` / `AXSetValue`, and `CGEvent` delivery.
 2. **Screen Recording** (`System Settings -> Privacy & Security -> Screen & System Audio Recording`) — required for `ScreenCaptureKit` window screenshots and reading window titles via `CGWindowListCopyWindowInfo`.
 
-## Build & Install
+## Build, Test & Install
 
 ```sh
 ./build.sh
+blood test
 ```
 
-By default, `./build.sh` compiles an optimized single binary (`swiftc -O -parse-as-library`) to `~/.local/bin/bgcua`, creating the directory if needed. Override the install directory with `PREFIX`:
+By default, `./build.sh` compiles the Objective-C macOS framework bridge (`c/macos_bridge.m`) and builds an optimized Blood release binary (`blood build --release`) to `~/.local/bin/bgcua`, creating the directory if needed. Override the install directory with `PREFIX`:
 
 ```sh
 PREFIX=/usr/local/bin ./build.sh

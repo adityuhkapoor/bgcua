@@ -1,0 +1,402 @@
+namespace bgcua.bridge
+
+@derive(Show)
+pub struct BridgeError {
+    pub message: str,
+}
+
+pub struct CdpKeySpec {
+    pub key: str,
+    pub code: str,
+    pub vk: i64,
+    pub text: Option<str>,
+    pub mod_mask: i64,
+}
+
+pub fn cdp_key_spec(key: str, modifiers: Vec<str>) -> CdpKeySpec {
+    let mask: i64 = 0i64
+    for m in modifiers {
+        let low = bgcua.types.to_ascii_lower(m)
+        match low {
+            "alt" | "option" => { mask = mask | 1i64 }
+            "ctrl" | "control" => { mask = mask | 2i64 }
+            "cmd" | "command" | "meta" => { mask = mask | 4i64 }
+            "shift" => { mask = mask | 8i64 }
+            _ => {}
+        }
+    }
+    let has_accel = (mask & (2i64 | 4i64)) != 0i64
+    let low = bgcua.types.to_ascii_lower(key)
+    match low {
+        "enter" | "return" => CdpKeySpec {
+            key: "Enter", code: "Enter", vk: 13i64,
+            text: if has_accel { .None } else { .Some("\r") }, mod_mask: mask,
+        },
+        "tab" => CdpKeySpec { key: "Tab", code: "Tab", vk: 9i64, text: .None, mod_mask: mask },
+        "space" | " " => CdpKeySpec {
+            key: " ", code: "Space", vk: 32i64,
+            text: if has_accel { .None } else { .Some(" ") }, mod_mask: mask,
+        },
+        "backspace" | "delete" => CdpKeySpec { key: "Backspace", code: "Backspace", vk: 8i64, text: .None, mod_mask: mask },
+        "escape" | "esc" => CdpKeySpec { key: "Escape", code: "Escape", vk: 27i64, text: .None, mod_mask: mask },
+        "left" | "arrowleft" => CdpKeySpec { key: "ArrowLeft", code: "ArrowLeft", vk: 37i64, text: .None, mod_mask: mask },
+        "up" | "arrowup" => CdpKeySpec { key: "ArrowUp", code: "ArrowUp", vk: 38i64, text: .None, mod_mask: mask },
+        "right" | "arrowright" => CdpKeySpec { key: "ArrowRight", code: "ArrowRight", vk: 39i64, text: .None, mod_mask: mask },
+        "down" | "arrowdown" => CdpKeySpec { key: "ArrowDown", code: "ArrowDown", vk: 40i64, text: .None, mod_mask: mask },
+        "home" => CdpKeySpec { key: "Home", code: "Home", vk: 36i64, text: .None, mod_mask: mask },
+        "end" => CdpKeySpec { key: "End", code: "End", vk: 35i64, text: .None, mod_mask: mask },
+        "pageup" => CdpKeySpec { key: "PageUp", code: "PageUp", vk: 33i64, text: .None, mod_mask: mask },
+        "pagedown" => CdpKeySpec { key: "PageDown", code: "PageDown", vk: 34i64, text: .None, mod_mask: mask },
+        _ => {
+            if key.len() == 1u64 {
+                let ascii = key.byte(0u64)
+                let upper = bgcua.types.to_ascii_upper(key)
+                let shifted = (mask & 8i64) != 0i64
+                let out_key = if shifted { upper.clone() } else { key.clone() }
+                let (code, vk) = if ascii >= 65u8 && ascii <= 90u8 {
+                    ("Key$upper", ascii.to_i64())
+                } else if ascii >= 97u8 && ascii <= 122u8 {
+                    ("Key$upper", (ascii - 32u8).to_i64())
+                } else if ascii >= 48u8 && ascii <= 57u8 {
+                    ("Digit$key", ascii.to_i64())
+                } else {
+                    ("", ascii.to_i64())
+                }
+                let text_opt: Option<str> = if has_accel { .None } else { .Some(out_key.clone()) }
+                CdpKeySpec { key: out_key, code, vk, text: text_opt, mod_mask: mask }
+            } else {
+                CdpKeySpec { key: key.clone(), code: key.clone(), vk: 0i64, text: .None, mod_mask: mask }
+            }
+        }
+    }
+}
+
+priv fn quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+pub fn find_executable() -> Option<str> needs { std.sys.Env, bgcua.macos.MacSys } {
+    if std.sys.Env.var("BGCUA_BROWSERMCP") is .Some(p) {
+        if !p.is_empty() { return .Some(p) }
+    }
+    let dirs: Vec<str> = []
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for d in path_env.split(":") {
+            if !d.is_empty() { dirs.push(d.clone()) }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        dirs.push("$home/.local/bin")
+    }
+    dirs.push("/opt/homebrew/bin")
+    dirs.push("/usr/local/bin")
+
+    for dir in dirs {
+        let cand = "$dir/browsermcp"
+        if bgcua.macos.is_executable_file(cand) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClickOptions {
+    pub right: bool,
+    pub double_click: bool,
+}
+
+pub fn shutdown_reset(mut state: bgcua.types.BridgeState) needs { bgcua.macos.MacSys } {
+    if state.proc_handle != 0u64 {
+        bgcua.macos.MacSys.proc_close(state.proc_handle)
+        state.proc_handle = 0u64
+        state.last_id = 0i64
+    }
+}
+
+pub fn shutdown(move state: bgcua.types.BridgeState) needs { bgcua.macos.MacSys } {
+    let proc_handle = bgcua.types.BridgeState.into_handle(move state)
+    if proc_handle != 0u64 {
+        bgcua.macos.MacSys.proc_close(proc_handle)
+    }
+}
+
+priv fn send_line(handle: u64, json_str: str) needs { bgcua.macos.MacSys } fails { BridgeError } {
+    let payload = std.bytes.Bytes.with_capacity(json_str.len() + 1u64)
+    payload.push_str(json_str)
+    payload.push_byte(10u8)
+    if bgcua.macos.MacSys.proc_write(handle, payload.view_of()) == 0i32 {
+        fail BridgeError { message: "The BrowserMCP server did not accept input; run `browsermcp doctor`" }
+    }
+}
+
+priv fn request_rpc(
+    mut state: bgcua.types.BridgeState,
+    method: str,
+    params_json: str,
+    timeout_ms: i64,
+) -> std.json.Value needs { bgcua.macos.MacSys, std.sys.Clock } fails { BridgeError } {
+    state.last_id = state.last_id + 1i64
+    let req_id = state.last_id
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":$req_id,\"method\":${quote(method)},\"params\":$params_json}"
+    send_line(state.proc_handle, line)?
+
+    let timer = std.time.Timer.start()
+    while true {
+        let elapsed = timer.elapsed_ms().to_i64()
+        let rem = timeout_ms - elapsed
+        if rem <= 0i64 {
+            shutdown_reset(mut state)
+            fail BridgeError { message: "The BrowserMCP server did not answer; run `browsermcp doctor`" }
+        }
+        let raw_opt = bgcua.macos.take_buf(bgcua.macos.MacSys.proc_readline(state.proc_handle, rem))
+        let .Some(raw) = raw_opt else {
+            shutdown_reset(mut state)
+            fail BridgeError { message: "The BrowserMCP server did not answer; run `browsermcp doctor`" }
+        }
+        let parsed_opt: Option<std.json.Value> = try {
+            Option.Some(std.json.Value.parse(raw)?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        if parsed_opt is .Some(msg) {
+            if bgcua.types.ji64(msg, "id") is .Some(got_id) {
+                if got_id == req_id {
+                    return msg
+                }
+            }
+        }
+    }
+    fail BridgeError { message: "The BrowserMCP server did not answer; run `browsermcp doctor`" }
+}
+
+priv fn ensure_connected(mut state: bgcua.types.BridgeState) needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    if state.proc_handle != 0u64 && bgcua.macos.MacSys.proc_running(state.proc_handle) != 0i32 {
+        return
+    }
+    if state.proc_handle != 0u64 {
+        shutdown_reset(mut state)
+    }
+    let .Some(exe) = find_executable() else {
+        fail BridgeError {
+            message: "Opening a window without interrupting the user needs the BrowserMCP extension (`browsermcp setup`). Refusing rather than taking the front"
+        }
+    }
+    let h = bgcua.macos.MacSys.proc_start(exe, "stdio")
+    if h == 0u64 {
+        fail BridgeError { message: "Failed to launch BrowserMCP server at $exe" }
+    }
+    state.proc_handle = h
+    state.last_id = 0i64
+
+    let init_params = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bgcua\",\"version\":\"1.1.0\"}}"
+    let _ = request_rpc(mut state, "initialize", init_params, 15000i64)?
+    send_line(state.proc_handle, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+}
+
+pub fn call_tool(
+    mut state: bgcua.types.BridgeState,
+    tool: str,
+    args_json: str,
+    timeout_ms: i64,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    ensure_connected(mut state)?
+    let params = "{\"name\":${quote(tool)},\"arguments\":$args_json}"
+    let m = request_rpc(mut state, "tools/call", params, timeout_ms)?
+
+    let is_error = match m.get_view("result") {
+        .Some(rv) => bgcua.types.jbool(rv, "isError") ?? false,
+        .None => false,
+    }
+    let content = match m.get_view("result") {
+        .Some(rv) => match rv.get_view("content") {
+            .Some(cv) => match cv.at_view(0u64) {
+                .Some(first) => bgcua.types.jstr(first, "text") ?? "",
+                .None => "",
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(content)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    match parsed_opt {
+        .Some(r) => {
+            let ok_flag = bgcua.types.jbool(r, "ok") ?? true
+            if !is_error && ok_flag && r.is_object() {
+                return r
+            }
+        }
+        .None => {}
+    }
+
+    let detail: str = if !content.is_empty() {
+        let cap = if content.len() > 300u64 { content.floor_char_boundary(300u64) } else { content.len() }
+        let out = ""
+        out.push(content[0u64..cap])
+        out
+    } else {
+        match m.get_view("error") {
+            .Some(ev) => ev.encode(),
+            .None => "no reply",
+        }
+    }
+    fail BridgeError { message: "The browser extension refused $tool: $detail" }
+}
+
+pub fn run_js(
+    mut state: bgcua.types.BridgeState,
+    code: str,
+    timeout_ms: i64,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let args = "{\"code\":${quote(code)},\"timeoutMs\":$timeout_ms}"
+    let res = call_tool(mut state, "js", args, timeout_ms + 10000i64)?
+    match res.get_view("value") {
+        .Some(v) => try { std.json.Value.parse(v.encode())? } catch { std.json.Bad { .. } => std.json.Value.Null },
+        .None => std.json.Value.Null,
+    }
+}
+
+pub fn make_window(
+    mut state: bgcua.types.BridgeState,
+    url: str,
+    frame: bgcua.types.RectInfo,
+) -> i64 needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let left = frame.x.to_i64()
+    let top = frame.y.to_i64()
+    let width = frame.w.to_i64()
+    let height = frame.h.to_i64()
+    let code = "await (async () => {\n  const made = await browser.chrome.call(\"windows.create\", [{url: ${quote(url)}, focused: false, state: \"normal\", left: $left, top: $top, width: $width, height: $height}]);\n  return [made.id, made.tabs[0].id];\n})()"
+    let made = run_js(mut state, code, 20000i64)?
+    if !made.is_array() || made.len() != 2u64 {
+        fail BridgeError { message: "The browser extension made no window: ${made.encode()}" }
+    }
+    let win_id = match made.at_view(0u64) {
+        .Some(v) => v.as_i64() ?? -1i64,
+        .None => -1i64,
+    }
+    let tab_id = match made.at_view(1u64) {
+        .Some(v) => v.as_i64() ?? -1i64,
+        .None => -1i64,
+    }
+    if win_id < 0i64 || tab_id < 0i64 {
+        fail BridgeError { message: "The browser extension made no window: ${made.encode()}" }
+    }
+    let keep_args = "{\"keep\":[{\"tab\":\"$tab_id\",\"status\":\"deliverable\"}]}"
+    let _ = call_tool(mut state, "session_finish", keep_args, 30000i64)?
+    win_id
+}
+
+pub fn load(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    url: str,
+    timeout_ms: i64,
+) -> bool needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let code = "await (async () => {\n  const t = (await browser.chrome.call(\"tabs.query\", [{windowId: $window_id, active: true}]))[0];\n  await browser.chrome.call(\"tabs.update\", [t.id, {url: ${quote(url)}}]);\n  const end = Date.now() + $timeout_ms;\n  let done = false;\n  while (!done && Date.now() < end) {\n    await new Promise(r => setTimeout(r, 150));\n    const n = await browser.chrome.call(\"tabs.get\", [t.id]);\n    done = n.status === \"complete\" && !n.pendingUrl;\n  }\n  return done;\n})()"
+    let v = run_js(mut state, code, timeout_ms + 10000i64)?
+    v.as_bool() ?? false
+}
+
+pub fn close_window(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+) needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let code = "await browser.chrome.call(\"windows.remove\", [$window_id]); true"
+    let _ = run_js(mut state, code, 20000i64)?
+}
+
+pub fn find_window(
+    mut state: bgcua.types.BridgeState,
+    bounds: bgcua.types.RectInfo,
+    title: str,
+) -> Option<i64> needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let bx = bgcua.types.round_i64(bounds.x)
+    let by = bgcua.types.round_i64(bounds.y)
+    let bw = bgcua.types.round_i64(bounds.w)
+    let bh = bgcua.types.round_i64(bounds.h)
+    let code = "await (async () => {\n  const wins = await browser.chrome.call(\"windows.getAll\", [{populate: true}]);\n  const bx = $bx, by = $by, bw = $bw, bh = $bh;\n  const wantTitle = ${quote(title)}.toLowerCase();\n  const near = (a, b) => typeof a === \"number\" && Math.abs(a - b) <= 6;\n  let hits = (wins || []).filter(w => w.state !== \"minimized\" && near(w.left, bx) && near(w.top, by) && near(w.width, bw) && near(w.height, bh));\n  if (hits.length > 1 && wantTitle) {\n    const byTitle = hits.filter(w => {\n      const t = (w.tabs || []).find(x => x.active);\n      const tt = (t && t.title ? t.title : \"\").toLowerCase();\n      return tt && (wantTitle.includes(tt) || tt.includes(wantTitle));\n    });\n    if (byTitle.length > 0) hits = byTitle;\n  }\n  if (hits.length === 1) return hits[0].id;\n  return null;\n})()"
+    let res = run_js(mut state, code, 8000i64)?
+    res.as_i64()
+}
+
+priv fn with_active_tab(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    body: str,
+    timeout_ms: i64,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let script = "await (async () => {\n  const tabs = await browser.chrome.call(\"tabs.query\", [{windowId: $window_id, active: true}]);\n  if (!tabs || !tabs[0]) throw new Error(\"no active tab in window $window_id\");\n  const tid = tabs[0].id;\n  const zoom = (await browser.chrome.call(\"tabs.getZoom\", [tid])) || 1;\n  const controlled = await browser.tabs.list();\n  const existing = (controlled || []).find(x => x.tabId === tid);\n  const tab = existing ? await browser.tabs.get(existing.id) : await browser.user.claimTab({tabId: tid});\n  try {\n$body\n  } finally {\n    if (!existing) await tab.release().catch(() => {});\n  }\n})()"
+    run_js(mut state, script, timeout_ms)?
+}
+
+pub fn click(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    x: f64,
+    y: f64,
+    opts: ClickOptions,
+) needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let btn = if opts.right { "right" } else { "left" }
+    let buttons = if opts.right { 2i64 } else { 1i64 }
+    let clicks = if opts.double_click { 2i64 } else { 1i64 }
+    let xs = std.json.encode(x)
+    let ys = std.json.encode(y)
+    let body = "  const x = $xs / zoom, y = $ys / zoom;\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseMoved\", x, y, button: \"none\", buttons: 0});\n  for (let c = 1; c <= $clicks; c++) {\n    await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mousePressed\", x, y, button: \"$btn\", buttons: $buttons, clickCount: c});\n    await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseReleased\", x, y, button: \"$btn\", buttons: 0, clickCount: c});\n  }\n  return true;"
+    let _ = with_active_tab(mut state, window_id, body, 15000i64)?
+}
+
+pub fn fill(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    x: f64,
+    y: f64,
+    value: str,
+) needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let xs = std.json.encode(x)
+    let ys = std.json.encode(y)
+    let qval = quote(value)
+    let body = "  const x = $xs / zoom, y = $ys / zoom, val = $qval;\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseMoved\", x, y, button: \"none\", buttons: 0});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mousePressed\", x, y, button: \"left\", buttons: 1, clickCount: 1});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseReleased\", x, y, button: \"left\", buttons: 0, clickCount: 1});\n  await tab.evaluate(() => {\n    const el = document.activeElement;\n    if (!el) return;\n    if (typeof el.select === \"function\") el.select();\n    else if (el.isContentEditable) document.execCommand(\"selectAll\");\n  });\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"rawKeyDown\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"keyUp\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  if (val.length > 0) {\n    await tab.cdp.send(\"Input.insertText\", {text: val});\n  }\n  return true;"
+    let _ = with_active_tab(mut state, window_id, body, 15000i64)?
+}
+
+pub fn scroll(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    x: f64,
+    y: f64,
+    delta_x: i32,
+    delta_y: i32,
+) needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let xs = std.json.encode(x)
+    let ys = std.json.encode(y)
+    let ndx = -(delta_x.to_i64())
+    let ndy = -(delta_y.to_i64())
+    let body = "  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseWheel\", x: $xs / zoom, y: $ys / zoom, deltaX: $ndx, deltaY: $ndy});\n  return true;"
+    let _ = with_active_tab(mut state, window_id, body, 15000i64)?
+}
+
+pub fn key(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    key_name: str,
+    modifiers: Vec<str>,
+) needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let spec = cdp_key_spec(key_name, modifiers)
+    let qkey = quote(spec.key)
+    let qcode = quote(spec.code)
+    let text_part = match spec.text {
+        .Some(t) => ", text: ${quote(t)}, unmodifiedText: ${quote(t)}",
+        .None => "",
+    }
+    let char_step = if spec.text.is_some() {
+        "\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"char\", modifiers: ${spec.mod_mask}, key: $qkey, code: $qcode, windowsVirtualKeyCode: ${spec.vk}, nativeVirtualKeyCode: ${spec.vk}$text_part});"
+    } else {
+        ""
+    }
+    let body = "  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"rawKeyDown\", modifiers: ${spec.mod_mask}, key: $qkey, code: $qcode, windowsVirtualKeyCode: ${spec.vk}, nativeVirtualKeyCode: ${spec.vk}$text_part});$char_step\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"keyUp\", modifiers: ${spec.mod_mask}, key: $qkey, code: $qcode, windowsVirtualKeyCode: ${spec.vk}, nativeVirtualKeyCode: ${spec.vk}});\n  return true;"
+    let _ = with_active_tab(mut state, window_id, body, 15000i64)?
+}

@@ -1,0 +1,240 @@
+namespace bgcua.macos
+
+pub shareable extern service MacSys {
+    // Dynamic result buffer helpers
+    fn buf_len(handle: u64) -> u64 = "bgcua_sys_buf_len";
+    fn buf_copy(handle: u64, mut dst: [u8]) = "bgcua_sys_buf_copy";
+    fn buf_free(handle: u64) = "bgcua_sys_buf_free";
+
+    // Misc helpers
+    fn is_executable(path: [u8]) -> i32 = "bgcua_sys_is_executable";
+    fn uuid8() -> u64 = "bgcua_sys_uuid8";
+
+    // Window discovery & front process
+    fn list_windows() -> u64 = "bgcua_sys_list_windows";
+    fn front_window(mut out_pid: i32, mut out_wid: u32) -> i32 = "bgcua_sys_front_window";
+    fn dock_frame(mut out_x: f64, mut out_y: f64, mut out_w: f64, mut out_h: f64) -> i32 = "bgcua_sys_dock_frame";
+
+    // Accessibility engine
+    fn ax_web_area_rect(
+        wid: u32,
+        pid: i32,
+        title: [u8],
+        mut out_x: f64,
+        mut out_y: f64,
+        mut out_w: f64,
+        mut out_h: f64,
+    ) -> i32 = "bgcua_sys_ax_web_area_rect";
+
+    fn ax_tree(
+        wid: u32,
+        pid: i32,
+        title: [u8],
+        scope: [u8],
+        interactive_only: i32,
+        filter: [u8],
+        max_depth: i32,
+        max_nodes: i32,
+    ) -> u64 = "bgcua_sys_ax_tree";
+
+    fn ax_read_text(
+        wid: u32,
+        pid: i32,
+        title: [u8],
+        scope: [u8],
+        max_chars: i32,
+    ) -> u64 = "bgcua_sys_ax_read_text";
+
+    fn ax_lookup(snapshot_id: [u8], node_id: [u8]) -> u64 = "bgcua_sys_ax_lookup";
+
+    fn ax_find_live(
+        wid: u32,
+        pid: i32,
+        title: [u8],
+        scope: [u8],
+        role: [u8],
+        text: [u8],
+        exact_text: [u8],
+        nth: i32,
+    ) -> u64 = "bgcua_sys_ax_find_live";
+
+    fn ax_release(el_handle: u64) = "bgcua_sys_ax_release";
+    fn ax_press(el_handle: u64) -> u64 = "bgcua_sys_ax_press";
+    fn ax_select(el_handle: u64, selected: i32) -> u64 = "bgcua_sys_ax_select";
+    fn ax_set_value(el_handle: u64, val: [u8]) -> i32 = "bgcua_sys_ax_set_value";
+    fn ax_focus(el_handle: u64) -> i32 = "bgcua_sys_ax_focus";
+    fn ax_element_pid(el_handle: u64) -> i32 = "bgcua_sys_ax_element_pid";
+    fn ax_element_rect(
+        el_handle: u64,
+        mut out_x: f64,
+        mut out_y: f64,
+        mut out_w: f64,
+        mut out_h: f64,
+    ) -> i32 = "bgcua_sys_ax_element_rect";
+    fn ax_pid_at_point(win_pid: i32, x: f64, y: f64) -> i32 = "bgcua_sys_ax_pid_at_point";
+
+    // Background input (SkyLight SLEventPostToPid / CGEvent)
+    fn click_at(
+        pid: i32,
+        wid: u32,
+        x: f64,
+        y: f64,
+        right: i32,
+        double_click: i32,
+        primer: i32,
+    ) -> i32 = "bgcua_sys_click_at";
+    fn scroll_at(pid: i32, wid: u32, x: f64, y: f64, delta_y: i32, delta_x: i32) -> i32 = "bgcua_sys_scroll_at";
+    fn type_text(pid: i32, wid: u32, text: [u8]) -> i32 = "bgcua_sys_type_text";
+    fn press_key(pid: i32, wid: u32, keycode: u16, flags_mask: u64) -> i32 = "bgcua_sys_press_key";
+
+    // ScreenCaptureKit capture
+    fn capture(wid: u32, out_path: [u8], max_width: i32) -> u64 = "bgcua_sys_capture";
+
+    // Persistent child process pipe (BrowserMCP stdio)
+    fn proc_start(exe: [u8], arg0: [u8]) -> u64 = "bgcua_sys_proc_start";
+    fn proc_running(handle: u64) -> i32 = "bgcua_sys_proc_running";
+    fn proc_write(handle: u64, data: [u8]) -> i32 = "bgcua_sys_proc_write";
+    fn proc_readline(handle: u64, timeout_ms: i64) -> u64 = "bgcua_sys_proc_readline";
+    fn proc_close(handle: u64) = "bgcua_sys_proc_close";
+}
+
+pub fn take_buf(handle: u64) -> Option<str> needs { MacSys } {
+    if handle == 0u64 { return .None }
+    defer MacSys.buf_free(handle)
+    let len = MacSys.buf_len(handle)
+    if len == 0u64 { return .Some("") }
+    let b = std.bytes.Bytes.zeroed(len)
+    MacSys.buf_copy(handle, mut b.slice_mut(0u64, len))
+    try { .Some(b.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn is_executable_file(path: str) -> bool needs { MacSys } {
+    MacSys.is_executable(path) != 0i32
+}
+
+pub fn random_token8() -> str needs { MacSys } {
+    take_buf(MacSys.uuid8()) ?? "00000000"
+}
+
+pub fn dock_frame() -> Option<bgcua.types.RectInfo> needs { MacSys } {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    if MacSys.dock_frame(mut x, mut y, mut w, mut h) != 0i32 {
+        .Some(bgcua.types.RectInfo { x, y, w, h })
+    } else {
+        .None
+    }
+}
+
+pub fn web_area_rect(win: bgcua.types.WindowInfo) -> Option<bgcua.types.RectInfo> needs { MacSys } {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    if MacSys.ax_web_area_rect(win.wid, win.pid, win.title, mut x, mut y, mut w, mut h) != 0i32 {
+        .Some(bgcua.types.RectInfo { x, y, w, h })
+    } else {
+        .None
+    }
+}
+
+pub fn element_rect(el_handle: u64) -> Option<bgcua.types.RectInfo> needs { MacSys } {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    if MacSys.ax_element_rect(el_handle, mut x, mut y, mut w, mut h) != 0i32 {
+        .Some(bgcua.types.RectInfo { x, y, w, h })
+    } else {
+        .None
+    }
+}
+
+pub struct AxLookupHit {
+    pub handle: u64,
+    pub info_json: str,
+}
+
+pub fn parse_ax_hit(raw_opt: Option<str>) -> Option<AxLookupHit> {
+    let .Some(raw) = raw_opt else { return .None }
+    let v = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => { return .None } }
+    if !(bgcua.types.jbool(v, "found") ?? false) { return .None }
+    let .Some(h_i64) = bgcua.types.ji64(v, "handle") else { return .None }
+    if h_i64 <= 0i64 { return .None }
+    let info_json = match v.get_view("info") {
+        .Some(iv) => iv.encode(),
+        .None => "{}",
+    }
+    .Some(AxLookupHit { handle: h_i64.to_u64(), info_json })
+}
+
+// macOS virtual keycodes (Carbon/CoreGraphics HIToolbox Events.h)
+pub fn key_code_for(name: str) -> Option<u16> {
+    let low = bgcua.types.to_ascii_lower(name)
+    match low {
+        "enter" | "return" => .Some(36u16),
+        "tab" => .Some(48u16),
+        "space" | " " => .Some(49u16),
+        "delete" | "backspace" => .Some(51u16),
+        "escape" | "esc" => .Some(53u16),
+        "left" | "arrowleft" => .Some(123u16),
+        "right" | "arrowright" => .Some(124u16),
+        "down" | "arrowdown" => .Some(125u16),
+        "up" | "arrowup" => .Some(126u16),
+        "home" => .Some(115u16),
+        "end" => .Some(119u16),
+        "pageup" => .Some(116u16),
+        "pagedown" => .Some(121u16),
+        "a" => .Some(0u16),
+        "b" => .Some(11u16),
+        "c" => .Some(8u16),
+        "d" => .Some(2u16),
+        "e" => .Some(14u16),
+        "f" => .Some(3u16),
+        "g" => .Some(5u16),
+        "h" => .Some(4u16),
+        "i" => .Some(34u16),
+        "j" => .Some(38u16),
+        "k" => .Some(40u16),
+        "l" => .Some(37u16),
+        "m" => .Some(46u16),
+        "n" => .Some(45u16),
+        "o" => .Some(31u16),
+        "p" => .Some(35u16),
+        "q" => .Some(12u16),
+        "r" => .Some(15u16),
+        "s" => .Some(1u16),
+        "t" => .Some(17u16),
+        "u" => .Some(32u16),
+        "v" => .Some(9u16),
+        "w" => .Some(13u16),
+        "x" => .Some(7u16),
+        "y" => .Some(16u16),
+        "z" => .Some(6u16),
+        _ => .None,
+    }
+}
+
+// CoreGraphics CGEventFlags bitmasks
+pub fn modifier_mask_for(modifiers: Vec<str>) -> u64 {
+    let flags: u64 = 0u64
+    for m in modifiers {
+        let low = bgcua.types.to_ascii_lower(m)
+        match low {
+            "shift" => { flags = flags | 0x20000u64 }         // kCGEventFlagMaskShift
+            "ctrl" | "control" => { flags = flags | 0x40000u64 } // kCGEventFlagMaskControl
+            "alt" | "option" => { flags = flags | 0x80000u64 }   // kCGEventFlagMaskAlternate
+            "cmd" | "command" | "meta" => { flags = flags | 0x100000u64 } // kCGEventFlagMaskCommand
+            _ => {}
+        }
+    }
+    flags
+}
+
+pub fn press_key_named(pid: i32, wid: u32, key: str, modifiers: Vec<str>) -> bool needs { MacSys } {
+    let .Some(code) = key_code_for(key) else { return false }
+    let flags = modifier_mask_for(modifiers)
+    MacSys.press_key(pid, wid, code, flags) != 0i32
+}

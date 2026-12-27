@@ -1,0 +1,509 @@
+namespace bgcua.types
+
+@derive(Copy, Eq, Show)
+pub struct RectInfo {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+pub struct WindowInfo {
+    pub wid: u32,
+    pub pid: i32,
+    pub app: str,
+    pub bundle_id: str,
+    pub title: str,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub on_screen: bool,
+    pub layer: i64,
+}
+
+pub struct WindowSelector {
+    pub wid: Option<u32>,
+    pub pid: Option<i32>,
+    pub app: Option<str>,
+    pub title_contains: Option<str>,
+}
+
+pub fn WindowSelector.empty() -> WindowSelector {
+    WindowSelector { wid: .None, pid: .None, app: .None, title_contains: .None }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrontInfo {
+    pub pid: i32,
+    pub wid: u32,
+}
+
+pub struct ActionRequest {
+    pub op: str,
+    pub wid: Option<u32>,
+    pub pid: Option<i32>,
+    pub app: Option<str>,
+    pub title_contains: Option<str>,
+    pub scope: Option<str>,
+    pub snapshot_id: Option<str>,
+    pub id: Option<str>,
+    pub role: Option<str>,
+    pub text: Option<str>,
+    pub exact_text: Option<str>,
+    pub nth: Option<i32>,
+    pub value: Option<str>,
+    pub selected: Option<bool>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub right: Option<bool>,
+    pub double_click: Option<bool>,
+    pub delta_x: Option<i32>,
+    pub delta_y: Option<i32>,
+    pub key: Option<str>,
+    pub modifiers: Vec<str>,
+    pub delivery: Option<str>,
+    pub timeout_ms: Option<i64>,
+    pub filter: Option<str>,
+    pub interactive_only: Option<bool>,
+    pub out_path: Option<str>,
+    pub max_width: Option<i32>,
+    pub ms: Option<i64>,
+    pub url: Option<str>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
+    pub max_chars: Option<i32>,
+}
+
+pub fn ActionRequest.new(op: str) -> ActionRequest {
+    ActionRequest {
+        op: op.clone(),
+        wid: .None,
+        pid: .None,
+        app: .None,
+        title_contains: .None,
+        scope: .None,
+        snapshot_id: .None,
+        id: .None,
+        role: .None,
+        text: .None,
+        exact_text: .None,
+        nth: .None,
+        value: .None,
+        selected: .None,
+        x: .None,
+        y: .None,
+        right: .None,
+        double_click: .None,
+        delta_x: .None,
+        delta_y: .None,
+        key: .None,
+        modifiers: [],
+        delivery: .None,
+        timeout_ms: .None,
+        filter: .None,
+        interactive_only: .None,
+        out_path: .None,
+        max_width: .None,
+        ms: .None,
+        url: .None,
+        width: .None,
+        height: .None,
+        max_chars: .None,
+    }
+}
+
+pub struct ActionOutcome {
+    pub op: str,
+    pub ok: bool,
+    pub elapsed_ms: f64,
+    pub method: Option<str>,
+    pub message: Option<str>,
+    // Pre-encoded JSON fragments for nested objects (preserves exact schema without re-parsing)
+    pub node_json: Option<str>,
+    pub tree_json: Option<str>,
+    pub capture_json: Option<str>,
+    pub window: Option<WindowInfo>,
+    pub text: Option<str>,
+    pub truncated: Option<bool>,
+}
+
+pub fn ActionOutcome.fail_msg(op: str, elapsed_ms: f64, msg: str) -> ActionOutcome {
+    ActionOutcome {
+        op: op.clone(),
+        ok: false,
+        elapsed_ms,
+        method: .None,
+        message: .Some(msg.clone()),
+        node_json: .None,
+        tree_json: .None,
+        capture_json: .None,
+        window: .None,
+        text: .None,
+        truncated: .None,
+    }
+}
+
+pub fn ActionOutcome.ok_simple(op: str, elapsed_ms: f64, method: str) -> ActionOutcome {
+    ActionOutcome {
+        op: op.clone(),
+        ok: true,
+        elapsed_ms,
+        method: .Some(method.clone()),
+        message: .None,
+        node_json: .None,
+        tree_json: .None,
+        capture_json: .None,
+        window: .None,
+        text: .None,
+        truncated: .None,
+    }
+}
+
+pub linear struct BridgeState {
+    pub proc_handle: u64,
+    pub last_id: i64,
+}
+
+pub fn BridgeState.new() -> BridgeState {
+    BridgeState { proc_handle: 0u64, last_id: 0i64 }
+}
+
+pub fn BridgeState.into_handle(move state: BridgeState) -> u64 {
+    let BridgeState { proc_handle, last_id: _ } = state
+    proc_handle
+}
+
+// ============================================================================
+// String utilities
+// ============================================================================
+
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn to_ascii_upper(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn round_tenths(ms_f64: f64) -> f64 {
+    let scaled = ms_f64 * 10.0
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5).to_i64().to_f64()
+    } else {
+        (scaled - 0.5).to_i64().to_f64()
+    }
+    rounded / 10.0
+}
+
+pub fn round_i64(v: f64) -> i64 {
+    if v >= 0.0 {
+        (v + 0.5).to_i64()
+    } else {
+        (v - 0.5).to_i64()
+    }
+}
+
+// ============================================================================
+// JSON helpers (read from std.json.Value, write exact camelCase JSON)
+// ============================================================================
+
+pub fn jstr(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn jbool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_bool(),
+        .None => .None,
+    }
+}
+
+pub fn ji64(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(fv) => {
+            if fv.as_i64() is .Some(n) {
+                .Some(n)
+            } else if fv.as_f64() is .Some(f) {
+                .Some(f.to_i64())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn jf64(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(fv) => {
+            if fv.as_f64() is .Some(f) {
+                .Some(f)
+            } else if fv.as_i64() is .Some(n) {
+                .Some(n.to_f64())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn ju32(v: std.json.Value, key: str) -> Option<u32> {
+    match ji64(v, key) {
+        .Some(n) if n >= 0i64 => .Some(n.to_u32()),
+        _ => .None,
+    }
+}
+
+pub fn ji32(v: std.json.Value, key: str) -> Option<i32> {
+    match ji64(v, key) {
+        .Some(n) => .Some(n.to_i32()),
+        .None => .None,
+    }
+}
+
+pub fn jstr_vec(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match v.get_view(key) {
+        .Some(arr) => {
+            if arr.is_array() {
+                let n = arr.len()
+                let i: u64 = 0u64
+                while i < n {
+                    if arr.at_view(i) is .Some(item) {
+                        if item.as_str() is .Some(s) {
+                            out.push(move s)
+                        }
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+    out
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(std.json.encode(s))
+}
+
+pub fn push_json_f64(mut out: std.bytes.Bytes, v: f64) {
+    out.push_str(std.json.encode(v))
+}
+
+pub fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+pub fn push_window_json(mut out: std.bytes.Bytes, w: WindowInfo) {
+    out.push_str("{\"wid\":")
+    out.push_u64(w.wid.to_u64())
+    out.push_str(",\"pid\":")
+    out.push_i64(w.pid.to_i64())
+    out.push_str(",\"app\":")
+    push_json_str(mut out, w.app)
+    out.push_str(",\"bundleId\":")
+    push_json_str(mut out, w.bundle_id)
+    out.push_str(",\"title\":")
+    push_json_str(mut out, w.title)
+    out.push_str(",\"x\":")
+    push_json_f64(mut out, w.x)
+    out.push_str(",\"y\":")
+    push_json_f64(mut out, w.y)
+    out.push_str(",\"w\":")
+    push_json_f64(mut out, w.w)
+    out.push_str(",\"h\":")
+    push_json_f64(mut out, w.h)
+    out.push_str(",\"onScreen\":")
+    push_json_bool(mut out, w.on_screen)
+    out.push_str(",\"layer\":")
+    out.push_i64(w.layer)
+    out.push_byte('}')
+}
+
+pub fn encode_windows_json(wins: Vec<WindowInfo>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < wins.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_window_json(mut out, wins[i])
+        i = i + 1u64
+    }
+    out.push_byte(']')
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+pub fn push_outcome_json(mut out: std.bytes.Bytes, o: ActionOutcome) {
+    out.push_str("{\"op\":")
+    push_json_str(mut out, o.op)
+    out.push_str(",\"ok\":")
+    push_json_bool(mut out, o.ok)
+    out.push_str(",\"elapsedMs\":")
+    push_json_f64(mut out, o.elapsed_ms)
+    if o.method is .Some(m) {
+        out.push_str(",\"method\":")
+        push_json_str(mut out, m)
+    }
+    if o.message is .Some(msg) {
+        out.push_str(",\"message\":")
+        push_json_str(mut out, msg)
+    }
+    if o.node_json is .Some(nj) {
+        out.push_str(",\"node\":")
+        out.push_str(nj)
+    }
+    if o.tree_json is .Some(tj) {
+        out.push_str(",\"tree\":")
+        out.push_str(tj)
+    }
+    if o.capture_json is .Some(cj) {
+        out.push_str(",\"capture\":")
+        out.push_str(cj)
+    }
+    if o.window is .Some(w) {
+        out.push_str(",\"window\":")
+        push_window_json(mut out, w)
+    }
+    if o.text is .Some(t) {
+        out.push_str(",\"text\":")
+        push_json_str(mut out, t)
+    }
+    if o.truncated is .Some(tr) {
+        out.push_str(",\"truncated\":")
+        push_json_bool(mut out, tr)
+    }
+    out.push_byte('}')
+}
+
+pub fn encode_outcome_json(o: ActionOutcome) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    push_outcome_json(mut out, o)
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn encode_outcomes_json(list: Vec<ActionOutcome>) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < list.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_outcome_json(mut out, list[i])
+        i = i + 1u64
+    }
+    out.push_byte(']')
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+pub fn parse_action_request(v: std.json.Value, forced_op: Option<str>) -> Option<ActionRequest> {
+    if !v.is_object() { return .None }
+    let op = match forced_op {
+        .Some(f) => f.clone(),
+        .None => match jstr(v, "op") {
+            .Some(s) => s,
+            .None => { return .None }
+        }
+    }
+    let req = ActionRequest.new(op)
+    req.wid = ju32(v, "wid")
+    req.pid = ji32(v, "pid")
+    req.app = jstr(v, "app")
+    req.title_contains = jstr(v, "titleContains")
+    req.scope = jstr(v, "scope")
+    req.snapshot_id = jstr(v, "snapshotId")
+    req.id = jstr(v, "id")
+    req.role = jstr(v, "role")
+    req.text = jstr(v, "text")
+    req.exact_text = jstr(v, "exactText")
+    req.nth = ji32(v, "nth")
+    req.value = jstr(v, "value")
+    req.selected = jbool(v, "selected")
+    req.x = jf64(v, "x")
+    req.y = jf64(v, "y")
+    req.right = jbool(v, "right")
+    req.double_click = jbool(v, "doubleClick")
+    req.delta_x = ji32(v, "deltaX")
+    req.delta_y = ji32(v, "deltaY")
+    req.key = jstr(v, "key")
+    req.modifiers = jstr_vec(v, "modifiers")
+    req.delivery = jstr(v, "delivery")
+    req.timeout_ms = ji64(v, "timeoutMs")
+    req.filter = jstr(v, "filter")
+    req.interactive_only = jbool(v, "interactiveOnly")
+    req.out_path = jstr(v, "outPath")
+    req.max_width = ji32(v, "maxWidth")
+    req.ms = ji64(v, "ms")
+    req.url = jstr(v, "url")
+    req.width = jf64(v, "width")
+    req.height = jf64(v, "height")
+    req.max_chars = ji32(v, "maxChars")
+    .Some(req)
+}
+
+pub fn parse_window_info(v: std.json.Value) -> Option<WindowInfo> {
+    if !v.is_object() { return .None }
+    let .Some(wid) = ju32(v, "wid") else { return .None }
+    let .Some(pid) = ji32(v, "pid") else { return .None }
+    .Some(WindowInfo {
+        wid,
+        pid,
+        app: jstr(v, "app") ?? "",
+        bundle_id: jstr(v, "bundleId") ?? "",
+        title: jstr(v, "title") ?? "",
+        x: jf64(v, "x") ?? 0.0,
+        y: jf64(v, "y") ?? 0.0,
+        w: jf64(v, "w") ?? 0.0,
+        h: jf64(v, "h") ?? 0.0,
+        on_screen: jbool(v, "onScreen") ?? false,
+        layer: ji64(v, "layer") ?? 0i64,
+    })
+}
+
+pub fn parse_rect_from_node_json(node_json: str) -> Option<RectInfo> {
+    let parsed = try { std.json.Value.parse(node_json)? } catch { std.json.Bad { .. } => { return .None } }
+    match parsed.get_view("rect") {
+        .Some(rv) => {
+            if !rv.is_object() { return .None }
+            let .Some(x) = jf64(rv, "x") else { return .None }
+            let .Some(y) = jf64(rv, "y") else { return .None }
+            let .Some(w) = jf64(rv, "w") else { return .None }
+            let .Some(h) = jf64(rv, "h") else { return .None }
+            .Some(RectInfo { x, y, w, h })
+        }
+        .None => .None,
+    }
+}
+
+pub fn role_from_node_json(node_json: str) -> str {
+    let parsed = try { std.json.Value.parse(node_json)? } catch { std.json.Bad { .. } => { return "" } }
+    jstr(parsed, "role") ?? ""
+}

@@ -4,12 +4,14 @@
 .LSOverride
 ._*
 
-# Swift / Build artifacts
+# Blood / Build artifacts
 .build/
+.blood/
 .swiftpm/
 bgcua
 *.dSYM/
 *.o
+*.a
 
 # Runtime / Capture artifacts
 *.png

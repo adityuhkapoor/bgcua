@@ -1,0 +1,199 @@
+namespace bgcua.browser
+
+@derive(Show)
+pub struct BrowserFailure {
+    pub message: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct OwnedRecord {
+    pub wid: u32,
+    pub pid: i32,
+    pub browser_id: i64,
+}
+
+pub struct OpenResult {
+    pub win: bgcua.types.WindowInfo,
+    pub loaded: bool,
+}
+
+priv fn owned_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "$home/Library/Caches/bgcua/windows"
+}
+
+priv fn owned_file(wid: u32) -> str needs { std.sys.Env } {
+    let dir = owned_dir()
+    "$dir/$wid.json"
+}
+
+priv fn read_owned(win: bgcua.types.WindowInfo) -> Option<OwnedRecord> needs { std.sys.Env, std.sys.Fs } {
+    let path = owned_file(win.wid)
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => { return .None } }
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { return .None } }
+    let .Some(wid) = bgcua.types.ju32(v, "wid") else { return .None }
+    let .Some(pid) = bgcua.types.ji32(v, "pid") else { return .None }
+    let .Some(bid) = bgcua.types.ji64(v, "browserId") else { return .None }
+    if pid != win.pid { return .None }
+    .Some(OwnedRecord { wid, pid, browser_id: bid })
+}
+
+priv fn write_owned(rec: OwnedRecord) needs { std.sys.Env, std.sys.Fs } fails { BrowserFailure } {
+    let dir = owned_dir()
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => { fail BrowserFailure { message: "Failed to create cache directory $dir" } }
+    }
+    let path = owned_file(rec.wid)
+    let json = "{\"wid\":${rec.wid},\"pid\":${rec.pid},\"browserId\":${rec.browser_id}}"
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(json))?
+    } catch {
+        std.sys.IoError { .. } => { fail BrowserFailure { message: "Failed to write ownership record $path" } }
+    }
+}
+
+pub fn owned_browser_id(win: bgcua.types.WindowInfo) -> Option<i64> needs { std.sys.Env, std.sys.Fs } {
+    match read_owned(win) {
+        .Some(o) => .Some(o.browser_id),
+        .None => .None,
+    }
+}
+
+pub fn is_chromium(win: bgcua.types.WindowInfo) -> bool {
+    let b = bgcua.types.to_ascii_lower(win.bundle_id)
+    b.contains("chrome") || b.contains("chromium") || b.contains("brave") || b.contains("arc") || b.contains("edge")
+}
+
+pub fn resolve_browser_id(
+    mut state: bgcua.types.BridgeState,
+    win: bgcua.types.WindowInfo,
+) -> Option<i64> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+    if owned_browser_id(win) is .Some(id) { return .Some(id) }
+    if !is_chromium(win) { return .None }
+    let bounds = bgcua.types.RectInfo { x: win.x, y: win.y, w: win.w, h: win.h }
+    try {
+        bgcua.bridge.find_window(mut state, bounds, win.title)?
+    } catch {
+        bgcua.bridge.BridgeError { .. } => Option.None
+    }
+}
+
+pub fn blocked(win: bgcua.types.WindowInfo) -> Option<str> needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } {
+    if read_owned(win).is_none() { return .None }
+    let .Some(front) = bgcua.front.now() else { return .None }
+    if front.wid != win.wid { return .None }
+    .Some("wid ${win.wid} is the window the user is working in now. Leave it and open another with op=open")
+}
+
+pub fn check_url(url: str) fails { BrowserFailure } {
+    let low = bgcua.types.to_ascii_lower(url)
+    if !low.starts_with("http://") && !low.starts_with("https://") {
+        fail BrowserFailure { message: "url must be a full http(s) address" }
+    }
+}
+
+pub fn compute_placement(width: f64, height: f64, dock: Option<bgcua.types.RectInfo>) -> bgcua.types.RectInfo {
+    match dock {
+        .Some(d) => {
+            if d.w > d.h && width <= d.w {
+                let mid_x = d.x + (d.w / 2.0)
+                let x = mid_x - (width / 2.0)
+                let y = d.y + (d.h * 0.6) - height
+                return bgcua.types.RectInfo { x, y, w: width, h: height }
+            }
+            bgcua.types.RectInfo { x: 40.0, y: 60.0, w: width, h: height }
+        }
+        .None => bgcua.types.RectInfo { x: 40.0, y: 60.0, w: width, h: height },
+    }
+}
+
+priv fn wait_for_token_window(token: str) -> bgcua.types.WindowInfo needs { std.sys.Clock, bgcua.macos.MacSys } fails { BrowserFailure } {
+    let i: u64 = 0u64
+    while i < 100u64 {
+        let wins = bgcua.windows.list_windows(.None, .Some(token.clone()), .None, false)
+        if !wins.is_empty() {
+            return wins[0u64].clone()
+        }
+        std.time.sleep(std.time.millis(30i64))
+        i = i + 1u64
+    }
+    fail BrowserFailure { message: "The new window never appeared" }
+}
+
+priv fn require_owned(win: bgcua.types.WindowInfo) -> OwnedRecord needs { std.sys.Env, std.sys.Fs } fails { BrowserFailure } {
+    match read_owned(win) {
+        .Some(o) => o,
+        .None => {
+            fail BrowserFailure {
+                message: "wid ${win.wid} was not opened by bgcua, so it may be the user's. Use op=open to get a window of your own"
+            }
+        }
+    }
+}
+
+pub fn open(
+    mut state: bgcua.types.BridgeState,
+    url: str,
+    width: Option<f64>,
+    height: Option<f64>,
+    timeout_ms: i64,
+) -> OpenResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } fails { BrowserFailure } {
+    check_url(url)?
+    let tok_hex = bgcua.macos.random_token8()
+    let token = "bgcua$tok_hex"
+    let frame = compute_placement(width ?? 1200.0, height ?? 800.0, bgcua.macos.dock_frame())
+    let id = try {
+        bgcua.bridge.make_window(mut state, "about:blank#$token", frame)?
+    } catch {
+        bgcua.bridge.BridgeError { message } => { fail BrowserFailure { message } }
+    }
+
+    let opened_res = try {
+        let win = wait_for_token_window(token)?
+        write_owned(OwnedRecord { wid: win.wid, pid: win.pid, browser_id: id })?
+        let loaded = try {
+            bgcua.bridge.load(mut state, id, url, timeout_ms)?
+        } catch {
+            bgcua.bridge.BridgeError { message } => { fail BrowserFailure { message } }
+        }
+        OpenResult { win, loaded }
+    } catch {
+        BrowserFailure { message } => {
+            // Never leave an unowned window behind on failure
+            let _ = try { bgcua.bridge.close_window(mut state, id)?; true } catch { bgcua.bridge.BridgeError { .. } => false }
+            fail BrowserFailure { message }
+        }
+    }
+    opened_res
+}
+
+pub fn navigate(
+    mut state: bgcua.types.BridgeState,
+    win: bgcua.types.WindowInfo,
+    url: str,
+    timeout_ms: i64,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } fails { BrowserFailure } {
+    check_url(url)?
+    let rec = require_owned(win)?
+    try {
+        bgcua.bridge.load(mut state, rec.browser_id, url, timeout_ms)?
+    } catch {
+        bgcua.bridge.BridgeError { message } => { fail BrowserFailure { message } }
+    }
+}
+
+pub fn close(
+    mut state: bgcua.types.BridgeState,
+    win: bgcua.types.WindowInfo,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } fails { BrowserFailure } {
+    let rec = require_owned(win)?
+    try {
+        bgcua.bridge.close_window(mut state, rec.browser_id)?
+    } catch {
+        bgcua.bridge.BridgeError { message } => { fail BrowserFailure { message } }
+    }
+    let path = owned_file(win.wid)
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}

@@ -1,0 +1,414 @@
+namespace bgcua.mcp
+
+pub const SERVER_NAME: str = "bgcua"
+pub const SERVER_VERSION: str = "1.1.0"
+
+// Exact 10-tool MCP tools/list schema matching bgcua v1.1.0
+pub const TOOLS_SCHEMA_JSON: str = r#"[
+  {
+    "name": "bgcua_open",
+    "description": "Open a browser window of your own BEHIND the user's windows, in their signed-in browser, and load a URL (needs the BrowserMCP extension). Start here for any web task: it never takes the keyboard or covers their work. Do not press cmd+n or cmd+t, which do. Returns window.wid for the other tools; close it with bgcua_close.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["url"],
+      "properties": {
+        "url": {"type": "string", "description": "Full http(s) address"},
+        "width": {"type": "number"},
+        "height": {"type": "number"},
+        "timeoutMs": {"type": "integer", "description": "Page load wait, default 15000"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_navigate",
+    "description": "Load another URL in a window opened by bgcua_open and wait for it. Refuses windows bgcua did not open, and any window the user has moved into.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["wid", "url"],
+      "properties": {
+        "wid": {"type": "integer"},
+        "url": {"type": "string"},
+        "timeoutMs": {"type": "integer", "description": "Default 15000"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_text",
+    "description": "Read a window's content as plain text, one line per block. Use it to read pages and threads; use bgcua_tree when you need elements to act on.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "wid": {"type": "integer"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "scope": {"type": "string", "enum": ["content", "window"]},
+        "maxChars": {"type": "integer", "description": "Default 20000"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_close",
+    "description": "Close a window opened by bgcua_open. Refuses any other window.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["wid"],
+      "properties": {"wid": {"type": "integer"}}
+    }
+  },
+  {
+    "name": "bgcua_windows",
+    "description": "List macOS windows with wid, pid, app, title, and bounds (~3ms, zero focus change).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "app": {"type": "string", "description": "Filter by app name or bundle ID substring"},
+        "titleContains": {"type": "string", "description": "Filter by window title substring"},
+        "pid": {"type": "integer", "description": "Filter by process ID"},
+        "includeEmptyTitles": {"type": "boolean", "description": "Include untitled standard windows (default false)"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_tree",
+    "description": "Read a background window's Accessibility tree without stealing focus or moving the cursor (~15-40ms). Caches live AX handles in RAM for instant <2ms actions.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "wid": {"type": "integer"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "scope": {"type": "string", "enum": ["content", "window"], "description": "content (default, skips Chrome bookmarks/toolbars) or window"},
+        "interactiveOnly": {"type": "boolean"},
+        "filter": {"type": "string", "description": "Pipe-separated case-insensitive filter (e.g. 'Sign|Enable|Close')"},
+        "maxDepth": {"type": "integer"},
+        "maxNodes": {"type": "integer"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_capture",
+    "description": "Capture a pixel-perfect screenshot of any background, occluded, or Incognito window via ScreenCaptureKit (~25ms, zero focus change).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "wid": {"type": "integer"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "outPath": {"type": "string"},
+        "maxWidth": {"type": "integer", "description": "Default 1280"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_act",
+    "description": "Perform one background UI action (press, select, fill, click_at, key, scroll) without moving the cursor or stealing window focus. Prefers direct AXPress/AXSelected (~2ms) with trusted CDP input routing for bridged browser windows (immune to occluded same-PID windows and React/MUI controlled inputs/menus) and PID-targeted CGEvent fallback for native apps.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["op"],
+      "properties": {
+        "op": {"type": "string", "enum": ["press", "select", "fill", "click_at", "key", "scroll"]},
+        "wid": {"type": "integer"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "scope": {"type": "string", "enum": ["content", "window"]},
+        "snapshotId": {"type": "string"},
+        "id": {"type": "string", "description": "Element ID from bgcua_tree (e.g. e12)"},
+        "role": {"type": "string"},
+        "text": {"type": "string", "description": "Case-insensitive text match if id omitted (supports pipe-separated alternatives like 'Saved|Updated')"},
+        "exactText": {"type": "string"},
+        "nth": {"type": "integer"},
+        "value": {"type": "string"},
+        "selected": {"type": "boolean", "description": "Target state for op=select (default true)"},
+        "x": {"type": "number", "description": "Window-relative X for click_at/scroll"},
+        "y": {"type": "number", "description": "Window-relative Y for click_at/scroll"},
+        "right": {"type": "boolean"},
+        "doubleClick": {"type": "boolean"},
+        "deltaX": {"type": "integer"},
+        "deltaY": {"type": "integer"},
+        "key": {"type": "string"},
+        "modifiers": {"type": "array", "items": {"type": "string"}},
+        "delivery": {"type": "string", "enum": ["auto", "ax", "event"]}
+      }
+    }
+  },
+  {
+    "name": "bgcua_wait",
+    "description": "Poll a background window's live AX tree every 100ms until an element appears (wait_for) or disappears (wait_gone). Replaces slow blind sleeps.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["op"],
+      "properties": {
+        "op": {"type": "string", "enum": ["wait_for", "wait_gone"]},
+        "wid": {"type": "integer"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "scope": {"type": "string", "enum": ["content", "window"]},
+        "role": {"type": "string"},
+        "text": {"type": "string", "description": "Case-insensitive match (supports pipe-separated alternatives like 'Saved|Updated')"},
+        "exactText": {"type": "string"},
+        "timeoutMs": {"type": "integer", "description": "Default 6000"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_batch",
+    "description": "Execute a deterministic multi-step background UI sequence (open, navigate, text, close, press, select, fill, wait_for, wait_gone, tree, capture, key, scroll, click_at) in ONE tool call with zero LLM round trips and zero cursor/focus stealing. Steps after an open use the window it made.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["steps"],
+      "properties": {
+        "wid": {"type": "integer"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "stopOnError": {"type": "boolean", "description": "Default true"},
+        "steps": {
+          "type": "array",
+          "items": {"type": "object"}
+        }
+      }
+    }
+  }
+]"#
+
+pub fn compact_tools_schema() -> str {
+    try {
+        let v = std.json.Value.parse(TOOLS_SCHEMA_JSON)?
+        v.encode()
+    } catch {
+        std.json.Bad { .. } => "[]"
+    }
+}
+
+pub fn dispatch_tool(
+    mut state: bgcua.types.BridgeState,
+    name: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+    match name {
+        "bgcua_windows" => {
+            let app = bgcua.types.jstr(args, "app")
+            let title = bgcua.types.jstr(args, "titleContains")
+            let pid = bgcua.types.ji32(args, "pid")
+            let include_empty = bgcua.types.jbool(args, "includeEmptyTitles") ?? false
+            let wins = bgcua.windows.list_windows(app, title, pid, include_empty)
+            bgcua.types.encode_windows_json(wins)
+        }
+
+        "bgcua_tree" => {
+            let sel = bgcua.types.WindowSelector {
+                wid: bgcua.types.ju32(args, "wid"),
+                pid: bgcua.types.ji32(args, "pid"),
+                app: bgcua.types.jstr(args, "app"),
+                title_contains: bgcua.types.jstr(args, "titleContains"),
+            }
+            let .Some(win) = bgcua.windows.resolve(sel) else {
+                return "{\"ok\":false,\"error\":\"Window not found\"}"
+            }
+            let scope = bgcua.types.jstr(args, "scope") ?? "content"
+            let io_flag: i32 = if (bgcua.types.jbool(args, "interactiveOnly") ?? false) { 1i32 } else { 0i32 }
+            let filter = bgcua.types.jstr(args, "filter") ?? ""
+            let max_depth = bgcua.types.ji32(args, "maxDepth") ?? 28i32
+            let max_nodes = bgcua.types.ji32(args, "maxNodes") ?? 400i32
+            match bgcua.macos.take_buf(bgcua.macos.MacSys.ax_tree(
+                win.wid, win.pid, win.title, scope, io_flag, filter, max_depth, max_nodes,
+            )) {
+                .Some(tree_json) => tree_json,
+                .None => "{\"ok\":false,\"error\":\"AX tree failed for wid ${win.wid}\"}",
+            }
+        }
+
+        "bgcua_capture" | "bgcua_open" | "bgcua_navigate" | "bgcua_text" | "bgcua_close" => {
+            let forced_op = match name {
+                "bgcua_capture" => "capture",
+                "bgcua_open" => "open",
+                "bgcua_navigate" => "navigate",
+                "bgcua_text" => "text",
+                _ => "close",
+            }
+            let .Some(req) = bgcua.types.parse_action_request(args, .Some(forced_op)) else {
+                return "{\"ok\":false,\"error\":\"Invalid arguments\"}"
+            }
+            bgcua.types.encode_outcome_json(bgcua.executor.run_single(mut state, req, .None))
+        }
+
+        "bgcua_act" | "bgcua_wait" => {
+            let .Some(req) = bgcua.types.parse_action_request(args, .None) else {
+                return "{\"ok\":false,\"error\":\"Invalid arguments\"}"
+            }
+            bgcua.types.encode_outcome_json(bgcua.executor.run_single(mut state, req, .None))
+        }
+
+        "bgcua_batch" => {
+            let default_target = bgcua.types.WindowSelector {
+                wid: bgcua.types.ju32(args, "wid"),
+                pid: bgcua.types.ji32(args, "pid"),
+                app: bgcua.types.jstr(args, "app"),
+                title_contains: bgcua.types.jstr(args, "titleContains"),
+            }
+            let stop_on_error = bgcua.types.jbool(args, "stopOnError") ?? true
+            let steps: Vec<bgcua.types.ActionRequest> = []
+            match args.get_view("steps") {
+                .Some(sv) if sv.is_array() => {
+                    let n = sv.len()
+                    let i: u64 = 0u64
+                    while i < n {
+                        match sv.at_view(i) {
+                            .Some(item) => {
+                                match bgcua.types.parse_action_request(item, .None) {
+                                    .Some(req) => steps.push(move req),
+                                    .None => { return "{\"ok\":false,\"error\":\"Invalid steps array\"}" }
+                                }
+                            }
+                            .None => { return "{\"ok\":false,\"error\":\"Invalid steps array\"}" }
+                        }
+                        i = i + 1u64
+                    }
+                }
+                _ => { return "{\"ok\":false,\"error\":\"Invalid steps array\"}" }
+            }
+            let outcomes = bgcua.executor.run_batch(mut state, steps, .Some(default_target), stop_on_error)
+            bgcua.types.encode_outcomes_json(outcomes)
+        }
+
+        _ => "{\"ok\":false,\"error\":\"Unknown tool $name\"}",
+    }
+}
+
+pub fn handle_rpc_line(
+    mut state: bgcua.types.BridgeState,
+    line: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || trimmed.starts_with("Content-Length:") {
+        return .None
+    }
+    let msg = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => { return .None } }
+    if !msg.is_object() { return .None }
+
+    let .Some(method) = bgcua.types.jstr(msg, "method") else { return .None }
+    let id_opt: Option<str> = match msg.get_view("id") {
+        .Some(iv) => .Some(iv.encode()),
+        .None => .None,
+    }
+    let id_json = id_opt ?? "null"
+
+    match method {
+        "initialize" => {
+            let proto = match msg.get_view("params") {
+                .Some(pv) => bgcua.types.jstr(pv, "protocolVersion") ?? "2024-11-05",
+                .None => "2024-11-05",
+            }
+            .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"protocolVersion\":${std.json.encode(proto)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"$SERVER_NAME\",\"version\":\"$SERVER_VERSION\"}}}")
+        }
+
+        "notifications/initialized" | "notifications/cancelled" => .None,
+
+        "ping" => {
+            if id_opt.is_some() {
+                .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{}}")
+            } else {
+                .None
+            }
+        }
+
+        "tools/list" => {
+            let schema = compact_tools_schema()
+            .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"tools\":$schema}}")
+        }
+
+        "tools/call" => {
+            let tool_name = match msg.get_view("params") {
+                .Some(pv) => bgcua.types.jstr(pv, "name") ?? "",
+                .None => "",
+            }
+            let tool_args: std.json.Value = match msg.get_view("params") {
+                .Some(pv) => match pv.get_view("arguments") {
+                    .Some(av) => try { std.json.Value.parse(av.encode())? } catch { std.json.Bad { .. } => std.json.Value.Null },
+                    .None => try { std.json.Value.parse("{}")? } catch { std.json.Bad { .. } => std.json.Value.Null },
+                },
+                .None => try { std.json.Value.parse("{}")? } catch { std.json.Bad { .. } => std.json.Value.Null },
+            }
+            let result_text = dispatch_tool(mut state, tool_name, tool_args)
+            .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(result_text)}}]}}")
+        }
+
+        _ => {
+            if id_opt.is_some() {
+                let err_msg = std.json.encode("Method not found: $method")
+                .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":$err_msg}}")
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn write_line_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    buf.push_str(s)
+    buf.push_byte(10u8)
+    try { std.sys.Stdio.write_out(buf.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn bytes_to_str_opt(b: std.bytes.Bytes) -> Option<str> {
+    try { Option.Some(b.to_str()?) } catch { std.Malformed { .. } => Option.None }
+}
+
+pub fn run_stdio_server(mut state: bgcua.types.BridgeState) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+    let pending = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+
+    while true {
+        chunk.clear()
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 {
+            // Process any trailing line without newline
+            if !pending.is_empty() {
+                if bytes_to_str_opt(pending) is .Some(tail) {
+                    if handle_rpc_line(mut state, tail) is .Some(resp) {
+                        let _ = write_line_stdout(resp)
+                    }
+                }
+            }
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+
+        // Drain complete newline-delimited messages
+        while true {
+            let nl_idx: Option<u64> = .None
+            let view = pending.view_of()
+            let i: u64 = 0u64
+            while i < view.len() {
+                if view[i] == 10u8 {
+                    nl_idx = .Some(i)
+                    break
+                }
+                i = i + 1u64
+            }
+            let .Some(pos) = nl_idx else { break }
+            let line_bytes = std.bytes.Bytes.with_capacity(pos)
+            if pos > 0u64 {
+                line_bytes.push_bytes(view[0u64..pos])
+            }
+            let rem_start = pos + 1u64
+            let next_pending = std.bytes.Bytes.with_capacity(view.len() - rem_start)
+            if rem_start < view.len() {
+                next_pending.push_bytes(view[rem_start..view.len()])
+            }
+            pending = next_pending
+
+            if bytes_to_str_opt(line_bytes) is .Some(line_str) {
+                if handle_rpc_line(mut state, line_str) is .Some(resp) {
+                    let _ = write_line_stdout(resp)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,111 @@
+namespace bgcua.windows
+
+pub fn filter_windows(
+    all: Vec<bgcua.types.WindowInfo>,
+    app_filter: Option<str>,
+    title_filter: Option<str>,
+    pid_filter: Option<i32>,
+    include_empty_titles: bool,
+) -> Vec<bgcua.types.WindowInfo> {
+    let app_low: Option<str> = match app_filter {
+        .Some(af) if !af.is_empty() => .Some(bgcua.types.to_ascii_lower(af)),
+        _ => .None,
+    }
+    let title_low: Option<str> = match title_filter {
+        .Some(tf) if !tf.is_empty() => .Some(bgcua.types.to_ascii_lower(tf)),
+        _ => .None,
+    }
+
+    let results: Vec<bgcua.types.WindowInfo> = []
+    for w in all {
+        if !include_empty_titles && w.title.is_empty() { continue }
+        if pid_filter is .Some(pf) {
+            if w.pid != pf { continue }
+        }
+        if app_low is .Some(al) {
+            let o_low = bgcua.types.to_ascii_lower(w.app)
+            let b_low = bgcua.types.to_ascii_lower(w.bundle_id)
+            if !o_low.contains(al) && !b_low.contains(al) { continue }
+        }
+        if title_low is .Some(tl) {
+            let t_low = bgcua.types.to_ascii_lower(w.title)
+            if !t_low.contains(tl) { continue }
+        }
+        results.push(w.clone())
+    }
+    results
+}
+
+pub fn pick_best_window(matches: Vec<bgcua.types.WindowInfo>) -> Option<bgcua.types.WindowInfo> {
+    if matches.is_empty() { return .None }
+    let best_idx: u64 = 0u64
+    let i: u64 = 1u64
+    while i < matches.len() {
+        let a = matches[i]
+        let b = matches[best_idx]
+        let better = if a.on_screen != b.on_screen {
+            a.on_screen && !b.on_screen
+        } else {
+            (a.w * a.h) > (b.w * b.h)
+        }
+        if better { best_idx = i }
+        i = i + 1u64
+    }
+    .Some(matches[best_idx].clone())
+}
+
+pub fn resolve_from_list(all: Vec<bgcua.types.WindowInfo>, sel: bgcua.types.WindowSelector) -> Option<bgcua.types.WindowInfo> {
+    if sel.wid is .Some(wid) {
+        for w in all {
+            if w.wid == wid { return .Some(w.clone()) }
+        }
+        // Exact wid that no longer exists never falls through to another window.
+        return .None
+    }
+
+    let has_app = match sel.app { .Some(s) => !s.is_empty(), .None => false }
+    let has_title = match sel.title_contains { .Some(s) => !s.is_empty(), .None => false }
+    if sel.pid.is_none() && !has_app && !has_title {
+        return .None
+    }
+
+    let matches = filter_windows(all, sel.app, sel.title_contains, sel.pid, false)
+    if matches.is_empty() && !has_title && (has_app || sel.pid.is_some()) {
+        let fallback = filter_windows(all, sel.app, .None, sel.pid, true)
+        return pick_best_window(fallback)
+    }
+    pick_best_window(matches)
+}
+
+pub fn list_all_raw() -> Vec<bgcua.types.WindowInfo> needs { bgcua.macos.MacSys } {
+    let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.list_windows()) else { return [] }
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => { return [] } }
+    if !parsed.is_array() { return [] }
+    let out: Vec<bgcua.types.WindowInfo> = []
+    let n = parsed.len()
+    let i: u64 = 0u64
+    while i < n {
+        if parsed.at_view(i) is .Some(item) {
+            if bgcua.types.parse_window_info(item) is .Some(w) {
+                out.push(move w)
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn list_windows(
+    app_filter: Option<str>,
+    title_filter: Option<str>,
+    pid_filter: Option<i32>,
+    include_empty_titles: bool,
+) -> Vec<bgcua.types.WindowInfo> needs { bgcua.macos.MacSys } {
+    let all = list_all_raw()
+    filter_windows(all, app_filter, title_filter, pid_filter, include_empty_titles)
+}
+
+pub fn resolve(sel: bgcua.types.WindowSelector) -> Option<bgcua.types.WindowInfo> needs { bgcua.macos.MacSys } {
+    let all = list_all_raw()
+    resolve_from_list(all, sel)
+}
