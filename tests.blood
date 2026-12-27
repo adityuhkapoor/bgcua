@@ -270,3 +270,29 @@ test "first-party native messaging manifest and socket path" {
         assert !sock.is_empty()
     }
 }
+
+test "browsermcp maxChars budget and ActionOutcome url serialization" {
+    assert bgcua.bridge.BROWSERMCP_MAX_CHARS == 120000i32
+    let with_url = bgcua.types.ActionOutcome {
+        op: "text",
+        ok: true,
+        elapsed_ms: 12.3,
+        method: .Some("cdp"),
+        message: .None,
+        node_json: .None,
+        tree_json: .None,
+        capture_json: .None,
+        window: .None,
+        text: .Some("hello"),
+        truncated: .Some(false),
+        url: .Some("https://example.com/item/123"),
+    }
+    let j1 = bgcua.types.encode_outcome_json(with_url)
+    let p1 = std.json.Value.parse(j1)?
+    assert bgcua.types.jstr(p1, "url") is .Some(u) && u == "https://example.com/item/123"
+    assert bgcua.types.jstr(p1, "text") is .Some(t) && t == "hello"
+
+    let no_url = bgcua.types.ActionOutcome.ok_simple("close", 1.0, "extension")
+    let j2 = bgcua.types.encode_outcome_json(no_url)
+    assert !j2.contains("\"url\"")
+}

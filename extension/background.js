@@ -72,7 +72,8 @@ async function execInTab(tabId, func, args) {
 
 function pageReadText(maxChars) {
   const root = document.body || document.documentElement;
-  if (!root) return { text: "", truncated: false };
+  const url = location.href || "";
+  if (!root) return { text: "", truncated: false, url };
   const raw = (root.innerText || "").replace(/\r\n/g, "\n");
   const lines = [];
   const seen = new Set();
@@ -87,18 +88,15 @@ function pageReadText(maxChars) {
   const walkRoot = (node) => {
     if (!node || !node.querySelectorAll) return;
     for (const el of node.querySelectorAll(leafSel)) {
+      if ((el.textContent || "").trim()) continue;
+      const lbl = (el.getAttribute("aria-label") || el.getAttribute("title") || "").replace(/\s+/g, " ").trim();
+      if (!lbl || seen.has(lbl)) continue;
       const st = getComputedStyle(el);
       if (!st || st.display === "none" || st.visibility === "hidden") continue;
       const r = el.getBoundingClientRect();
       if (r.width <= 0 && r.height <= 0) continue;
-      const inner = (el.innerText || "").trim();
-      if (!inner) {
-        const lbl = (el.getAttribute("aria-label") || el.getAttribute("title") || "").replace(/\s+/g, " ").trim();
-        if (lbl && !seen.has(lbl)) {
-          lines.push(lbl);
-          seen.add(lbl);
-        }
-      }
+      lines.push(lbl);
+      seen.add(lbl);
     }
     for (const el of node.querySelectorAll("*")) {
       if (el.shadowRoot) walkRoot(el.shadowRoot);
@@ -107,7 +105,7 @@ function pageReadText(maxChars) {
   walkRoot(root);
   const full = lines.join("\n");
   const truncated = full.length > maxChars;
-  return { text: truncated ? full.slice(0, maxChars) : full, truncated };
+  return { text: truncated ? full.slice(0, maxChars) : full, truncated, url };
 }
 
 function pageDomOp(op, cfg) {
@@ -165,7 +163,7 @@ function pageDomOp(op, cfg) {
     if (lby) {
       const parts = lby.split(/\s+/).map((id) => {
         const ref = document.getElementById(id);
-        return ref ? (ref.innerText || ref.textContent || "").trim() : "";
+        return ref ? (ref.textContent || "").trim() : "";
       }).filter(Boolean);
       if (parts.length) return trimStr(parts.join(" "));
     }
@@ -173,7 +171,7 @@ function pageDomOp(op, cfg) {
       try {
         const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
         if (lbl) {
-          const lt = (lbl.innerText || lbl.textContent || "").trim();
+          const lt = (lbl.textContent || "").trim();
           if (lt) return trimStr(lt);
         }
       } catch (_) {}
@@ -181,7 +179,7 @@ function pageDomOp(op, cfg) {
     if (el.closest) {
       const wrap = el.closest("label");
       if (wrap) {
-        const wt = (wrap.innerText || wrap.textContent || "").trim();
+        const wt = (wrap.textContent || "").trim();
         if (wt) return trimStr(wt);
       }
     }
@@ -190,7 +188,7 @@ function pageDomOp(op, cfg) {
       for (let hop = 0; hop < 3 && p; hop++) {
         const lbl = p.querySelector && p.querySelector("label");
         if (lbl) {
-          const lt = (lbl.innerText || lbl.textContent || "").trim();
+          const lt = (lbl.textContent || "").trim();
           if (lt) return trimStr(lt);
         }
         p = p.parentElement;
@@ -201,7 +199,17 @@ function pageDomOp(op, cfg) {
     const tag = (el.tagName || "").toLowerCase();
     if (tag === "input" && (el.type === "submit" || el.type === "button")) return trimStr(el.value);
     if (tag === "input" || tag === "textarea" || tag === "select") return trimStr(el.name || "");
-    return trimStr((el.innerText || el.textContent || "").trim());
+    return trimStr((el.textContent || "").trim());
+  };
+
+  const hrefFor = (el) => {
+    if (!el || (el.tagName || "").toLowerCase() !== "a") return null;
+    const raw = el.getAttribute && el.getAttribute("href");
+    if (!raw) return null;
+    const t = raw.trim();
+    if (!t || t === "#" || /^javascript:/i.test(t)) return null;
+    const full = el.href || t;
+    return full.length > 512 ? full.slice(0, 512) : full;
   };
 
   const isSensitiveEl = (el, title, desc) => {
@@ -227,8 +235,8 @@ function pageDomOp(op, cfg) {
     if (tag === "input" && (el.type === "checkbox" || el.type === "radio")) return el.checked ? "1" : "0";
     let rawVal = null;
     if (tag === "input" || tag === "textarea" || tag === "select") rawVal = trimStr(String(el.value ?? ""));
-    else if (el.isContentEditable) rawVal = trimStr(el.innerText || "");
-    else if (role === "AXStaticText" || role === "AXHeading") rawVal = trimStr(el.innerText || "");
+    else if (el.isContentEditable) rawVal = trimStr(el.textContent || "");
+    else if (role === "AXStaticText" || role === "AXHeading") rawVal = trimStr(el.textContent || "");
     if (rawVal && isSensitiveEl(el, title, desc)) return "[REDACTED]";
     return rawVal;
   };
@@ -315,6 +323,7 @@ function pageDomOp(op, cfg) {
 
   if (op === "snapshot_tree") {
     const all = collectElements(root);
+    const pageUrl = location.href || "";
     const filterParts = (cfg.filter || "").toLowerCase().split("|").map((s) => s.trim()).filter(Boolean);
     const nodes = [];
     let walked = 0;
@@ -330,10 +339,11 @@ function pageDomOp(op, cfg) {
       const isLeafText = role === "AXStaticText" && el.children.length === 0 && (el.textContent || "").trim().length > 0;
       const isHeading = role === "AXHeading";
       if (!roleInteractive && !isRow && !isLeafText && !isHeading) continue;
-      if (!isVisible(el)) continue;
+      if (cfg.interactiveOnly && !roleInteractive && !isRow) continue;
       const title = labelFor(el);
       const desc = trimStr(el.getAttribute && el.getAttribute("aria-description"));
       const val = valueFor(el, role, title, desc);
+      const href = hrefFor(el);
       const hasContent = !!(title || desc || val);
       if (!roleInteractive && !hasContent && !isRow) continue;
 
@@ -350,6 +360,7 @@ function pageDomOp(op, cfg) {
         ? (roleInteractive || (isRow && roleMatchedFilter))
         : (roleInteractive || hasContent || (isRow && roleMatchedFilter));
       if (!include) continue;
+      if (!isVisible(el)) continue;
 
       const r = el.getBoundingClientRect();
       const cx = (r.left + r.width / 2) * cfg.zoom;
@@ -374,10 +385,11 @@ function pageDomOp(op, cfg) {
       if (title) info.title = title;
       if (desc) info.desc = desc;
       if (val !== null) info.value = val;
+      if (href) info.url = href;
       if (selected !== null) info.selected = selected;
       nodes.push({ info, vx: cx, vy: cy });
     }
-    return { walked, nodes };
+    return { walked, nodes, url: pageUrl };
   }
 
   if (op === "find_live" || op === "click_live" || op === "fill_live") {

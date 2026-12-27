@@ -170,7 +170,7 @@ priv fn landed_outcome(
         capture_json: .None,
         window: .Some(now_win),
         text: .None,
-        truncated: .None,
+        truncated: .None, url: .None,
     }
 }
 
@@ -196,7 +196,7 @@ pub fn run_single(
             capture_json: .None,
             window: .None,
             text: .None,
-            truncated: .None,
+            truncated: .None, url: .None,
         }
     }
 
@@ -261,7 +261,7 @@ pub fn run_single(
                         capture_json: .None,
                         window: .None,
                         text: .None,
-                        truncated: .None,
+                        truncated: .None, url: .None,
                     }
                 }
             }
@@ -281,7 +281,7 @@ pub fn run_single(
                     capture_json: .None,
                     window: .None,
                     text: .None,
-                    truncated: .None,
+                    truncated: .None, url: .None,
                 },
                 .None => bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Failed to read AX tree for wid ${win.wid}"),
             }
@@ -308,6 +308,7 @@ pub fn run_single(
                         window: .None,
                         text: .Some(res.text),
                         truncated: .Some(res.truncated),
+                        url: res.url,
                     }
                 }
             }
@@ -336,6 +337,7 @@ pub fn run_single(
                 window: .None,
                 text: .Some(bgcua.types.jstr(parsed, "text") ?? ""),
                 truncated: .Some(bgcua.types.jbool(parsed, "truncated") ?? false),
+                url: .None,
             }
         }
 
@@ -386,7 +388,7 @@ pub fn run_single(
                         capture_json: .Some(cap_json),
                         window: .None,
                         text: .None,
-                        truncated: .None,
+                        truncated: .None, url: .None,
                     }
                 }
             }
@@ -424,7 +426,7 @@ pub fn run_single(
                             capture_json: .Some(cap_json),
                             window: .None,
                             text: .None,
-                            truncated: .None,
+                            truncated: .None, url: .None,
                         }
                     }
                     let err_msg = bgcua.types.jstr(parsed, "error") ?? "Capture failed"
@@ -447,7 +449,7 @@ pub fn run_single(
                                 capture_json: .Some(cap_json),
                                 window: .None,
                                 text: .None,
-                                truncated: .None,
+                                truncated: .None, url: .None,
                             }
                         }
                     }
@@ -486,7 +488,7 @@ pub fn run_single(
                                     capture_json: .None,
                                     window: .None,
                                     text: .None,
-                                    truncated: .None,
+                                    truncated: .None, url: .None,
                                 }
                             }
                         }
@@ -503,7 +505,7 @@ pub fn run_single(
                                     capture_json: .None,
                                     window: .None,
                                     text: .None,
-                                    truncated: .None,
+                                    truncated: .None, url: .None,
                                 }
                             }
                         }
@@ -527,7 +529,7 @@ pub fn run_single(
                                     capture_json: .None,
                                     window: .None,
                                     text: .None,
-                                    truncated: .None,
+                                    truncated: .None, url: .None,
                                 }
                             }
                         }
@@ -544,7 +546,7 @@ pub fn run_single(
                                     capture_json: .None,
                                     window: .None,
                                     text: .None,
-                                    truncated: .None,
+                                    truncated: .None, url: .None,
                                 }
                             }
                         }
@@ -584,7 +586,7 @@ pub fn run_single(
                             op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                             method: .Some("cdp_click($ivx,$ivy,win=$bid)"), message: .None,
                             node_json: .Some(hit.info_json),
-                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                         }
                     }
                 }
@@ -604,7 +606,7 @@ pub fn run_single(
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                         method: .Some("cdp_click($ivx,$ivy,win=$bid)"), message: .None,
                         node_json: .Some(hit.info_json),
-                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                     }
                 }
             }
@@ -622,14 +624,14 @@ pub fn run_single(
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                         method: .Some("ax:$act"), message: .None, node_json: .Some(hit.info_json.clone()),
-                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                     }
                 }
                 if mode == "ax" {
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                         method: .None, message: .Some("AXPress failed (code $err)"), node_json: .Some(hit.info_json.clone()),
-                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                     }
                 }
             }
@@ -656,7 +658,7 @@ pub fn run_single(
                             op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                             method: .Some("cdp_click($ivx,$ivy,win=${vp.browser_id})"), message: .None,
                             node_json: .Some(hit.info_json.clone()),
-                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                         }
                     }
                 }
@@ -666,7 +668,7 @@ pub fn run_single(
                         return bgcua.types.ActionOutcome {
                             op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                             method: .Some("ax:$act"), message: .None, node_json: .Some(hit.info_json.clone()),
-                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                         }
                     }
                 }
@@ -681,7 +683,7 @@ pub fn run_single(
                     op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                     method: .Some("cg_pid_click($icx,$icy,pid=$target_pid)"), message: .None,
                     node_json: .Some(hit.info_json.clone()),
-                    tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                    tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                 }
             }
 
@@ -691,7 +693,7 @@ pub fn run_single(
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                         method: .Some("ax:$act"), message: .None, node_json: .Some(hit.info_json.clone()),
-                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                     }
                 }
             }
@@ -716,7 +718,7 @@ pub fn run_single(
                             op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                             method: .Some("cdp_click($ivx,$ivy,win=$bid)"), message: .None,
                             node_json: .Some(ch.info_json),
-                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                         }
                     }
                 }
@@ -725,7 +727,7 @@ pub fn run_single(
                 op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                 method: .None, message: .Some("AXPress failed and element has no rect"),
                 node_json: .Some(hit.info_json.clone()),
-                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
             }
         }
 
@@ -745,7 +747,7 @@ pub fn run_single(
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                         method: .Some("cdp_click($ivx,$ivy,win=$bid)"), message: .None,
                         node_json: .Some(hit.info_json),
-                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                     }
                 }
             }
@@ -762,14 +764,14 @@ pub fn run_single(
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                         method: .Some(method), message: .None, node_json: .Some(hit.info_json.clone()),
-                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                     }
                 }
                 if mode == "ax" {
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                         method: .None, message: .Some("AXSelected failed (code $err)"), node_json: .Some(hit.info_json.clone()),
-                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                     }
                 }
             }
@@ -795,7 +797,7 @@ pub fn run_single(
                             op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                             method: .Some("cdp_click($ivx,$ivy,win=${vp.browser_id})"), message: .None,
                             node_json: .Some(hit.info_json.clone()),
-                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                         }
                     }
                 }
@@ -808,14 +810,14 @@ pub fn run_single(
                     op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                     method: .Some("cg_pid_click($icx,$icy,pid=$target_pid)"), message: .None,
                     node_json: .Some(hit.info_json.clone()),
-                    tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                    tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                 }
             }
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                 method: .None, message: .Some("AXSelected failed and element has no rect"),
                 node_json: .Some(hit.info_json.clone()),
-                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
             }
         }
 
@@ -853,7 +855,7 @@ pub fn run_single(
                                 op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                                 method: .Some("cdp_fill_secret($ivx,$ivy,win=$bid)"), message: .None,
                                 node_json: .Some(bgcua.types.redact_node_value_json(hit.info_json)),
-                                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                             }
                         }
                     }
@@ -875,7 +877,7 @@ pub fn run_single(
                             op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                             method: .Some("cdp_fill_secret($ivx,$ivy,win=$bid)"), message: .None,
                             node_json: .Some(bgcua.types.redact_node_value_json(hit.info_json)),
-                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                         }
                     }
                 }
@@ -907,7 +909,7 @@ pub fn run_single(
                                     op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                                     method: .Some("cdp_fill_secret($ivx,$ivy,win=${vp.browser_id})"), message: .None,
                                     node_json: .Some(bgcua.types.redact_node_value_json(hit.info_json)),
-                                    tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                                    tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                                 }
                             }
                         }
@@ -931,7 +933,7 @@ pub fn run_single(
                                 op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                                 method: .Some("cdp_fill_secret($ivx,$ivy,win=$bid)"), message: .None,
                                 node_json: .Some(bgcua.types.redact_node_value_json(ch.info_json)),
-                                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                             }
                         }
                     }
@@ -944,7 +946,7 @@ pub fn run_single(
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                         method: .Some("ax:AXSetValue(secret)"), message: .None,
                         node_json: .Some(bgcua.types.redact_node_value_json(hit.info_json)),
-                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                     }
                 }
                 let el_pid = bgcua.macos.MacSys.ax_element_pid(hit.handle)
@@ -957,7 +959,7 @@ pub fn run_single(
                     method: .Some("cg_pid_type_secret(pid=$target_pid)"),
                     message: if ok { .None } else { .Some("Secret fill failed (details redacted)") },
                     node_json: .Some(bgcua.types.redact_node_value_json(hit.info_json)),
-                    tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                    tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                 }
             }
             let val = req.value ?? ""
@@ -979,7 +981,7 @@ pub fn run_single(
                             op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                             method: .Some("cdp_fill($ivx,$ivy,win=$bid)"), message: .None,
                             node_json: .Some(hit.info_json),
-                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                         }
                     }
                 }
@@ -998,7 +1000,7 @@ pub fn run_single(
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                         method: .Some("cdp_fill($ivx,$ivy,win=$bid)"), message: .None,
                         node_json: .Some(hit.info_json),
-                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                     }
                 }
             }
@@ -1030,7 +1032,7 @@ pub fn run_single(
                                 op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                                 method: .Some("cdp_fill($ivx,$ivy,win=${vp.browser_id})"), message: .None,
                                 node_json: .Some(hit.info_json.clone()),
-                                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                             }
                         }
                     }
@@ -1051,7 +1053,7 @@ pub fn run_single(
                             op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                             method: .Some("cdp_fill($ivx,$ivy,win=$bid)"), message: .None,
                             node_json: .Some(ch.info_json),
-                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                         }
                     }
                 }
@@ -1061,7 +1063,7 @@ pub fn run_single(
                 return bgcua.types.ActionOutcome {
                     op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                     method: .Some("ax:AXSetValue"), message: .None, node_json: .Some(hit.info_json.clone()),
-                    tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                    tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
                 }
             }
             let el_pid = bgcua.macos.MacSys.ax_element_pid(hit.handle)
@@ -1072,7 +1074,7 @@ pub fn run_single(
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                 method: .Some("cg_pid_type(pid=$target_pid)"), message: .None, node_json: .Some(hit.info_json.clone()),
-                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
             }
         }
 
@@ -1111,7 +1113,7 @@ pub fn run_single(
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                 method: .Some("cg_pid_click($igx,$igy,pid=$target_pid)"), message: .None,
-                node_json: .None, tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                node_json: .None, tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
             }
         }
 
@@ -1141,7 +1143,7 @@ pub fn run_single(
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                 method: .Some("cg_pid_scroll(pid=$target_pid)"), message: .None,
-                node_json: .None, tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                node_json: .None, tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
             }
         }
 
@@ -1173,7 +1175,7 @@ pub fn run_single(
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                 method: .Some("cg_pid_key"), message: .None,
-                node_json: .None, tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                node_json: .None, tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None, url: .None,
             }
         }
 
