@@ -258,3 +258,15 @@ test "secret file validation, json-aware redaction, sensitive heuristics, and pi
         bgcua.macos.MacSys.secret_clear_all()
     }
 }
+
+test "first-party native messaging manifest and socket path" {
+    provide { std.sys.Host, bgcua.macos.MacSys } {
+        let manifest = bgcua.extension.host_manifest_json("/Users/test/.local/share/bgcua/bgcua-native-host")
+        let parsed = std.json.Value.parse(manifest)?
+        assert bgcua.types.jstr(parsed, "name") is .Some(n) && n == "com.bgcua.host"
+        assert bgcua.types.jstr(parsed, "type") is .Some(t) && t == "stdio"
+        assert manifest.contains("chrome-extension://opnkieaeikcamimnlplcneafagnfahch/")
+        let sock = bgcua.bridge.native_socket_path()
+        assert !sock.is_empty()
+    }
+}

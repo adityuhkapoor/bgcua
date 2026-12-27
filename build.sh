@@ -21,4 +21,11 @@ ar rcs .build/lib/libbgcua_macos.a .build/lib/macos_bridge.o
 
 "$BLOOD_BIN" build --release -o "$OUT"
 chmod +x "$OUT"
-echo "Built $OUT"
+
+EXT_DST="${XDG_DATA_HOME:-$HOME/.local/share}/bgcua/extension"
+if [[ -d extension ]]; then
+  mkdir -p "$EXT_DST"
+  cp extension/manifest.json extension/background.js "$EXT_DST/"
+fi
+
+echo "Built $OUT (extension assets synced to $EXT_DST)"

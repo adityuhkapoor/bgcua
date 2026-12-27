@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "bgcua Native Bridge",
+  "version": "1.2.0",
+  "description": "First-party Native Messaging bridge for bgcua background window management and DOM/AX helpers without attaching chrome.debugger.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvoGJuYXoF6xKLVjG1gqvBEl70TizUEhEJykK/guQz7xF3/hblarTZHOnVTZyF80aFaXuT1nP6ObEWgCux3sl1j9yFQESPn20egB6CLyE8pqH/ww6fWFH6Yj8aKSIE3b9Asx4+jwOdj8pwdSTW60ao9Nd6ChzjXUxm1+79wgFk4IdOS7ecV10AWCIx0VJqQ6zjtU7Sy3P81Bm/8/pS/WbME/5dlOVc9XKwWWIIwNyEH17D9Tk7dmZpxfffjMBSXa+E3Y79jk5yMbIOTxa88zJ4Jm9mTvodNXAYLvwv2GQYBZXmpqVvyyE/O6I041wLACcTO1Q/GfoifNAzGJL5vCaawIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "scripting",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
+}
