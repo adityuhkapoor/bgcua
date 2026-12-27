@@ -280,6 +280,30 @@ function pageDomOp(op, cfg) {
     }
   };
 
+  const verifyElementValue = (el, expected, digitsOnly) => {
+    const exp = typeof expected === "string" ? expected : String(expected ?? "");
+    const tag = (el && el.tagName ? el.tagName : "").toLowerCase();
+    let act = null;
+    if (tag === "input" || tag === "textarea" || tag === "select") act = String(el.value ?? "");
+    else if (el && el.isContentEditable) act = String(el.textContent ?? "");
+    if (act === null) {
+      return { verified: false, mode: "unavailable", expectedLen: exp.length, actualLen: 0 };
+    }
+    if (act === exp) {
+      return { verified: true, mode: "exact", expectedLen: exp.length, actualLen: act.length };
+    }
+    const digitFormattable = /[0-9]/.test(exp) && /^[0-9\s\-().+/]+$/.test(exp);
+    const tryDigits = !!digitsOnly || (digitFormattable && !/[a-zA-Z]/.test(act));
+    if (tryDigits) {
+      const ed = exp.replace(/\D/g, "");
+      const ad = act.replace(/\D/g, "");
+      if (ed.length > 0 && ed === ad) {
+        return { verified: true, mode: "digits", expectedLen: exp.length, actualLen: act.length };
+      }
+    }
+    return { verified: false, mode: "mismatch", expectedLen: exp.length, actualLen: act.length };
+  };
+
   const root = document.body || document.documentElement;
   if (!root) return null;
 
@@ -421,6 +445,7 @@ function pageDomOp(op, cfg) {
         if ((cfg.scroll || op !== "find_live") && typeof el.scrollIntoView === "function") {
           el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
         }
+        let verification = null;
         if (op === "click_live") {
           if (typeof el.focus === "function") el.focus();
           if (cfg.right) {
@@ -439,9 +464,12 @@ function pageDomOp(op, cfg) {
               : "";
             if (typeof el.focus === "function") el.focus();
             setNativeValue(el, decoded);
+            if (cfg.verify) verification = verifyElementValue(el, decoded, !!cfg.verifyDigitsOnly);
           } else {
+            const plainVal = cfg.value ?? "";
             if (typeof el.focus === "function") el.focus();
-            setNativeValue(el, cfg.value ?? "");
+            setNativeValue(el, plainVal);
+            if (cfg.verify) verification = verifyElementValue(el, plainVal, !!cfg.verifyDigitsOnly);
           }
         }
         const r = el.getBoundingClientRect();
@@ -465,7 +493,9 @@ function pageDomOp(op, cfg) {
         if (desc) info.desc = desc;
         if (cfg.secretB64 !== undefined) info.value = "[REDACTED]";
         else if (val !== null) info.value = val;
-        return { vx: cx, vy: cy, info };
+        const res = { vx: cx, vy: cy, info };
+        if (verification) res.verification = verification;
+        return res;
       }
       matchIdx++;
     }
@@ -496,16 +526,20 @@ function pageDomOp(op, cfg) {
     if (!el) return false;
     if (typeof el.focus === "function") el.focus();
     const target = document.activeElement && document.activeElement !== document.body ? document.activeElement : el;
+    let verification = null;
     if (cfg.secretB64 !== undefined) {
       if (target.setAttribute) target.setAttribute("data-bgcua-redacted", "1");
       const decoded = cfg.secretB64
         ? new TextDecoder().decode(Uint8Array.from(atob(cfg.secretB64), (c) => c.charCodeAt(0)))
         : "";
       setNativeValue(target, decoded);
+      if (cfg.verify) verification = verifyElementValue(target, decoded, !!cfg.verifyDigitsOnly);
     } else {
-      setNativeValue(target, cfg.value ?? "");
+      const plainVal = cfg.value ?? "";
+      setNativeValue(target, plainVal);
+      if (cfg.verify) verification = verifyElementValue(target, plainVal, !!cfg.verifyDigitsOnly);
     }
-    return true;
+    return verification ? { ok: true, verification } : true;
   }
 
   if (op === "scroll") {

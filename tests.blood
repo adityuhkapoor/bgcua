@@ -148,7 +148,12 @@ test "sleep batch and json roundtrip" {
         let state = bgcua.types.BridgeState.new()
         let req = bgcua.types.ActionRequest.new("sleep")
         req.ms = .Some(10i64)
-        let out = bgcua.executor.run_batch(mut state, [move req], .None, true)
+        let out = bgcua.executor.run_batch(
+            mut state,
+            [move req],
+            .None,
+            bgcua.executor.BatchOptions { stop_on_error: true, stop_on_challenge: false },
+        )
         bgcua.bridge.shutdown(move state)
         assert out.len() == 1u64
         assert out[0u64].ok
@@ -203,13 +208,13 @@ test "secret file validation, json-aware redaction, sensitive heuristics, and pi
         bgcua.macos.MacSys.secret_clear_all()
 
         // 1. Secret file validation rejects missing files and directories
-        assert bgcua.macos.validate_secret_file("").is_some()
-        assert bgcua.macos.validate_secret_file("/tmp/bgcua-nonexistent-secret-99999").is_some()
-        assert bgcua.macos.validate_secret_file("/tmp").is_some()
+        assert bgcua.macos.validate_secret_spec("").is_some()
+        assert bgcua.macos.validate_secret_spec("/tmp/bgcua-nonexistent-secret-99999").is_some()
+        assert bgcua.macos.validate_secret_spec("/tmp").is_some()
 
         let sec_path = "/tmp/bgcua-unit-secret-test.txt"
         std.sys.Fs.write(sec_path, std.bytes.of_str("987654321\n"))?
-        assert bgcua.macos.validate_secret_file(sec_path).is_none()
+        assert bgcua.macos.validate_secret_spec(sec_path).is_none()
         let _ = try { std.sys.Fs.remove(sec_path)?; true } catch { std.sys.IoError { .. } => false }
 
         // 2. Register 9-digit SSN + 4-digit PIN and verify JSON-aware redaction preserves JSON structure & numbers
@@ -269,4 +274,96 @@ test "first-party native messaging manifest and socket path" {
         let sock = bgcua.bridge.native_socket_path()
         assert !sock.is_empty()
     }
+}
+
+test "zero-leak readback verification modes and mismatch enforcement" {
+    provide { std.sys.Host, bgcua.macos.MacSys } {
+        // 1. Exact match (never echoes expected or actual value)
+        let exact_raw = bgcua.macos.take_buf(bgcua.macos.MacSys.verify_compare_test("SecretPass!42", "SecretPass!42", 0i32, 0i32)) ?? ""
+        assert !exact_raw.contains("SecretPass!42")
+        let exact_v = std.json.Value.parse(exact_raw)?
+        assert (bgcua.types.jbool(exact_v, "verified") ?? false)
+        assert bgcua.types.jstr(exact_v, "mode") is .Some(m) && m == "exact"
+
+        // 2. Auto-formatted SSN / phone digits match
+        let ssn_raw = bgcua.macos.take_buf(bgcua.macos.MacSys.verify_compare_test("987654321", "987-65-4321", 0i32, 0i32)) ?? ""
+        assert !ssn_raw.contains("987654321") && !ssn_raw.contains("987-65-4321")
+        let ssn_v = std.json.Value.parse(ssn_raw)?
+        assert (bgcua.types.jbool(ssn_v, "verified") ?? false)
+        assert bgcua.types.jstr(ssn_v, "mode") is .Some(m) && m == "digits"
+        assert bgcua.types.ji64(ssn_v, "expectedLen") is .Some(n) && n == 9i64
+        assert bgcua.types.ji64(ssn_v, "actualLen") is .Some(n) && n == 11i64
+
+        // 3. Rejects unexpected letters when digitsOnly=false
+        let spoof_raw = bgcua.macos.take_buf(bgcua.macos.MacSys.verify_compare_test("987654321", "abc987654321", 0i32, 0i32)) ?? ""
+        let spoof_v = std.json.Value.parse(spoof_raw)?
+        assert !(bgcua.types.jbool(spoof_v, "verified") ?? true)
+        assert bgcua.types.jstr(spoof_v, "mode") is .Some(m) && m == "mismatch"
+
+        // 4. OS-masked AXSecureTextField reports mode=masked honestly without falsely erroring
+        let masked_raw = bgcua.macos.take_buf(bgcua.macos.MacSys.verify_compare_test("SecretPass!42", "•••••••••••••", 1i32, 0i32)) ?? ""
+        assert !masked_raw.contains("SecretPass!42")
+        let masked_v = std.json.Value.parse(masked_raw)?
+        assert !(bgcua.types.jbool(masked_v, "verified") ?? true)
+        assert bgcua.types.jstr(masked_v, "mode") is .Some(m) && m == "masked"
+
+        // 5. apply_fill_verification flips ok=false on mismatch, preserves ok=true on masked
+        let ok_masked = bgcua.executor.apply_fill_verification(
+            bgcua.types.ActionOutcome.ok_simple("fill", 5.0, "ax:AXSetValue(secret)"),
+            true,
+            .Some(masked_raw),
+        )
+        assert ok_masked.ok
+
+        let bad_mismatch = bgcua.executor.apply_fill_verification(
+            bgcua.types.ActionOutcome.ok_simple("fill", 5.0, "ax:AXSetValue(secret)"),
+            true,
+            .Some(spoof_raw),
+        )
+        assert !bad_mismatch.ok
+        assert bad_mismatch.code is .Some(c) && c == "FILL_VERIFICATION_MISMATCH"
+    }
+}
+
+test "keychain spec validation fails closed on missing items and invalid args" {
+    provide { std.sys.Host, bgcua.macos.MacSys } {
+        let missing_spec = "{\"kind\":\"keychain\",\"service\":\"bgcua-nonexistent-svc-99999\",\"account\":\"nobody\"}"
+        let err_missing = bgcua.macos.validate_secret_spec(missing_spec)
+        assert err_missing is .Some(e) && e.contains("not found")
+
+        let empty_spec = "{\"kind\":\"keychain\",\"service\":\"\",\"account\":\"acct\"}"
+        assert bgcua.macos.validate_secret_spec(empty_spec).is_some()
+    }
+}
+
+test "fail-closed human verification challenge detection" {
+    // Benign text must not trigger false positives
+    assert bgcua.challenge.detect("Welcome to your dashboard. Manage your profile and email preferences.").is_none()
+    assert bgcua.challenge.detect("Please review your privacy choices and submit the form.").is_none()
+
+    // CAPTCHA / bot gate prompts trigger kind=captcha
+    let c1 = bgcua.challenge.detect("Please verify you are human to continue.")
+    assert c1 is .Some(m) && m.kind == "captcha"
+
+    let c2 = bgcua.challenge.detect("Protected by reCAPTCHA and Google Privacy Policy")
+    assert c2 is .Some(m) && m.kind == "captcha"
+
+    // 2FA / verification code prompts trigger kind=verification
+    let v1 = bgcua.challenge.detect("Two-factor authentication: Enter the 6-digit code sent to your phone.")
+    assert v1 is .Some(m) && m.kind == "verification"
+
+    // apply_text_challenge sets passive metadata when stop_on_challenge=false, fails closed when true
+    let passive_base = bgcua.types.ActionOutcome.ok_simple("text", 3.0, "ax")
+    passive_base.text = .Some("Please verify you are human before continuing.")
+    let passive_out = bgcua.executor.apply_text_challenge(passive_base, false)
+    assert passive_out.ok
+    assert passive_out.challenge_json is .Some(cj) && cj.contains("\"detected\":true")
+    assert passive_out.code.is_none()
+
+    let strict_base = bgcua.types.ActionOutcome.ok_simple("text", 3.0, "ax")
+    strict_base.text = .Some("Please verify you are human before continuing.")
+    let strict_out = bgcua.executor.apply_text_challenge(strict_base, true)
+    assert !strict_out.ok
+    assert strict_out.code is .Some(code) && code == "HUMAN_VERIFICATION_REQUIRED"
+    assert strict_out.challenge_json is .Some(cj) && cj.contains("\"kind\":\"captcha\"")
 }

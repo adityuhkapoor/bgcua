@@ -9,6 +9,9 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <Security/Security.h>
+#import <LocalAuthentication/LocalAuthentication.h>
+#include <spawn.h>
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -424,6 +427,436 @@ static bool secret_read_file_bytes(
     return true;
 }
 
+extern char **environ;
+
+// Bounded non-interactive fallback via Apple's platform-signed /usr/bin/security for
+// login.keychain-db items created by `security add-generic-password` whose ACL trusts
+// /usr/bin/security rather than an ad-hoc-signed local bgcua binary. Secrets travel
+// strictly over an anonymous kernel pipe directly into C RAM (zero disk, zero argv secrets).
+static bool secret_read_keychain_via_security_cli(
+    NSString *service,
+    NSString *account,
+    uint8_t **out_raw, size_t *out_len,
+    const char **err_out
+) {
+    if (out_raw) *out_raw = NULL;
+    if (out_len) *out_len = 0;
+    const char *svc_c = [service UTF8String];
+    const char *acct_c = [account UTF8String];
+    if (!svc_c || !acct_c) {
+        if (err_out) *err_out = "Invalid Keychain service/account";
+        return false;
+    }
+
+    int pfd[2] = {-1, -1};
+    if (pipe(pfd) != 0) {
+        if (err_out) *err_out = "Failed to create pipe for Keychain lookup";
+        return false;
+    }
+    int devnull = open("/dev/null", O_RDWR);
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addclose(&fa, pfd[0]);
+    posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&fa, pfd[1]);
+    if (devnull >= 0) {
+        posix_spawn_file_actions_adddup2(&fa, devnull, STDIN_FILENO);
+        posix_spawn_file_actions_adddup2(&fa, devnull, STDERR_FILENO);
+        posix_spawn_file_actions_addclose(&fa, devnull);
+    }
+
+    char *argv[] = {
+        (char *)"/usr/bin/security",
+        (char *)"find-generic-password",
+        (char *)"-s", (char *)svc_c,
+        (char *)"-a", (char *)acct_c,
+        (char *)"-w",
+        NULL
+    };
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, "/usr/bin/security", &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(pfd[1]);
+    if (devnull >= 0) close(devnull);
+    if (rc != 0 || pid <= 0) {
+        close(pfd[0]);
+        if (err_out) *err_out = "Failed to launch /usr/bin/security";
+        return false;
+    }
+
+    int fl = fcntl(pfd[0], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+
+    size_t cap = 4096;
+    size_t got = 0;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) {
+        close(pfd[0]);
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        if (err_out) *err_out = "out of memory";
+        return false;
+    }
+
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 2.5;
+    bool timed_out = false;
+    bool oversized = false;
+    while (true) {
+        double rem = deadline - CFAbsoluteTimeGetCurrent();
+        if (rem <= 0.0) { timed_out = true; break; }
+        struct pollfd p = { .fd = pfd[0], .events = POLLIN, .revents = 0 };
+        int ms = (int)(rem * 1000.0);
+        if (ms < 1) ms = 1;
+        if (ms > 100) ms = 100;
+        int pr = poll(&p, 1, ms);
+        if (pr > 0) {
+            if (p.revents & POLLIN) {
+                uint8_t chunk[1024];
+                ssize_t n = read(pfd[0], chunk, sizeof(chunk));
+                if (n > 0) {
+                    if (got + (size_t)n > BGCUA_MAX_SECRET_BYTES) {
+                        secret_secure_zero(chunk, sizeof(chunk));
+                        oversized = true;
+                        break;
+                    }
+                    if (got + (size_t)n + 1 > cap) {
+                        size_t next = cap * 2;
+                        while (next < got + (size_t)n + 1) next *= 2;
+                        uint8_t *grown = (uint8_t *)malloc(next);
+                        if (!grown) {
+                            secret_secure_zero(chunk, sizeof(chunk));
+                            secret_secure_zero(buf, cap);
+                            free(buf);
+                            close(pfd[0]);
+                            kill(pid, SIGKILL);
+                            waitpid(pid, NULL, 0);
+                            if (err_out) *err_out = "out of memory";
+                            return false;
+                        }
+                        memcpy(grown, buf, got);
+                        secret_secure_zero(buf, cap);
+                        free(buf);
+                        buf = grown;
+                        cap = next;
+                    }
+                    memcpy(buf + got, chunk, (size_t)n);
+                    got += (size_t)n;
+                    secret_secure_zero(chunk, sizeof(chunk));
+                } else if (n == 0) {
+                    break;
+                }
+            } else if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+                break;
+            }
+        }
+    }
+    close(pfd[0]);
+
+    int status = 0;
+    if (timed_out || oversized) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+        secret_secure_zero(buf, cap);
+        free(buf);
+        if (err_out) *err_out = oversized ? "Keychain item exceeds 64 KiB limit" : "Keychain access timed out (Keychain may be locked or require authorization)";
+        return false;
+    }
+
+    // Reap with short bound in case pipe closed just before exit
+    for (int i = 0; i < 50; i++) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) break;
+        usleep(10000);
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        secret_secure_zero(buf, cap);
+        free(buf);
+        if (err_out) *err_out = "Keychain item not accessible or requires authorization";
+        return false;
+    }
+
+    // `security find-generic-password -w` appends a single trailing newline
+    if (got > 0 && buf[got - 1] == '\n') {
+        buf[got - 1] = 0;
+        got--;
+    }
+    buf[got] = 0;
+    if (out_raw) *out_raw = buf;
+    else { secret_secure_zero(buf, cap); free(buf); }
+    if (out_len) *out_len = got;
+    return true;
+}
+
+static bool secret_read_keychain_bytes(
+    NSString *service,
+    NSString *account,
+    NSString *jsonKey,
+    int32_t trim_newline,
+    uint8_t **out_bytes, size_t *out_len,
+    const char **err_out
+) {
+    if (out_bytes) *out_bytes = NULL;
+    if (out_len) *out_len = 0;
+    if (!service || service.length == 0 || !account || account.length == 0) {
+        if (err_out) *err_out = "keychainService and keychainAccount are required";
+        return false;
+    }
+
+    // Fast in-process path via Security.framework with interaction strictly disabled so
+    // background bgcua never pops a modal dialog or steals focus.
+    NSMutableDictionary *query = [NSMutableDictionary dictionaryWithDictionary:@{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: service,
+        (__bridge id)kSecAttrAccount: account,
+        (__bridge id)kSecReturnData: @YES,
+        (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+    }];
+    LAContext *laCtx = [[LAContext alloc] init];
+    laCtx.interactionNotAllowed = YES;
+    query[(__bridge id)kSecUseAuthenticationContext] = laCtx;
+
+    CFTypeRef item = NULL;
+    OSStatus status = errSecSuccess;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    Boolean prevInteractive = true;
+    (void)SecKeychainGetUserInteractionAllowed(&prevInteractive);
+    (void)SecKeychainSetUserInteractionAllowed(false);
+    status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &item);
+    (void)SecKeychainSetUserInteractionAllowed(prevInteractive);
+#pragma clang diagnostic pop
+
+    uint8_t *raw_buf = NULL;
+    size_t raw_len = 0;
+
+    if (status == errSecSuccess && item) {
+        NSData *rawData = (__bridge_transfer NSData *)item;
+        if (![rawData isKindOfClass:[NSData class]]) {
+            if (err_out) *err_out = "Keychain item did not return data";
+            return false;
+        }
+        if (rawData.length > BGCUA_MAX_SECRET_BYTES) {
+            if (err_out) *err_out = "Keychain item exceeds 64 KiB limit";
+            return false;
+        }
+        raw_len = (size_t)rawData.length;
+        raw_buf = (uint8_t *)malloc(raw_len + 1);
+        if (!raw_buf) {
+            if (err_out) *err_out = "out of memory";
+            return false;
+        }
+        if (raw_len > 0 && rawData.bytes) memcpy(raw_buf, rawData.bytes, raw_len);
+        raw_buf[raw_len] = 0;
+    } else {
+        if (item) CFRelease(item);
+        if (status == errSecItemNotFound) {
+            if (err_out) *err_out = "Keychain item not found";
+            return false;
+        }
+        // Fallback for login.keychain-db items created via `security add-generic-password`
+        if (!secret_read_keychain_via_security_cli(service, account, &raw_buf, &raw_len, err_out)) {
+            return false;
+        }
+    }
+
+    uint8_t *buf = raw_buf;
+    size_t got = raw_len;
+    size_t cap = raw_len + 1;
+
+    if (jsonKey && jsonKey.length > 0) {
+        NSError *jerr = nil;
+        NSData *parseData = [NSData dataWithBytesNoCopy:raw_buf length:raw_len freeWhenDone:NO];
+        id obj = [NSJSONSerialization JSONObjectWithData:parseData options:0 error:&jerr];
+        if (![obj isKindOfClass:[NSDictionary class]]) {
+            secret_secure_zero(raw_buf, raw_len + 1);
+            free(raw_buf);
+            if (err_out) *err_out = "Keychain item is not a JSON object";
+            return false;
+        }
+        id field = ((NSDictionary *)obj)[jsonKey];
+        if (![field isKindOfClass:[NSString class]]) {
+            secret_secure_zero(raw_buf, raw_len + 1);
+            free(raw_buf);
+            if (err_out) *err_out = "keychainJsonKey not found or not a string in Keychain JSON";
+            return false;
+        }
+        NSData *fieldData = [(NSString *)field dataUsingEncoding:NSUTF8StringEncoding];
+        size_t flen = fieldData ? (size_t)fieldData.length : 0;
+        if (flen > BGCUA_MAX_SECRET_BYTES) {
+            secret_secure_zero(raw_buf, raw_len + 1);
+            free(raw_buf);
+            if (err_out) *err_out = "Keychain field exceeds 64 KiB limit";
+            return false;
+        }
+        uint8_t *fbuf = (uint8_t *)malloc(flen + 1);
+        if (!fbuf) {
+            secret_secure_zero(raw_buf, raw_len + 1);
+            free(raw_buf);
+            if (err_out) *err_out = "out of memory";
+            return false;
+        }
+        if (flen > 0 && fieldData.bytes) memcpy(fbuf, fieldData.bytes, flen);
+        fbuf[flen] = 0;
+        secret_secure_zero(raw_buf, raw_len + 1);
+        free(raw_buf);
+        buf = fbuf;
+        got = flen;
+        cap = flen + 1;
+    }
+
+    if (trim_newline) {
+        while (got > 0 && (buf[got - 1] == '\n' || buf[got - 1] == '\r')) {
+            buf[got - 1] = 0;
+            got--;
+        }
+    }
+    buf[got] = 0;
+
+    if (got > 0) {
+        secret_vault_register(buf, got);
+    }
+    if (out_bytes) *out_bytes = buf;
+    else { secret_secure_zero(buf, cap); free(buf); }
+    if (out_len) *out_len = got;
+    return true;
+}
+
+static bool secret_load_from_spec(
+    const uint8_t *spec_ptr, size_t spec_len,
+    int32_t fallback_trim_nl, int32_t fallback_delete_after,
+    uint8_t **out_bytes, size_t *out_len,
+    const char **err_out
+) {
+    if (!spec_ptr || spec_len == 0) {
+        if (err_out) *err_out = "secret source is empty";
+        return false;
+    }
+    if (spec_ptr[0] != '{') {
+        return secret_read_file_bytes(spec_ptr, spec_len, fallback_trim_nl, fallback_delete_after, out_bytes, out_len, err_out);
+    }
+    NSData *data = [NSData dataWithBytes:spec_ptr length:spec_len];
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) {
+        if (err_out) *err_out = "invalid secret source spec";
+        return false;
+    }
+    NSDictionary *d = (NSDictionary *)obj;
+    NSString *kind = [d[@"kind"] isKindOfClass:[NSString class]] ? d[@"kind"] : @"";
+    int32_t trim_nl = [d[@"trimNewline"] isKindOfClass:[NSNumber class]]
+        ? ([d[@"trimNewline"] boolValue] ? 1 : 0) : fallback_trim_nl;
+    if ([kind isEqualToString:@"file"]) {
+        NSString *path = [d[@"path"] isKindOfClass:[NSString class]] ? d[@"path"] : @"";
+        int32_t del = [d[@"deleteAfterRead"] isKindOfClass:[NSNumber class]]
+            ? ([d[@"deleteAfterRead"] boolValue] ? 1 : 0) : fallback_delete_after;
+        NSData *pd = [path dataUsingEncoding:NSUTF8StringEncoding];
+        return secret_read_file_bytes((const uint8_t *)pd.bytes, (size_t)pd.length, trim_nl, del, out_bytes, out_len, err_out);
+    }
+    if ([kind isEqualToString:@"keychain"]) {
+        NSString *svc = [d[@"service"] isKindOfClass:[NSString class]] ? d[@"service"] : @"";
+        NSString *acct = [d[@"account"] isKindOfClass:[NSString class]] ? d[@"account"] : @"";
+        NSString *jkey = [d[@"jsonKey"] isKindOfClass:[NSString class]] ? d[@"jsonKey"] : nil;
+        return secret_read_keychain_bytes(svc, acct, jkey, trim_nl, out_bytes, out_len, err_out);
+    }
+    if (err_out) *err_out = "unsupported secret source kind";
+    return false;
+}
+
+static BOOL str_is_masked_bullets(NSString *s) {
+    if (!s || s.length == 0) return YES;
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c != 0x2022 && c != '*' && c != 0x25CF && c != 0x2027) return NO;
+    }
+    return YES;
+}
+
+static BOOL str_is_digit_formattable(NSString *s) {
+    if (!s || s.length == 0) return NO;
+    BOOL hasDigit = NO;
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c >= '0' && c <= '9') { hasDigit = YES; continue; }
+        if (c == '-' || c == ' ' || c == '(' || c == ')' || c == '.' || c == '+' || c == '/') continue;
+        return NO;
+    }
+    return hasDigit;
+}
+
+static NSString *extract_ascii_digits(NSString *s) {
+    if (!s) return @"";
+    NSMutableString *out = [NSMutableString stringWithCapacity:s.length];
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c >= '0' && c <= '9') [out appendFormat:@"%c", (char)c];
+    }
+    return out;
+}
+
+static BOOL str_has_ascii_letters(NSString *s) {
+    if (!s) return NO;
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) return YES;
+    }
+    return NO;
+}
+
+// Zero-leak readback comparison: returns only {verified, mode, expectedLen, actualLen}
+// without ever emitting expected or actual bytes.
+static NSDictionary *secret_compare_readback(
+    NSString *expectedStr,
+    NSString *actualStr,
+    BOOL isSecureField,
+    BOOL digitsOnly
+) {
+    NSUInteger expLen = expectedStr ? expectedStr.length : 0;
+    NSUInteger actLen = actualStr ? actualStr.length : 0;
+    if (!actualStr) {
+        return @{
+            @"verified": @NO,
+            @"mode": isSecureField ? @"masked" : @"unavailable",
+            @"expectedLen": @(expLen),
+            @"actualLen": @(0),
+        };
+    }
+    if (expectedStr && [actualStr isEqualToString:expectedStr]) {
+        return @{
+            @"verified": @YES,
+            @"mode": @"exact",
+            @"expectedLen": @(expLen),
+            @"actualLen": @(actLen),
+        };
+    }
+    if (isSecureField && str_is_masked_bullets(actualStr)) {
+        return @{
+            @"verified": @NO,
+            @"mode": @"masked",
+            @"expectedLen": @(expLen),
+            @"actualLen": @(actLen),
+        };
+    }
+    BOOL tryDigits = digitsOnly || (str_is_digit_formattable(expectedStr) && !str_has_ascii_letters(actualStr));
+    if (tryDigits && expectedStr) {
+        NSString *ed = extract_ascii_digits(expectedStr);
+        NSString *ad = extract_ascii_digits(actualStr);
+        if (ed.length > 0 && [ed isEqualToString:ad]) {
+            return @{
+                @"verified": @YES,
+                @"mode": @"digits",
+                @"expectedLen": @(expLen),
+                @"actualLen": @(actLen),
+            };
+        }
+    }
+    return @{
+        @"verified": @NO,
+        @"mode": @"mismatch",
+        @"expectedLen": @(expLen),
+        @"actualLen": @(actLen),
+    };
+}
+
 static bool has_word_token(NSString *hay, NSString *word) {
     NSUInteger hlen = hay.length;
     NSUInteger wlen = word.length;
@@ -543,6 +976,71 @@ uint64_t bgcua_sys_secret_validate_file(const uint8_t *path_ptr, size_t path_len
             return buf_store_json(@{ @"ok": @NO, @"error": @"valueFile exceeds 64 KiB limit" });
         }
         return buf_store_json(@{ @"ok": @YES });
+    }
+}
+
+uint64_t bgcua_sys_secret_validate_spec(const uint8_t *spec_ptr, size_t spec_len) {
+    @autoreleasepool {
+        if (!spec_ptr || spec_len == 0) {
+            return buf_store_json(@{ @"ok": @NO, @"error": @"secret source spec is empty" });
+        }
+        if (spec_ptr[0] != '{') {
+            return bgcua_sys_secret_validate_file(spec_ptr, spec_len);
+        }
+        NSData *data = [NSData dataWithBytes:spec_ptr length:spec_len];
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![obj isKindOfClass:[NSDictionary class]]) {
+            return buf_store_json(@{ @"ok": @NO, @"error": @"invalid secret source spec" });
+        }
+        NSDictionary *d = (NSDictionary *)obj;
+        NSString *kind = [d[@"kind"] isKindOfClass:[NSString class]] ? d[@"kind"] : @"";
+        if ([kind isEqualToString:@"file"]) {
+            NSString *path = [d[@"path"] isKindOfClass:[NSString class]] ? d[@"path"] : @"";
+            NSData *pd = [path dataUsingEncoding:NSUTF8StringEncoding];
+            return bgcua_sys_secret_validate_file((const uint8_t *)pd.bytes, (size_t)pd.length);
+        }
+        if ([kind isEqualToString:@"keychain"]) {
+            NSString *svc = [d[@"service"] isKindOfClass:[NSString class]] ? d[@"service"] : @"";
+            NSString *acct = [d[@"account"] isKindOfClass:[NSString class]] ? d[@"account"] : @"";
+            if (svc.length == 0 || acct.length == 0) {
+                return buf_store_json(@{ @"ok": @NO, @"error": @"keychainService and keychainAccount are required" });
+            }
+            if (svc.length > 256 || acct.length > 256) {
+                return buf_store_json(@{ @"ok": @NO, @"error": @"keychainService/keychainAccount exceeds 256 characters" });
+            }
+            // Metadata-only existence check (does not read secret payload)
+            NSDictionary *query = @{
+                (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                (__bridge id)kSecAttrService: svc,
+                (__bridge id)kSecAttrAccount: acct,
+                (__bridge id)kSecReturnAttributes: @YES,
+                (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+            };
+            CFTypeRef item = NULL;
+            OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &item);
+            if (item) CFRelease(item);
+            if (status == errSecSuccess) {
+                return buf_store_json(@{ @"ok": @YES });
+            }
+            NSString *msg = @"Failed to access Keychain item";
+            if (status == errSecItemNotFound) msg = @"Keychain item not found";
+            else if (status == errSecInteractionNotAllowed) msg = @"Keychain is locked or requires user interaction";
+            else if (status == errSecAuthFailed || status == errSecUserCanceled) msg = @"Keychain access denied";
+            return buf_store_json(@{ @"ok": @NO, @"error": msg });
+        }
+        return buf_store_json(@{ @"ok": @NO, @"error": @"unsupported secret source kind" });
+    }
+}
+
+uint64_t bgcua_sys_verify_compare_test(
+    const uint8_t *exp_ptr, size_t exp_len,
+    const uint8_t *act_ptr, size_t act_len,
+    int32_t is_secure, int32_t digits_only
+) {
+    @autoreleasepool {
+        NSString *expStr = nsstr_from_slice(exp_ptr, exp_len);
+        NSString *actStr = act_ptr ? nsstr_from_slice(act_ptr, act_len) : nil;
+        return buf_store_json(secret_compare_readback(expStr, actStr, is_secure != 0, digits_only != 0));
     }
 }
 
@@ -1716,6 +2214,74 @@ int32_t bgcua_sys_ax_set_value(uint64_t el_handle, const uint8_t *val_ptr, size_
     }
 }
 
+static BOOL ax_element_is_secure(AXUIElementRef el) {
+    NSString *role = ax_copy_string(el, kAXRoleAttribute);
+    NSString *sub = ax_copy_string(el, kAXSubroleAttribute);
+    return ([role isEqualToString:@"AXSecureTextField"] || [sub isEqualToString:@"AXSecureTextField"]);
+}
+
+uint64_t bgcua_sys_ax_verify_value(
+    uint64_t el_handle,
+    const uint8_t *exp_ptr, size_t exp_len,
+    int32_t digits_only
+) {
+    @autoreleasepool {
+        AXUIElementRef el = ax_get_handle(el_handle);
+        if (!el) {
+            return buf_store_json(@{ @"verified": @NO, @"mode": @"unavailable", @"expectedLen": @(exp_len), @"actualLen": @(0) });
+        }
+        usleep(50000);
+        NSString *expStr = nsstr_from_slice(exp_ptr, exp_len);
+        NSString *actStr = ax_copy_string(el, kAXValueAttribute);
+        return buf_store_json(secret_compare_readback(expStr, actStr, ax_element_is_secure(el), digits_only != 0));
+    }
+}
+
+uint64_t bgcua_sys_ax_set_value_from_secret(
+    uint64_t el_handle, uint32_t wid,
+    const uint8_t *spec_ptr, size_t spec_len,
+    int32_t verify, int32_t digits_only
+) {
+    @autoreleasepool {
+        AXUIElementRef el = ax_get_handle(el_handle);
+        if (!el) return buf_store_json(@{ @"ok": @NO, @"axError": @(-25200) });
+        Boolean settable = false;
+        AXError check = AXUIElementIsAttributeSettable(el, kAXValueAttribute, &settable);
+        if (check != kAXErrorSuccess || !settable) {
+            int32_t code = (check == kAXErrorSuccess) ? -25205 : (int32_t)check;
+            return buf_store_json(@{ @"ok": @NO, @"axError": @(code) });
+        }
+        uint8_t *bytes = NULL;
+        size_t len = 0;
+        const char *errMsg = NULL;
+        if (!secret_load_from_spec(spec_ptr, spec_len, 1, 0, &bytes, &len, &errMsg)) {
+            return buf_store_json(@{ @"ok": @NO, @"axError": @(-25299), @"error": errMsg ? @(errMsg) : @"secret load failed" });
+        }
+        NSDictionary *r = ax_copy_rect_dict(el);
+        if (r) {
+            secret_record_masked_rect(wid, [r[@"x"] doubleValue], [r[@"y"] doubleValue],
+                                      [r[@"w"] doubleValue], [r[@"h"] doubleValue]);
+        }
+        NSString *val = [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
+        secret_secure_zero(bytes, len + 1);
+        free(bytes);
+        if (!val) return buf_store_json(@{ @"ok": @NO, @"axError": @(-25298) });
+
+        (void)AXUIElementSetAttributeValue(el, kAXFocusedAttribute, kCFBooleanTrue);
+        AXError err = AXUIElementSetAttributeValue(el, kAXValueAttribute, (__bridge CFStringRef)val);
+        NSMutableDictionary *out = [NSMutableDictionary dictionaryWithDictionary:@{
+            @"ok": @(err == kAXErrorSuccess),
+            @"axError": @((int32_t)err),
+        }];
+        if (err == kAXErrorSuccess && verify) {
+            usleep(50000);
+            NSString *actual = ax_copy_string(el, kAXValueAttribute);
+            out[@"verification"] = secret_compare_readback(val, actual, ax_element_is_secure(el), digits_only != 0);
+        }
+        return buf_store_json(out);
+    }
+}
+
 int32_t bgcua_sys_ax_set_value_from_file(
     uint64_t el_handle, uint32_t wid,
     const uint8_t *file_ptr, size_t file_len,
@@ -1919,6 +2485,64 @@ int32_t bgcua_sys_type_text(int32_t pid, uint32_t wid, const uint8_t *text_ptr, 
         }
         if (src) CFRelease(src);
         return ok;
+    }
+}
+
+uint64_t bgcua_sys_type_text_from_secret(
+    int32_t pid, uint32_t wid, uint64_t el_handle,
+    const uint8_t *spec_ptr, size_t spec_len,
+    int32_t verify, int32_t digits_only
+) {
+    @autoreleasepool {
+        uint8_t *bytes = NULL;
+        size_t len = 0;
+        const char *errMsg = NULL;
+        if (!secret_load_from_spec(spec_ptr, spec_len, 1, 0, &bytes, &len, &errMsg)) {
+            return buf_store_json(@{ @"ok": @NO, @"error": errMsg ? @(errMsg) : @"secret load failed" });
+        }
+        AXUIElementRef el = ax_get_handle(el_handle);
+        if (el) {
+            NSDictionary *r = ax_copy_rect_dict(el);
+            if (r) {
+                secret_record_masked_rect(wid, [r[@"x"] doubleValue], [r[@"y"] doubleValue],
+                                          [r[@"w"] doubleValue], [r[@"h"] doubleValue]);
+            }
+        }
+        NSString *text = [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
+        secret_secure_zero(bytes, len + 1);
+        free(bytes);
+        if (!text) return buf_store_json(@{ @"ok": @NO });
+
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        int32_t ok = 1;
+        NSUInteger ulen = text.length;
+        for (NSUInteger i = 0; i < ulen; i++) {
+            UniChar ch = [text characterAtIndex:i];
+            CGEventRef down = CGEventCreateKeyboardEvent(src, 0, true);
+            CGEventRef up = CGEventCreateKeyboardEvent(src, 0, false);
+            if (!down || !up) {
+                if (down) CFRelease(down);
+                if (up) CFRelease(up);
+                ok = 0;
+                break;
+            }
+            CGEventKeyboardSetUnicodeString(down, 1, &ch);
+            CGEventKeyboardSetUnicodeString(up, 1, &ch);
+            bg_post_event(down, pid, wid);
+            usleep(3000);
+            bg_post_event(up, pid, wid);
+            usleep(3000);
+            CFRelease(down);
+            CFRelease(up);
+        }
+        if (src) CFRelease(src);
+        NSMutableDictionary *out = [NSMutableDictionary dictionaryWithDictionary:@{ @"ok": @(ok != 0) }];
+        if (ok && verify && el) {
+            usleep(50000);
+            NSString *actual = ax_copy_string(el, kAXValueAttribute);
+            out[@"verification"] = secret_compare_readback(text, actual, ax_element_is_secure(el), digits_only != 0);
+        }
+        return buf_store_json(out);
     }
 }
 
@@ -2576,7 +3200,7 @@ int32_t bgcua_sys_proc_write_secret(
         uint8_t *sec_bytes = NULL;
         size_t sec_len = 0;
         const char *errMsg = NULL;
-        if (!secret_read_file_bytes(file_ptr, file_len, trim_nl, delete_after, &sec_bytes, &sec_len, &errMsg)) {
+        if (!secret_load_from_spec(file_ptr, file_len, trim_nl, delete_after, &sec_bytes, &sec_len, &errMsg)) {
             return 0;
         }
 
@@ -3162,7 +3786,7 @@ uint64_t bgcua_sys_sock_call_secret(
         uint8_t *sec_bytes = NULL;
         size_t sec_len = 0;
         const char *errMsg = NULL;
-        if (!secret_read_file_bytes(file_ptr, file_len, trim_nl, delete_after, &sec_bytes, &sec_len, &errMsg)) {
+        if (!secret_load_from_spec(file_ptr, file_len, trim_nl, delete_after, &sec_bytes, &sec_len, &errMsg)) {
             close(fd);
             return 0;
         }
