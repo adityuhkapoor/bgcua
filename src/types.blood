@@ -54,8 +54,14 @@ pub struct ActionRequest {
     pub nth: Option<i32>,
     pub value: Option<str>,
     pub value_file: Option<str>,
+    pub keychain_service: Option<str>,
+    pub keychain_account: Option<str>,
+    pub keychain_json_key: Option<str>,
     pub trim_newline: Option<bool>,
     pub delete_after_read: Option<bool>,
+    pub verify: Option<bool>,
+    pub verify_digits_only: Option<bool>,
+    pub stop_on_challenge: Option<bool>,
     pub selected: Option<bool>,
     pub x: Option<f64>,
     pub y: Option<f64>,
@@ -94,8 +100,14 @@ pub fn ActionRequest.new(op: str) -> ActionRequest {
         nth: .None,
         value: .None,
         value_file: .None,
+        keychain_service: .None,
+        keychain_account: .None,
+        keychain_json_key: .None,
         trim_newline: .None,
         delete_after_read: .None,
+        verify: .None,
+        verify_digits_only: .None,
+        stop_on_challenge: .None,
         selected: .None,
         x: .None,
         y: .None,
@@ -124,11 +136,14 @@ pub struct ActionOutcome {
     pub ok: bool,
     pub elapsed_ms: f64,
     pub method: Option<str>,
+    pub code: Option<str>,
     pub message: Option<str>,
     // Pre-encoded JSON fragments for nested objects (preserves exact schema without re-parsing)
     pub node_json: Option<str>,
     pub tree_json: Option<str>,
     pub capture_json: Option<str>,
+    pub verification_json: Option<str>,
+    pub challenge_json: Option<str>,
     pub window: Option<WindowInfo>,
     pub text: Option<str>,
     pub truncated: Option<bool>,
@@ -140,10 +155,13 @@ pub fn ActionOutcome.fail_msg(op: str, elapsed_ms: f64, msg: str) -> ActionOutco
         ok: false,
         elapsed_ms,
         method: .None,
+        code: .None,
         message: .Some(msg.clone()),
         node_json: .None,
         tree_json: .None,
         capture_json: .None,
+        verification_json: .None,
+        challenge_json: .None,
         window: .None,
         text: .None,
         truncated: .None,
@@ -156,10 +174,13 @@ pub fn ActionOutcome.ok_simple(op: str, elapsed_ms: f64, method: str) -> ActionO
         ok: true,
         elapsed_ms,
         method: .Some(method.clone()),
+        code: .None,
         message: .None,
         node_json: .None,
         tree_json: .None,
         capture_json: .None,
+        verification_json: .None,
+        challenge_json: .None,
         window: .None,
         text: .None,
         truncated: .None,
@@ -391,6 +412,10 @@ pub fn push_outcome_json(mut out: std.bytes.Bytes, o: ActionOutcome) {
         out.push_str(",\"method\":")
         push_json_str(mut out, m)
     }
+    if o.code is .Some(c) {
+        out.push_str(",\"code\":")
+        push_json_str(mut out, c)
+    }
     if o.message is .Some(msg) {
         out.push_str(",\"message\":")
         push_json_str(mut out, msg)
@@ -406,6 +431,14 @@ pub fn push_outcome_json(mut out: std.bytes.Bytes, o: ActionOutcome) {
     if o.capture_json is .Some(cj) {
         out.push_str(",\"capture\":")
         out.push_str(cj)
+    }
+    if o.verification_json is .Some(vj) {
+        out.push_str(",\"verification\":")
+        out.push_str(vj)
+    }
+    if o.challenge_json is .Some(chj) {
+        out.push_str(",\"challenge\":")
+        out.push_str(chj)
     }
     if o.window is .Some(w) {
         out.push_str(",\"window\":")
@@ -464,8 +497,14 @@ pub fn parse_action_request(v: std.json.Value, forced_op: Option<str>) -> Option
     req.nth = ji32(v, "nth")
     req.value = jstr(v, "value")
     req.value_file = jstr(v, "valueFile")
+    req.keychain_service = jstr(v, "keychainService")
+    req.keychain_account = jstr(v, "keychainAccount")
+    req.keychain_json_key = jstr(v, "keychainJsonKey")
     req.trim_newline = jbool(v, "trimNewline")
     req.delete_after_read = jbool(v, "deleteAfterRead")
+    req.verify = jbool(v, "verify")
+    req.verify_digits_only = jbool(v, "verifyDigitsOnly")
+    req.stop_on_challenge = jbool(v, "stopOnChallenge")
     req.selected = jbool(v, "selected")
     req.x = jf64(v, "x")
     req.y = jf64(v, "y")

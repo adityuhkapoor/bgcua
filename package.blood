@@ -14,7 +14,9 @@ Package {
                 "ScreenCaptureKit",
                 "ImageIO",
                 "UniformTypeIdentifiers",
-                "Foundation"
+                "Foundation",
+                "Security",
+                "LocalAuthentication"
             ]
         }
     }

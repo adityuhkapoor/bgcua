@@ -107,10 +107,38 @@ pub struct ClickOptions {
 }
 
 @derive(Copy, Eq, Show)
+pub struct FillVerifyOptions {
+    pub verify: bool,
+    pub verify_digits_only: bool,
+}
+
+@derive(Copy, Eq, Show)
 pub struct SecretFillOptions {
     pub trim_newline: bool,
     pub delete_after_read: bool,
+    pub verify: bool,
+    pub verify_digits_only: bool,
 }
+
+priv const JS_VERIFY_ACTIVE_FN: str = r#"
+  const __verifyEl = (el, expected, digitsOnly) => {
+    const exp = typeof expected === "string" ? expected : String(expected ?? "");
+    const tag = (el && el.tagName ? el.tagName : "").toLowerCase();
+    let act = null;
+    if (tag === "input" || tag === "textarea" || tag === "select") act = String(el.value ?? "");
+    else if (el && el.isContentEditable) act = String(el.textContent ?? "");
+    if (act === null) return { verified: false, mode: "unavailable", expectedLen: exp.length, actualLen: 0 };
+    if (act === exp) return { verified: true, mode: "exact", expectedLen: exp.length, actualLen: act.length };
+    const digitFormattable = /[0-9]/.test(exp) && /^[0-9\s\-().+/]+$/.test(exp);
+    const tryDigits = !!digitsOnly || (digitFormattable && !/[a-zA-Z]/.test(act));
+    if (tryDigits) {
+      const ed = exp.replace(/\D/g, "");
+      const ad = act.replace(/\D/g, "");
+      if (ed.length > 0 && ed === ad) return { verified: true, mode: "digits", expectedLen: exp.length, actualLen: act.length };
+    }
+    return { verified: false, mode: "mismatch", expectedLen: exp.length, actualLen: act.length };
+  };
+"#
 
 pub fn shutdown_reset(mut state: bgcua.types.BridgeState) needs { bgcua.macos.MacSys } {
     if state.proc_handle != 0u64 {
@@ -617,40 +645,60 @@ pub fn click(
     let _ = with_active_tab(mut state, window_id, body, 15000i64)?
 }
 
+priv fn extract_verification_json(val: std.json.Value) -> Option<str> {
+    if !val.is_object() { return .None }
+    match val.get_view("verification") {
+        .Some(vv) if vv.is_object() => .Some(vv.encode()),
+        _ => .None,
+    }
+}
+
 pub fn fill(
     mut state: bgcua.types.BridgeState,
     window_id: i64,
     x: f64,
     y: f64,
     value: str,
-) needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    vopts: FillVerifyOptions,
+) -> Option<str> needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
     let xs = std.json.encode(x)
     let ys = std.json.encode(y)
     let qval = quote(value)
-    let native_req = "{\"cmd\":\"fill_at\",\"windowId\":$window_id,\"x\":$xs,\"y\":$ys,\"value\":$qval}"
-    if try_native_call(native_req, 15000i64)?.is_some() {
-        return
+    let v_js = if vopts.verify { "true" } else { "false" }
+    let vd_js = if vopts.verify_digits_only { "true" } else { "false" }
+    let native_req = "{\"cmd\":\"fill_at\",\"windowId\":$window_id,\"x\":$xs,\"y\":$ys,\"value\":$qval,\"verify\":$v_js,\"verifyDigitsOnly\":$vd_js}"
+    if try_native_call(native_req, 15000i64)? is .Some(v) {
+        return extract_verification_json(v)
     }
-    let body = "  const x = $xs / zoom, y = $ys / zoom, val = $qval;\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseMoved\", x, y, button: \"none\", buttons: 0});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mousePressed\", x, y, button: \"left\", buttons: 1, clickCount: 1});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseReleased\", x, y, button: \"left\", buttons: 0, clickCount: 1});\n  await tab.evaluate(() => {\n    const el = document.activeElement;\n    if (!el) return;\n    if (typeof el.select === \"function\") el.select();\n    else if (el.isContentEditable) document.execCommand(\"selectAll\");\n  });\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"rawKeyDown\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"keyUp\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  if (val.length > 0) {\n    await tab.cdp.send(\"Input.insertText\", {text: val});\n  }\n  return true;"
-    let _ = with_active_tab(mut state, window_id, body, 15000i64)?
+    let verify_tail = if vopts.verify {
+        "  await new Promise(r => setTimeout(r, 40));\n  const __vExpr = \"(() => { \" + ${quote(JS_VERIFY_ACTIVE_FN)} + \" return __verifyEl(document.activeElement, \" + JSON.stringify(val) + \", $vd_js); })()\";\n  const __vr = await tab.cdp.send(\"Runtime.evaluate\", { expression: __vExpr, returnByValue: true });\n  return { ok: true, verification: (__vr && __vr.result && __vr.result.value) ? __vr.result.value : null };"
+    } else {
+        "  return true;"
+    }
+    let body = "  const x = $xs / zoom, y = $ys / zoom, val = $qval;\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseMoved\", x, y, button: \"none\", buttons: 0});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mousePressed\", x, y, button: \"left\", buttons: 1, clickCount: 1});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseReleased\", x, y, button: \"left\", buttons: 0, clickCount: 1});\n  await tab.evaluate(() => {\n    const el = document.activeElement;\n    if (!el) return;\n    if (typeof el.select === \"function\") el.select();\n    else if (el.isContentEditable) document.execCommand(\"selectAll\");\n  });\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"rawKeyDown\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"keyUp\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  if (val.length > 0) {\n    await tab.cdp.send(\"Input.insertText\", {text: val});\n  }\n$verify_tail"
+    let res = with_active_tab(mut state, window_id, body, 15000i64)?
+    extract_verification_json(res)
 }
 
 /// Focuses the input at AX-relative viewport points (x, y), clears its existing text,
-/// inserts secret bytes read directly from file_path in C (never touching Blood memory),
+/// inserts secret bytes read directly from secret_spec (file or Keychain) in C (never touching Blood memory),
+/// optionally verifies readback inside the page/extension without echoing the secret,
 /// and tags the element `data-bgcua-redacted="1"` for future DOM/screenshot masking.
 pub fn fill_secret(
     mut state: bgcua.types.BridgeState,
     window_id: i64,
     x: f64,
     y: f64,
-    file_path: str,
+    secret_spec: str,
     opts: SecretFillOptions,
-) needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+) -> Option<str> needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
     let xs = std.json.encode(x)
     let ys = std.json.encode(y)
-    let native_tmpl = "{\"cmd\":\"fill_at\",\"windowId\":$window_id,\"x\":$xs,\"y\":$ys,\"secretB64\":\"__BGCUA_SECRET_B64__\",\"isSecret\":true}"
-    if try_native_call_secret(native_tmpl, file_path, opts, 15000i64)?.is_some() {
-        return
+    let v_js = if opts.verify { "true" } else { "false" }
+    let vd_js = if opts.verify_digits_only { "true" } else { "false" }
+    let native_tmpl = "{\"cmd\":\"fill_at\",\"windowId\":$window_id,\"x\":$xs,\"y\":$ys,\"secretB64\":\"__BGCUA_SECRET_B64__\",\"isSecret\":true,\"verify\":$v_js,\"verifyDigitsOnly\":$vd_js}"
+    if try_native_call_secret(native_tmpl, secret_spec, opts, 15000i64)? is .Some(v) {
+        return extract_verification_json(v)
     }
     let head = "  const x = $xs / zoom, y = $ys / zoom;\n"
     let rest = r#"
@@ -671,10 +719,15 @@ pub fn fill_secret(
   if (val.length > 0) {
     await tab.cdp.send("Input.insertText", {text: val});
   }
-  return true;
 "#
-    let body = "$head$rest"
-    let _ = with_active_tab_secret(mut state, window_id, body, file_path, opts.trim_newline, opts.delete_after_read, 15000i64)?
+    let verify_tail = if opts.verify {
+        "  await new Promise(r => setTimeout(r, 40));\n  const __vExpr = \"(() => { \" + ${quote(JS_VERIFY_ACTIVE_FN)} + \" return __verifyEl(document.activeElement, \" + JSON.stringify(val) + \", $vd_js); })()\";\n  const __vr = await tab.cdp.send(\"Runtime.evaluate\", { expression: __vExpr, returnByValue: true });\n  return { ok: true, verification: (__vr && __vr.result && __vr.result.value) ? __vr.result.value : null };"
+    } else {
+        "  return true;"
+    }
+    let body = "$head$rest$verify_tail"
+    let res = with_active_tab_secret(mut state, window_id, body, secret_spec, opts.trim_newline, opts.delete_after_read, 15000i64)?
+    extract_verification_json(res)
 }
 
 pub fn scroll(
@@ -736,6 +789,7 @@ pub struct CdpLiveHit {
     pub vx: f64,
     pub vy: f64,
     pub info_json: str,
+    pub verification_json: Option<str>,
 }
 
 pub struct CdpCaptureResult {
@@ -1274,7 +1328,7 @@ pub fn find_live(
         .Some(iv) => iv.encode(),
         .None => "{}",
     }
-    .Some(CdpLiveHit { vx, vy, info_json })
+    .Some(CdpLiveHit { vx, vy, info_json, verification_json: .None })
 }
 
 /// Finds a live DOM element, scrolls it into view, and dispatches a trusted CDP click
@@ -1384,7 +1438,7 @@ pub fn click_live(
         .Some(iv) => iv.encode(),
         .None => "{}",
     }
-    .Some(CdpLiveHit { vx, vy, info_json })
+    .Some(CdpLiveHit { vx, vy, info_json, verification_json: .None })
 }
 
 /// Finds a live DOM input, scrolls it into view, focuses/clears it, and inserts value via trusted CDP
@@ -1398,6 +1452,7 @@ pub fn fill_live(
     exact_text: str,
     nth: i32,
     value: str,
+    vopts: FillVerifyOptions,
 ) -> Option<CdpLiveHit> needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
     let qrole = quote(role)
     let qtext = quote(text)
@@ -1476,9 +1531,16 @@ pub fn fill_live(
       return null;
     "#
     let eval_body_q = quote(eval_body)
-    let tail = "  const evalRes = await tab.cdp.send(\"Runtime.evaluate\", { expression: __expr, returnByValue: true });\n  const hit = (evalRes && evalRes.result && evalRes.result.value) ? evalRes.result.value : null;\n  if (!hit) return null;\n  const x = hit.vx / zoom, y = hit.vy / zoom, val = $qval;\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseMoved\", x, y, button: \"none\", buttons: 0});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mousePressed\", x, y, button: \"left\", buttons: 1, clickCount: 1});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseReleased\", x, y, button: \"left\", buttons: 0, clickCount: 1});\n  await tab.evaluate(() => {\n    const el = document.activeElement;\n    if (!el) return;\n    if (typeof el.select === \"function\") el.select();\n    else if (el.isContentEditable) document.execCommand(\"selectAll\");\n  });\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"rawKeyDown\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"keyUp\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  if (val.length > 0) {\n    await tab.cdp.send(\"Input.insertText\", {text: val});\n  }\n  return hit;"
+    let v_js = if vopts.verify { "true" } else { "false" }
+    let vd_js = if vopts.verify_digits_only { "true" } else { "false" }
+    let verify_step = if vopts.verify {
+        "\n  await new Promise(r => setTimeout(r, 40));\n  const __vExpr = \"(() => { \" + ${quote(JS_VERIFY_ACTIVE_FN)} + \" return __verifyEl(document.activeElement, \" + JSON.stringify(val) + \", $vd_js); })()\";\n  const __vr = await tab.cdp.send(\"Runtime.evaluate\", { expression: __vExpr, returnByValue: true });\n  if (__vr && __vr.result && __vr.result.value) hit.verification = __vr.result.value;"
+    } else {
+        ""
+    }
+    let tail = "  const evalRes = await tab.cdp.send(\"Runtime.evaluate\", { expression: __expr, returnByValue: true });\n  const hit = (evalRes && evalRes.result && evalRes.result.value) ? evalRes.result.value : null;\n  if (!hit) return null;\n  const x = hit.vx / zoom, y = hit.vy / zoom, val = $qval;\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseMoved\", x, y, button: \"none\", buttons: 0});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mousePressed\", x, y, button: \"left\", buttons: 1, clickCount: 1});\n  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseReleased\", x, y, button: \"left\", buttons: 0, clickCount: 1});\n  await tab.evaluate(() => {\n    const el = document.activeElement;\n    if (!el) return;\n    if (typeof el.select === \"function\") el.select();\n    else if (el.isContentEditable) document.execCommand(\"selectAll\");\n  });\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"rawKeyDown\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  await tab.cdp.send(\"Input.dispatchKeyEvent\", {type: \"keyUp\", key: \"Backspace\", code: \"Backspace\", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});\n  if (val.length > 0) {\n    await tab.cdp.send(\"Input.insertText\", {text: val});\n  }$verify_step\n  return hit;"
     let body = "$eval_head$walker_q + $eval_body_q + \"})()\";\n$tail"
-    let native_req = "{\"cmd\":\"fill_live\",\"windowId\":$window_id,\"role\":$qrole,\"text\":$qtext,\"exactText\":$qexact,\"nth\":$nth,\"value\":$qval,\"winX\":$wx,\"winY\":$wy,\"winH\":$wh}"
+    let native_req = "{\"cmd\":\"fill_live\",\"windowId\":$window_id,\"role\":$qrole,\"text\":$qtext,\"exactText\":$qexact,\"nth\":$nth,\"value\":$qval,\"verify\":$v_js,\"verifyDigitsOnly\":$vd_js,\"winX\":$wx,\"winY\":$wy,\"winH\":$wh}"
     let res = match try_native_call(native_req, 15000i64)? {
         .Some(v) => v,
         .None => with_active_tab(mut state, window_id, body, 15000i64)?,
@@ -1490,7 +1552,8 @@ pub fn fill_live(
         .Some(iv) => iv.encode(),
         .None => "{}",
     }
-    .Some(CdpLiveHit { vx, vy, info_json })
+    let verification_json = extract_verification_json(res)
+    .Some(CdpLiveHit { vx, vy, info_json, verification_json })
 }
 
 /// Finds a live DOM input, scrolls it into view, focuses/clears it, and injects a secret from file_path
@@ -1606,10 +1669,16 @@ pub fn fill_live_secret(
   if (val.length > 0) {
     await tab.cdp.send("Input.insertText", {text: val});
   }
-  return hit;
 "#
-    let body = "$eval_head$walker_q + $eval_body_q + \"})()\";\n$tail"
-    let native_tmpl = "{\"cmd\":\"fill_live\",\"windowId\":$window_id,\"role\":$qrole,\"text\":$qtext,\"exactText\":$qexact,\"nth\":$nth,\"secretB64\":\"__BGCUA_SECRET_B64__\",\"isSecret\":true,\"winX\":$wx,\"winY\":$wy,\"winH\":$wh}"
+    let v_js = if opts.verify { "true" } else { "false" }
+    let vd_js = if opts.verify_digits_only { "true" } else { "false" }
+    let verify_tail = if opts.verify {
+        "  await new Promise(r => setTimeout(r, 40));\n  const __vExpr = \"(() => { \" + ${quote(JS_VERIFY_ACTIVE_FN)} + \" return __verifyEl(document.activeElement, \" + JSON.stringify(val) + \", $vd_js); })()\";\n  const __vr = await tab.cdp.send(\"Runtime.evaluate\", { expression: __vExpr, returnByValue: true });\n  if (__vr && __vr.result && __vr.result.value) hit.verification = __vr.result.value;\n  return hit;"
+    } else {
+        "  return hit;"
+    }
+    let body = "$eval_head$walker_q + $eval_body_q + \"})()\";\n$tail$verify_tail"
+    let native_tmpl = "{\"cmd\":\"fill_live\",\"windowId\":$window_id,\"role\":$qrole,\"text\":$qtext,\"exactText\":$qexact,\"nth\":$nth,\"secretB64\":\"__BGCUA_SECRET_B64__\",\"isSecret\":true,\"verify\":$v_js,\"verifyDigitsOnly\":$vd_js,\"winX\":$wx,\"winY\":$wy,\"winH\":$wh}"
     let res = match try_native_call_secret(native_tmpl, file_path, opts, 15000i64)? {
         .Some(v) => v,
         .None => with_active_tab_secret(mut state, window_id, body, file_path, opts.trim_newline, opts.delete_after_read, 15000i64)?,
@@ -1621,7 +1690,8 @@ pub fn fill_live_secret(
         .Some(iv) => bgcua.types.redact_node_value_json(iv.encode()),
         .None => "{\"id\":\"live\",\"value\":\"[REDACTED]\"}",
     }
-    .Some(CdpLiveHit { vx, vy, info_json })
+    let verification_json = extract_verification_json(res)
+    .Some(CdpLiveHit { vx, vy, info_json, verification_json })
 }
 
 /// Collects window-relative logical rects of all visible sensitive / valueFile-redacted DOM inputs

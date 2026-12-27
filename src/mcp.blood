@@ -43,7 +43,8 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "app": {"type": "string"},
         "titleContains": {"type": "string"},
         "scope": {"type": "string", "enum": ["content", "window"]},
-        "maxChars": {"type": "integer", "description": "Default 20000"}
+        "maxChars": {"type": "integer", "description": "Default 20000"},
+        "stopOnChallenge": {"type": "boolean", "description": "Fail closed with code HUMAN_VERIFICATION_REQUIRED if a CAPTCHA, 2FA, or security challenge is detected (default false)"}
       }
     }
   },
@@ -123,8 +124,13 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "nth": {"type": "integer"},
         "value": {"type": "string"},
         "valueFile": {"type": "string", "description": "Path to a local secret file (e.g. from T3 request_secret delivery:'file') to inject directly into op=fill without exposing secret bytes to the model or stdout. Automatically redacts matching secrets from all subsequent outputs and masks the field in screenshots."},
-        "trimNewline": {"type": "boolean", "description": "Strip trailing CR/LF from valueFile before injecting (default true)"},
-        "deleteAfterRead": {"type": "boolean", "description": "Zero-wipe and unlink valueFile immediately after reading (default false)"},
+        "keychainService": {"type": "string", "description": "macOS Keychain generic-password service name (paired with keychainAccount) to inject directly in-process via SecItemCopyMatching with zero disk files or stdout exposure."},
+        "keychainAccount": {"type": "string", "description": "macOS Keychain generic-password account name (paired with keychainService)."},
+        "keychainJsonKey": {"type": "string", "description": "Optional JSON field name to extract when the Keychain item stores a JSON object (e.g. 'ssn' or 'number')."},
+        "trimNewline": {"type": "boolean", "description": "Strip trailing CR/LF from valueFile or Keychain secret before injecting (default true)"},
+        "deleteAfterRead": {"type": "boolean", "description": "Zero-wipe and unlink valueFile immediately after reading (default false; valueFile only)"},
+        "verify": {"type": "boolean", "description": "Zero-leak post-fill readback verification returning only {verified, mode, expectedLen, actualLen} (default true for secret fills, false for plain value fills)"},
+        "verifyDigitsOnly": {"type": "boolean", "description": "Compare only ASCII digits during post-fill verification (useful for auto-formatted phone/SSN/card inputs)"},
         "selected": {"type": "boolean", "description": "Target state for op=select (default true)"},
         "x": {"type": "number", "description": "Window-relative X for click_at/scroll"},
         "y": {"type": "number", "description": "Window-relative Y for click_at/scroll"},
@@ -170,6 +176,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "app": {"type": "string"},
         "titleContains": {"type": "string"},
         "stopOnError": {"type": "boolean", "description": "Default true"},
+        "stopOnChallenge": {"type": "boolean", "description": "Halt immediately with code HUMAN_VERIFICATION_REQUIRED if a CAPTCHA, 2FA, or security challenge appears after a step (default false)"},
         "steps": {
           "type": "array",
           "items": {"type": "object"}
@@ -275,6 +282,7 @@ priv fn dispatch_tool_raw(
                 title_contains: bgcua.types.jstr(args, "titleContains"),
             }
             let stop_on_error = bgcua.types.jbool(args, "stopOnError") ?? true
+            let stop_on_challenge = bgcua.types.jbool(args, "stopOnChallenge") ?? false
             let steps: Vec<bgcua.types.ActionRequest> = []
             match args.get_view("steps") {
                 .Some(sv) if sv.is_array() => {
@@ -295,7 +303,11 @@ priv fn dispatch_tool_raw(
                 }
                 _ => { return "{\"ok\":false,\"error\":\"Invalid steps array\"}" }
             }
-            let outcomes = bgcua.executor.run_batch(mut state, steps, .Some(default_target), stop_on_error)
+            let batch_opts = bgcua.executor.BatchOptions {
+                stop_on_error,
+                stop_on_challenge,
+            }
+            let outcomes = bgcua.executor.run_batch(mut state, steps, .Some(default_target), batch_opts)
             bgcua.types.encode_outcomes_json(outcomes)
         }
 

@@ -1,0 +1,60 @@
+namespace bgcua.challenge
+
+pub struct ChallengeMatch {
+    pub kind: str,
+    pub matched: str,
+}
+
+pub fn detect(text: str) -> Option<ChallengeMatch> {
+    if text.is_empty() { return .None }
+    let low = bgcua.types.to_ascii_lower(text)
+
+    let captcha_markers: Vec<str> = [
+        "verify you are human",
+        "verify that you are human",
+        "confirm you are human",
+        "are you a robot",
+        "i'm not a robot",
+        "i am not a robot",
+        "complete the captcha",
+        "solve the captcha",
+        "enter the captcha",
+        "cloudflare turnstile",
+        "checking if the site connection is secure",
+        "press & hold",
+        "press and hold to confirm",
+        "recaptcha",
+        "hcaptcha",
+        "arkose",
+        "funcaptcha",
+    ]
+    for m in captcha_markers {
+        if low.contains(m) {
+            return .Some(ChallengeMatch { kind: "captcha", matched: m.clone() })
+        }
+    }
+
+    let verify_markers: Vec<str> = [
+        "two-factor authentication",
+        "two-step verification",
+        "2-step verification",
+        "enter verification code",
+        "enter the verification code",
+        "enter the code we sent",
+        "enter the 6-digit code",
+        "one-time passcode",
+        "security challenge",
+        "verify your identity",
+    ]
+    for m in verify_markers {
+        if low.contains(m) {
+            return .Some(ChallengeMatch { kind: "verification", matched: m.clone() })
+        }
+    }
+
+    .None
+}
+
+pub fn encode_match_json(hit: ChallengeMatch) -> str {
+    "{\"detected\":true,\"kind\":${std.json.encode(hit.kind)},\"matched\":${std.json.encode(hit.matched)}}"
+}
