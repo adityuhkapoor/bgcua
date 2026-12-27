@@ -63,6 +63,7 @@ pub shareable extern service MacSys {
     fn ax_press(el_handle: u64) -> u64 = "bgcua_sys_ax_press";
     fn ax_select(el_handle: u64, selected: i32) -> u64 = "bgcua_sys_ax_select";
     fn ax_set_value(el_handle: u64, val: [u8]) -> i32 = "bgcua_sys_ax_set_value";
+    fn ax_set_value_from_file(el_handle: u64, wid: u32, file: [u8], trim_nl: i32, delete_after: i32) -> i32 = "bgcua_sys_ax_set_value_from_file";
     fn ax_focus(el_handle: u64) -> i32 = "bgcua_sys_ax_focus";
     fn ax_element_pid(el_handle: u64) -> i32 = "bgcua_sys_ax_element_pid";
     fn ax_element_rect(
@@ -86,16 +87,43 @@ pub shareable extern service MacSys {
     ) -> i32 = "bgcua_sys_click_at";
     fn scroll_at(pid: i32, wid: u32, x: f64, y: f64, delta_y: i32, delta_x: i32) -> i32 = "bgcua_sys_scroll_at";
     fn type_text(pid: i32, wid: u32, text: [u8]) -> i32 = "bgcua_sys_type_text";
+    fn type_text_from_file(pid: i32, wid: u32, el_handle: u64, file: [u8], trim_nl: i32, delete_after: i32) -> i32 = "bgcua_sys_type_text_from_file";
     fn press_key(pid: i32, wid: u32, keycode: u16, flags_mask: u64) -> i32 = "bgcua_sys_press_key";
 
-    // ScreenCaptureKit capture & base64 image writer (for CDP screenshot fallback)
+    // ScreenCaptureKit capture & base64 image writer (with pixel masking for sensitive/redacted fields)
     fn capture(wid: u32, out_path: [u8], max_width: i32) -> u64 = "bgcua_sys_capture";
+    fn capture_masked(wid: u32, pid: i32, out_path: [u8], max_width: i32, extra_rects_json: [u8]) -> u64 = "bgcua_sys_capture_masked";
     fn write_base64_image(b64: [u8], out_path: [u8], max_width: i32) -> u64 = "bgcua_sys_write_base64_image";
+    fn write_base64_image_masked(
+        b64: [u8],
+        out_path: [u8],
+        max_width: i32,
+        rects_json: [u8],
+        logical_w: f64,
+        logical_h: f64,
+    ) -> u64 = "bgcua_sys_write_base64_image_masked";
+    fn image_pixel_luma(path: [u8], x: i32, y: i32) -> i32 = "bgcua_sys_image_pixel_luma";
+
+    // Secret vault, validation, redaction, and masking
+    fn secret_validate_file(path: [u8]) -> u64 = "bgcua_sys_secret_validate_file";
+    fn secret_register_test(val: [u8]) = "bgcua_sys_secret_register_test";
+    fn secret_clear_all() = "bgcua_sys_secret_clear_all";
+    fn is_sensitive_field(role: [u8], title: [u8], desc: [u8]) -> i32 = "bgcua_sys_is_sensitive_field";
+    fn redact_json(json: [u8]) -> u64 = "bgcua_sys_redact_json";
+    fn record_masked_rect(wid: u32, x: f64, y: f64, w: f64, h: f64) = "bgcua_sys_record_masked_rect";
 
     // Persistent child process pipe (BrowserMCP stdio)
     fn proc_start(exe: [u8], arg0: [u8]) -> u64 = "bgcua_sys_proc_start";
     fn proc_running(handle: u64) -> i32 = "bgcua_sys_proc_running";
     fn proc_write(handle: u64, data: [u8]) -> i32 = "bgcua_sys_proc_write";
+    fn proc_write_secret(
+        handle: u64,
+        tmpl: [u8],
+        placeholder: [u8],
+        file: [u8],
+        trim_nl: i32,
+        delete_after: i32,
+    ) -> i32 = "bgcua_sys_proc_write_secret";
     fn proc_readline(handle: u64, timeout_ms: i64) -> u64 = "bgcua_sys_proc_readline";
     fn proc_close(handle: u64) = "bgcua_sys_proc_close";
 }
@@ -237,6 +265,26 @@ pub fn modifier_mask_for(modifiers: Vec<str>) -> u64 {
         }
     }
     flags
+}
+
+pub fn redact_output_json(raw: str) -> str needs { MacSys } {
+    take_buf(MacSys.redact_json(raw)) ?? raw
+}
+
+pub fn validate_secret_file(path: str) -> Option<str> needs { MacSys } {
+    let .Some(raw) = take_buf(MacSys.secret_validate_file(path)) else {
+        return .Some("Failed to validate valueFile")
+    }
+    let parsed = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => { return .Some("Failed to validate valueFile") }
+    }
+    if bgcua.types.jbool(parsed, "ok") ?? false {
+        .None
+    } else {
+        .Some(bgcua.types.jstr(parsed, "error") ?? "Invalid valueFile")
+    }
 }
 
 pub fn press_key_named(pid: i32, wid: u32, key: str, modifiers: Vec<str>) -> bool needs { MacSys } {

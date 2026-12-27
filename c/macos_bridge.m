@@ -136,6 +136,505 @@ void bgcua_sys_buf_free(uint64_t handle) {
 }
 
 // ============================================================================
+// 1B. Secure Secret Vault, File Reader, Sensitive-Field Heuristics, & Redactor
+// ============================================================================
+
+#define BGCUA_MAX_SECRET_BYTES 65536u
+
+typedef struct {
+    char *text;
+    size_t len;
+} BgSecretEntry;
+
+typedef struct {
+    uint32_t wid;
+    double x;
+    double y;
+    double w;
+    double h;
+} BgMaskedRect;
+
+static pthread_mutex_t g_secret_mu = PTHREAD_MUTEX_INITIALIZER;
+static BgSecretEntry *g_secrets = NULL;
+static size_t g_secret_count = 0;
+static size_t g_secret_cap = 0;
+static BgMaskedRect *g_masked_rects = NULL;
+static size_t g_masked_rect_count = 0;
+static size_t g_masked_rect_cap = 0;
+static bool g_secret_atexit_registered = false;
+
+static void secret_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    (void)memset_s(ptr, len, 0, len);
+}
+
+static void secret_vault_wipe_all(void) {
+    pthread_mutex_lock(&g_secret_mu);
+    for (size_t i = 0; i < g_secret_count; i++) {
+        if (g_secrets[i].text) {
+            secret_secure_zero(g_secrets[i].text, g_secrets[i].len);
+            free(g_secrets[i].text);
+        }
+    }
+    free(g_secrets);
+    g_secrets = NULL;
+    g_secret_count = 0;
+    g_secret_cap = 0;
+    free(g_masked_rects);
+    g_masked_rects = NULL;
+    g_masked_rect_count = 0;
+    g_masked_rect_cap = 0;
+    pthread_mutex_unlock(&g_secret_mu);
+}
+
+static void secret_vault_add_locked(const char *s, size_t len) {
+    if (!s || len == 0) return;
+    for (size_t i = 0; i < g_secret_count; i++) {
+        if (g_secrets[i].len == len && memcmp(g_secrets[i].text, s, len) == 0) return;
+    }
+    if (g_secret_count == g_secret_cap) {
+        size_t next = g_secret_cap == 0 ? 16 : g_secret_cap * 2;
+        BgSecretEntry *grown = (BgSecretEntry *)realloc(g_secrets, next * sizeof(BgSecretEntry));
+        if (!grown) return;
+        g_secrets = grown;
+        g_secret_cap = next;
+    }
+    char *copy = (char *)malloc(len + 1);
+    if (!copy) return;
+    memcpy(copy, s, len);
+    copy[len] = '\0';
+    g_secrets[g_secret_count++] = (BgSecretEntry){ .text = copy, .len = len };
+    // Keep sorted longest-first so longer formatted variants match before substrings
+    for (size_t i = g_secret_count - 1; i > 0; i--) {
+        if (g_secrets[i].len > g_secrets[i - 1].len) {
+            BgSecretEntry tmp = g_secrets[i - 1];
+            g_secrets[i - 1] = g_secrets[i];
+            g_secrets[i] = tmp;
+        } else {
+            break;
+        }
+    }
+}
+
+static void secret_vault_register(const uint8_t *bytes, size_t len) {
+    if (!bytes || len == 0) return;
+    pthread_mutex_lock(&g_secret_mu);
+    if (!g_secret_atexit_registered) {
+        atexit(secret_vault_wipe_all);
+        g_secret_atexit_registered = true;
+    }
+    secret_vault_add_locked((const char *)bytes, len);
+
+    // Register base64 representation (guards against accidental transport/log echoes)
+    @autoreleasepool {
+        NSData *raw = [NSData dataWithBytes:bytes length:len];
+        NSString *b64 = [raw base64EncodedStringWithOptions:0];
+        if (b64.length >= 6) {
+            const char *b64c = b64.UTF8String;
+            if (b64c) secret_vault_add_locked(b64c, strlen(b64c));
+        }
+    }
+
+    // Extract digits-only variant for auto-formatted SSNs, cards, phone/PIN codes
+    char digits[64];
+    size_t dlen = 0;
+    bool all_digit_or_sep = true;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = bytes[i];
+        if (c >= '0' && c <= '9') {
+            if (dlen < sizeof(digits) - 1) digits[dlen++] = (char)c;
+        } else if (c == '-' || c == ' ' || c == '.' || c == '(' || c == ')') {
+            // separator
+        } else {
+            all_digit_or_sep = false;
+            break;
+        }
+    }
+    if (all_digit_or_sep && dlen >= 6) {
+        digits[dlen] = '\0';
+        secret_vault_add_locked(digits, dlen);
+        if (dlen == 9) {
+            // SSN formats: XXX-XX-XXXX and XXX XX XXXX
+            char dash[12], sp[12];
+            snprintf(dash, sizeof(dash), "%.3s-%.2s-%.4s", digits, digits + 3, digits + 5);
+            snprintf(sp, sizeof(sp), "%.3s %.2s %.4s", digits, digits + 3, digits + 5);
+            secret_vault_add_locked(dash, 11);
+            secret_vault_add_locked(sp, 11);
+            secret_secure_zero(dash, sizeof(dash));
+            secret_secure_zero(sp, sizeof(sp));
+        } else if (dlen == 16) {
+            // Card formats: XXXX-XXXX-XXXX-XXXX and XXXX XXXX XXXX XXXX
+            char dash[20], sp[20];
+            snprintf(dash, sizeof(dash), "%.4s-%.4s-%.4s-%.4s", digits, digits + 4, digits + 8, digits + 12);
+            snprintf(sp, sizeof(sp), "%.4s %.4s %.4s %.4s", digits, digits + 4, digits + 8, digits + 12);
+            secret_vault_add_locked(dash, 19);
+            secret_vault_add_locked(sp, 19);
+            secret_secure_zero(dash, sizeof(dash));
+            secret_secure_zero(sp, sizeof(sp));
+        } else if (dlen == 15) {
+            // Amex 4-6-5 formats
+            char dash[18], sp[18];
+            snprintf(dash, sizeof(dash), "%.4s-%.6s-%.5s", digits, digits + 4, digits + 10);
+            snprintf(sp, sizeof(sp), "%.4s %.6s %.5s", digits, digits + 4, digits + 10);
+            secret_vault_add_locked(dash, 17);
+            secret_vault_add_locked(sp, 17);
+            secret_secure_zero(dash, sizeof(dash));
+            secret_secure_zero(sp, sizeof(sp));
+        }
+    }
+    secret_secure_zero(digits, sizeof(digits));
+    pthread_mutex_unlock(&g_secret_mu);
+}
+
+static void secret_record_masked_rect(uint32_t wid, double x, double y, double w, double h) {
+    if (wid == 0 || w <= 0.0 || h <= 0.0) return;
+    pthread_mutex_lock(&g_secret_mu);
+    for (size_t i = 0; i < g_masked_rect_count; i++) {
+        BgMaskedRect *r = &g_masked_rects[i];
+        if (r->wid == wid && fabs(r->x - x) < 2.0 && fabs(r->y - y) < 2.0 &&
+            fabs(r->w - w) < 2.0 && fabs(r->h - h) < 2.0) {
+            pthread_mutex_unlock(&g_secret_mu);
+            return;
+        }
+    }
+    if (g_masked_rect_count == g_masked_rect_cap) {
+        size_t next = g_masked_rect_cap == 0 ? 16 : g_masked_rect_cap * 2;
+        BgMaskedRect *grown = (BgMaskedRect *)realloc(g_masked_rects, next * sizeof(BgMaskedRect));
+        if (!grown) {
+            pthread_mutex_unlock(&g_secret_mu);
+            return;
+        }
+        g_masked_rects = grown;
+        g_masked_rect_cap = next;
+    }
+    g_masked_rects[g_masked_rect_count++] = (BgMaskedRect){ .wid = wid, .x = x, .y = y, .w = w, .h = h };
+    pthread_mutex_unlock(&g_secret_mu);
+}
+
+static bool secret_read_file_bytes(
+    const uint8_t *path_ptr, size_t path_len,
+    int32_t trim_newline, int32_t delete_after,
+    uint8_t **out_bytes, size_t *out_len,
+    const char **err_out
+) {
+    if (out_bytes) *out_bytes = NULL;
+    if (out_len) *out_len = 0;
+    if (!path_ptr || path_len == 0) {
+        if (err_out) *err_out = "valueFile path is empty";
+        return false;
+    }
+    char *path = (char *)malloc(path_len + 1);
+    if (!path) {
+        if (err_out) *err_out = "out of memory";
+        return false;
+    }
+    memcpy(path, path_ptr, path_len);
+    path[path_len] = '\0';
+
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        free(path);
+        if (err_out) {
+            if (errno == ELOOP) *err_out = "valueFile must not be a symlink";
+            else if (errno == ENOENT) *err_out = "valueFile does not exist";
+            else if (errno == EACCES) *err_out = "valueFile permission denied";
+            else *err_out = "failed to open valueFile";
+        }
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        free(path);
+        if (err_out) *err_out = "valueFile must be a regular file";
+        return false;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > BGCUA_MAX_SECRET_BYTES) {
+        close(fd);
+        free(path);
+        if (err_out) *err_out = "valueFile exceeds 64 KiB limit";
+        return false;
+    }
+
+    size_t cap = (size_t)st.st_size + 1;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) {
+        close(fd);
+        free(path);
+        if (err_out) *err_out = "out of memory";
+        return false;
+    }
+    size_t got = 0;
+    while (got < (size_t)st.st_size) {
+        ssize_t n = read(fd, buf + got, (size_t)st.st_size - got);
+        if (n > 0) {
+            got += (size_t)n;
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            secret_secure_zero(buf, cap);
+            free(buf);
+            close(fd);
+            free(path);
+            if (err_out) *err_out = "failed to read valueFile";
+            return false;
+        }
+    }
+    close(fd);
+
+    if (trim_newline) {
+        while (got > 0 && (buf[got - 1] == '\n' || buf[got - 1] == '\r')) {
+            buf[got - 1] = 0;
+            got--;
+        }
+    }
+    buf[got] = 0;
+
+    if (delete_after) {
+        int wfd = open(path, O_WRONLY | O_NOFOLLOW);
+        if (wfd >= 0) {
+            uint8_t zeros[256];
+            memset(zeros, 0, sizeof(zeros));
+            size_t rem = (size_t)st.st_size;
+            while (rem > 0) {
+                size_t chunk = rem < sizeof(zeros) ? rem : sizeof(zeros);
+                ssize_t wn = write(wfd, zeros, chunk);
+                if (wn <= 0) break;
+                rem -= (size_t)wn;
+            }
+            (void)fsync(wfd);
+            close(wfd);
+        }
+        (void)unlink(path);
+    }
+    free(path);
+
+    if (got > 0) {
+        secret_vault_register(buf, got);
+    }
+    if (out_bytes) *out_bytes = buf;
+    else { secret_secure_zero(buf, cap); free(buf); }
+    if (out_len) *out_len = got;
+    return true;
+}
+
+static bool has_word_token(NSString *hay, NSString *word) {
+    NSUInteger hlen = hay.length;
+    NSUInteger wlen = word.length;
+    if (wlen == 0 || hlen < wlen) return false;
+    NSRange search = NSMakeRange(0, hlen);
+    while (search.location < hlen) {
+        NSRange r = [hay rangeOfString:word options:0 range:search];
+        if (r.location == NSNotFound) return false;
+        bool leftOk = (r.location == 0);
+        if (!leftOk) {
+            unichar c = [hay characterAtIndex:r.location - 1];
+            leftOk = !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'));
+        }
+        NSUInteger end = r.location + r.length;
+        bool rightOk = (end >= hlen);
+        if (!rightOk) {
+            unichar c = [hay characterAtIndex:end];
+            rightOk = !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'));
+        }
+        if (leftOk && rightOk) return true;
+        search.location = r.location + 1;
+        search.length = hlen - search.location;
+    }
+    return false;
+}
+
+static BOOL ax_is_sensitive_field(NSString *role, NSString *subrole, NSString *title, NSString *desc) {
+    if ([role isEqualToString:@"AXSecureTextField"] || [subrole isEqualToString:@"AXSecureTextField"]) return YES;
+    if (![role isEqualToString:@"AXTextField"] &&
+        ![role isEqualToString:@"AXTextArea"] &&
+        ![role isEqualToString:@"AXComboBox"] &&
+        ![role isEqualToString:@"AXSearchField"]) {
+        return NO;
+    }
+    NSString *hay = [[NSString stringWithFormat:@"%@ %@", title ?: @"", desc ?: @""] lowercaseString];
+    if (hay.length <= 1) return NO;
+    static NSArray<NSString *> *substrings = nil;
+    static NSArray<NSString *> *words = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        substrings = @[
+            @"password", @"passcode", @"passphrase", @"social security",
+            @"security code", @"card number", @"credit card", @"debit card",
+            @"routing number", @"account number", @"tax id", @"one-time",
+            @"verification code", @"secret key", @"api key", @"private key"
+        ];
+        words = @[@"ssn", @"cvv", @"cvc", @"pin", @"otp", @"2fa", @"totp", @"ein", @"itin"];
+    });
+    for (NSString *sub in substrings) {
+        if ([hay containsString:sub]) return YES;
+    }
+    for (NSString *w in words) {
+        if (has_word_token(hay, w)) return YES;
+    }
+    return NO;
+}
+
+static NSString *secret_redact_nsstring(NSString *input, BOOL allow_short_exact) {
+    if (!input || input.length == 0) return input;
+    pthread_mutex_lock(&g_secret_mu);
+    if (g_secret_count == 0) {
+        pthread_mutex_unlock(&g_secret_mu);
+        return input;
+    }
+    NSMutableString *mut = nil;
+    for (size_t i = 0; i < g_secret_count; i++) {
+        size_t slen = g_secrets[i].len;
+        if (slen == 0) continue;
+        NSString *needle = [[NSString alloc] initWithBytes:g_secrets[i].text
+                                                    length:slen
+                                                  encoding:NSUTF8StringEncoding];
+        if (!needle || needle.length == 0) continue;
+        NSString *cur = mut ? mut : input;
+        if (needle.length < 4) {
+            if (allow_short_exact && [[cur stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] isEqualToString:needle]) {
+                mut = [NSMutableString stringWithString:@"[REDACTED]"];
+            }
+            continue;
+        }
+        if ([cur containsString:needle]) {
+            if (!mut) mut = [input mutableCopy];
+            [mut replaceOccurrencesOfString:needle
+                                 withString:@"[REDACTED]"
+                                    options:0
+                                      range:NSMakeRange(0, mut.length)];
+        }
+    }
+    pthread_mutex_unlock(&g_secret_mu);
+    return mut ? (NSString *)mut : input;
+}
+
+uint64_t bgcua_sys_secret_validate_file(const uint8_t *path_ptr, size_t path_len) {
+    @autoreleasepool {
+        if (!path_ptr || path_len == 0) {
+            return buf_store_json(@{ @"ok": @NO, @"error": @"valueFile path is empty" });
+        }
+        char *path = (char *)malloc(path_len + 1);
+        if (!path) return buf_store_json(@{ @"ok": @NO, @"error": @"out of memory" });
+        memcpy(path, path_ptr, path_len);
+        path[path_len] = '\0';
+        int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        free(path);
+        if (fd < 0) {
+            NSString *msg = @"failed to open valueFile";
+            if (errno == ELOOP) msg = @"valueFile must not be a symlink";
+            else if (errno == ENOENT) msg = @"valueFile does not exist";
+            else if (errno == EACCES) msg = @"valueFile permission denied";
+            return buf_store_json(@{ @"ok": @NO, @"error": msg });
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
+            return buf_store_json(@{ @"ok": @NO, @"error": @"valueFile must be a regular file" });
+        }
+        close(fd);
+        if (st.st_size < 0 || (uint64_t)st.st_size > BGCUA_MAX_SECRET_BYTES) {
+            return buf_store_json(@{ @"ok": @NO, @"error": @"valueFile exceeds 64 KiB limit" });
+        }
+        return buf_store_json(@{ @"ok": @YES });
+    }
+}
+
+void bgcua_sys_secret_register_test(const uint8_t *val_ptr, size_t val_len) {
+    secret_vault_register(val_ptr, val_len);
+}
+
+void bgcua_sys_secret_clear_all(void) {
+    secret_vault_wipe_all();
+}
+
+int32_t bgcua_sys_is_sensitive_field(
+    const uint8_t *role_ptr, size_t role_len,
+    const uint8_t *title_ptr, size_t title_len,
+    const uint8_t *desc_ptr, size_t desc_len
+) {
+    @autoreleasepool {
+        NSString *role = nsstr_from_slice(role_ptr, role_len);
+        NSString *title = nsstr_from_slice(title_ptr, title_len);
+        NSString *desc = nsstr_from_slice(desc_ptr, desc_len);
+        return ax_is_sensitive_field(role, nil, title, desc) ? 1 : 0;
+    }
+}
+
+// JSON-aware redactor: walks JSON syntax and scrubs registered secrets ONLY inside
+// JSON string values (never JSON keys, numbers, wid/pid, or rects), guaranteeing valid JSON.
+uint64_t bgcua_sys_redact_json(const uint8_t *json_ptr, size_t json_len) {
+    @autoreleasepool {
+        if (!json_ptr || json_len == 0) return buf_store_bytes((const uint8_t *)"", 0);
+        pthread_mutex_lock(&g_secret_mu);
+        size_t count = g_secret_count;
+        pthread_mutex_unlock(&g_secret_mu);
+        if (count == 0) {
+            return buf_store_bytes(json_ptr, json_len);
+        }
+
+        NSMutableData *out = [NSMutableData dataWithCapacity:json_len];
+        size_t i = 0;
+        while (i < json_len) {
+            if (json_ptr[i] != '"') {
+                size_t start = i;
+                while (i < json_len && json_ptr[i] != '"') i++;
+                [out appendBytes:json_ptr + start length:i - start];
+                continue;
+            }
+            // Found start of JSON string literal
+            size_t strStart = i;
+            i++;
+            bool escaped = false;
+            while (i < json_len) {
+                uint8_t c = json_ptr[i++];
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    break;
+                }
+            }
+            size_t strEnd = i;
+            // Peek ahead past whitespace to see if this string is an object key (followed by ':')
+            size_t peek = strEnd;
+            while (peek < json_len && (json_ptr[peek] == ' ' || json_ptr[peek] == '\t' ||
+                                       json_ptr[peek] == '\n' || json_ptr[peek] == '\r')) {
+                peek++;
+            }
+            bool isKey = (peek < json_len && json_ptr[peek] == ':');
+            if (isKey) {
+                [out appendBytes:json_ptr + strStart length:strEnd - strStart];
+                continue;
+            }
+            // Decode this JSON string value, redact secrets, and re-encode safely
+            NSData *tokData = [NSData dataWithBytes:json_ptr + strStart length:strEnd - strStart];
+            id decoded = [NSJSONSerialization JSONObjectWithData:tokData
+                                                         options:NSJSONReadingFragmentsAllowed
+                                                           error:nil];
+            if ([decoded isKindOfClass:[NSString class]]) {
+                NSString *orig = (NSString *)decoded;
+                NSString *redacted = secret_redact_nsstring(orig, YES);
+                if (redacted != orig) {
+                    NSData *enc = [NSJSONSerialization dataWithJSONObject:redacted
+                                                                  options:(NSJSONWritingFragmentsAllowed | NSJSONWritingWithoutEscapingSlashes)
+                                                                    error:nil];
+                    if (enc) {
+                        [out appendData:enc];
+                        continue;
+                    }
+                }
+            }
+            [out appendBytes:json_ptr + strStart length:strEnd - strStart];
+        }
+        return buf_store_nsdata(out);
+    }
+}
+
+// ============================================================================
 // 2. Misc Helpers (Executable check, random token)
 // ============================================================================
 
@@ -730,6 +1229,13 @@ uint64_t bgcua_sys_ax_tree(
             NSString *desc = ax_trim_str([attrs[(NSString *)kAXDescriptionAttribute] isKindOfClass:[NSString class]]
                 ? attrs[(NSString *)kAXDescriptionAttribute] : nil);
             NSString *val = ax_trim_str(ax_extract_value_string(attrs[(NSString *)kAXValueAttribute]));
+            if (val != nil && ax_is_sensitive_field(role, subrole, title, desc)) {
+                val = @"[REDACTED]";
+            } else if (val != nil) {
+                val = secret_redact_nsstring(val, YES);
+            }
+            if (title != nil) title = secret_redact_nsstring(title, NO);
+            if (desc != nil) desc = secret_redact_nsstring(desc, NO);
             NSArray *children = [attrs[(NSString *)kAXChildrenAttribute] isKindOfClass:[NSArray class]]
                 ? attrs[(NSString *)kAXChildrenAttribute] : @[];
 
@@ -928,7 +1434,7 @@ uint64_t bgcua_sys_ax_read_text(
         flush();
         CFRelease(root);
 
-        NSString *fullText = [lines componentsJoinedByString:@"\n"];
+        NSString *fullText = secret_redact_nsstring([lines componentsJoinedByString:@"\n"], NO);
         BOOL wasTruncated = truncated || ((NSInteger)fullText.length > max_chars);
         NSString *outText = ((NSInteger)fullText.length > max_chars)
             ? [fullText substringToIndex:(NSUInteger)max_chars]
@@ -1001,6 +1507,7 @@ uint64_t bgcua_sys_ax_find_live(
 
         NSArray<NSString *> *walkAttrs = @[
             (NSString *)kAXRoleAttribute,
+            (NSString *)kAXSubroleAttribute,
             (NSString *)kAXTitleAttribute,
             (NSString *)kAXDescriptionAttribute,
             (NSString *)kAXValueAttribute,
@@ -1024,17 +1531,23 @@ uint64_t bgcua_sys_ax_find_live(
                 : (ax_copy_string(el, kAXRoleAttribute) ?: @"");
             if ([skipSubtreeRoles containsObject:r]) return;
 
+            NSString *sub = [attrs[(NSString *)kAXSubroleAttribute] isKindOfClass:[NSString class]]
+                ? attrs[(NSString *)kAXSubroleAttribute] : nil;
             NSString *t = ax_trim_str([attrs[(NSString *)kAXTitleAttribute] isKindOfClass:[NSString class]]
                 ? attrs[(NSString *)kAXTitleAttribute] : nil);
             NSString *d = ax_trim_str([attrs[(NSString *)kAXDescriptionAttribute] isKindOfClass:[NSString class]]
                 ? attrs[(NSString *)kAXDescriptionAttribute] : nil);
             NSString *v = ax_trim_str(ax_extract_value_string(attrs[(NSString *)kAXValueAttribute]));
+            BOOL isSens = ax_is_sensitive_field(r, sub, t, d);
+            NSString *safeV = (v != nil && isSens) ? @"[REDACTED]" : secret_redact_nsstring(v, YES);
             NSArray *children = [attrs[(NSString *)kAXChildrenAttribute] isKindOfClass:[NSArray class]]
                 ? attrs[(NSString *)kAXChildrenAttribute] : @[];
 
             BOOL ok = YES;
-            if (roleLow.length > 0 && ![[r lowercaseString] containsString:roleLow]) {
-                ok = NO;
+            if (roleLow.length > 0) {
+                BOOL roleHit = [[r lowercaseString] containsString:roleLow] ||
+                               (sub != nil && [[sub lowercaseString] containsString:roleLow]);
+                if (!roleHit) ok = NO;
             }
             if (ok && exactLow.length > 0) {
                 BOOL matchedExact = NO;
@@ -1070,7 +1583,7 @@ uint64_t bgcua_sys_ax_find_live(
                         @"live",
                         r,
                         ax_copy_string(el, kAXSubroleAttribute),
-                        t, d, v,
+                        secret_redact_nsstring(t, NO), secret_redact_nsstring(d, NO), safeV,
                         enNum ? [enNum boolValue] : YES,
                         foNum ? [foNum boolValue] : NO,
                         selNum,
@@ -1194,6 +1707,39 @@ int32_t bgcua_sys_ax_set_value(uint64_t el_handle, const uint8_t *val_ptr, size_
             return (check == kAXErrorSuccess) ? -25205 : (int32_t)check;
         }
         NSString *val = nsstr_from_slice(val_ptr, val_len);
+        AXError err = AXUIElementSetAttributeValue(el, kAXValueAttribute, (__bridge CFStringRef)val);
+        return (int32_t)err;
+    }
+}
+
+int32_t bgcua_sys_ax_set_value_from_file(
+    uint64_t el_handle, uint32_t wid,
+    const uint8_t *file_ptr, size_t file_len,
+    int32_t trim_nl, int32_t delete_after
+) {
+    @autoreleasepool {
+        AXUIElementRef el = ax_get_handle(el_handle);
+        if (!el) return -25200;
+        Boolean settable = false;
+        AXError check = AXUIElementIsAttributeSettable(el, kAXValueAttribute, &settable);
+        if (check != kAXErrorSuccess || !settable) {
+            return (check == kAXErrorSuccess) ? -25205 : (int32_t)check;
+        }
+        uint8_t *bytes = NULL;
+        size_t len = 0;
+        const char *errMsg = NULL;
+        if (!secret_read_file_bytes(file_ptr, file_len, trim_nl, delete_after, &bytes, &len, &errMsg)) {
+            return -25299;
+        }
+        NSDictionary *r = ax_copy_rect_dict(el);
+        if (r) {
+            secret_record_masked_rect(wid, [r[@"x"] doubleValue], [r[@"y"] doubleValue],
+                                      [r[@"w"] doubleValue], [r[@"h"] doubleValue]);
+        }
+        NSString *val = [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
+        secret_secure_zero(bytes, len + 1);
+        free(bytes);
+        if (!val) return -25298;
         AXError err = AXUIElementSetAttributeValue(el, kAXValueAttribute, (__bridge CFStringRef)val);
         return (int32_t)err;
     }
@@ -1372,6 +1918,58 @@ int32_t bgcua_sys_type_text(int32_t pid, uint32_t wid, const uint8_t *text_ptr, 
     }
 }
 
+int32_t bgcua_sys_type_text_from_file(
+    int32_t pid, uint32_t wid, uint64_t el_handle,
+    const uint8_t *file_ptr, size_t file_len,
+    int32_t trim_nl, int32_t delete_after
+) {
+    @autoreleasepool {
+        uint8_t *bytes = NULL;
+        size_t len = 0;
+        const char *errMsg = NULL;
+        if (!secret_read_file_bytes(file_ptr, file_len, trim_nl, delete_after, &bytes, &len, &errMsg)) {
+            return 0;
+        }
+        AXUIElementRef el = ax_get_handle(el_handle);
+        if (el) {
+            NSDictionary *r = ax_copy_rect_dict(el);
+            if (r) {
+                secret_record_masked_rect(wid, [r[@"x"] doubleValue], [r[@"y"] doubleValue],
+                                          [r[@"w"] doubleValue], [r[@"h"] doubleValue]);
+            }
+        }
+        NSString *text = [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
+        secret_secure_zero(bytes, len + 1);
+        free(bytes);
+        if (!text) return 0;
+
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        int32_t ok = 1;
+        NSUInteger ulen = text.length;
+        for (NSUInteger i = 0; i < ulen; i++) {
+            UniChar ch = [text characterAtIndex:i];
+            CGEventRef down = CGEventCreateKeyboardEvent(src, 0, true);
+            CGEventRef up = CGEventCreateKeyboardEvent(src, 0, false);
+            if (!down || !up) {
+                if (down) CFRelease(down);
+                if (up) CFRelease(up);
+                ok = 0;
+                break;
+            }
+            CGEventKeyboardSetUnicodeString(down, 1, &ch);
+            CGEventKeyboardSetUnicodeString(up, 1, &ch);
+            bg_post_event(down, pid, wid);
+            usleep(3000);
+            bg_post_event(up, pid, wid);
+            usleep(3000);
+            CFRelease(down);
+            CFRelease(up);
+        }
+        if (src) CFRelease(src);
+        return ok;
+    }
+}
+
 int32_t bgcua_sys_press_key(int32_t pid, uint32_t wid, uint16_t keycode, uint64_t flags_mask) {
     CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
     CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)keycode, true);
@@ -1415,24 +2013,147 @@ static BOOL sc_wait_async(volatile int32_t *done_flag, dispatch_semaphore_t sem,
     return dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, ns)) == 0;
 }
 
-static BOOL write_cgimage_to_path(CGImageRef cgImage, NSString *outPath, int32_t max_width, size_t *outW, size_t *outH, NSString **errOut) {
+void bgcua_sys_record_masked_rect(uint32_t wid, double x, double y, double w, double h) {
+    secret_record_masked_rect(wid, x, y, w, h);
+}
+
+// Collect window-relative logical rects of visible AXSecureTextField / sensitive AXTextField
+// controls + any previously valueFile-filled rects for this window so screenshots mask them.
+static NSArray<NSValue *> *collect_ax_mask_rects(uint32_t wid, int32_t pid, double winX, double winY) {
+    NSMutableArray<NSValue *> *out = [NSMutableArray array];
+    pthread_mutex_lock(&g_secret_mu);
+    for (size_t i = 0; i < g_masked_rect_count; i++) {
+        BgMaskedRect r = g_masked_rects[i];
+        if (r.wid == wid && r.w > 0.0 && r.h > 0.0) {
+            [out addObject:[NSValue valueWithRect:NSMakeRect(r.x - winX, r.y - winY, r.w, r.h)]];
+        }
+    }
+    pthread_mutex_unlock(&g_secret_mu);
+
+    if (pid <= 0) return out;
+    AXUIElementRef axWin = ax_find_window(wid, pid, @"");
+    if (!axWin) return out;
+
+    NSArray<NSString *> *walkAttrs = @[
+        (NSString *)kAXRoleAttribute,
+        (NSString *)kAXSubroleAttribute,
+        (NSString *)kAXTitleAttribute,
+        (NSString *)kAXDescriptionAttribute,
+        (NSString *)kAXChildrenAttribute
+    ];
+    __block int walked = 0;
+    __block void (^walk)(AXUIElementRef, int);
+    __weak __block void (^weakWalk)(AXUIElementRef, int);
+    walk = ^(AXUIElementRef el, int depth) {
+        if (depth > 28 || walked > 3000) return;
+        walked++;
+        NSDictionary *attrs = ax_copy_multiple(el, walkAttrs);
+        NSString *role = [attrs[(NSString *)kAXRoleAttribute] isKindOfClass:[NSString class]]
+            ? attrs[(NSString *)kAXRoleAttribute] : @"";
+        if ([role isEqualToString:@"AXMenuBar"]) return;
+        NSString *sub = [attrs[(NSString *)kAXSubroleAttribute] isKindOfClass:[NSString class]]
+            ? attrs[(NSString *)kAXSubroleAttribute] : nil;
+        NSString *title = [attrs[(NSString *)kAXTitleAttribute] isKindOfClass:[NSString class]]
+            ? attrs[(NSString *)kAXTitleAttribute] : nil;
+        NSString *desc = [attrs[(NSString *)kAXDescriptionAttribute] isKindOfClass:[NSString class]]
+            ? attrs[(NSString *)kAXDescriptionAttribute] : nil;
+        if (ax_is_sensitive_field(role, sub, title, desc)) {
+            NSDictionary *r = ax_copy_rect_dict(el);
+            if (r) {
+                double rx = [r[@"x"] doubleValue] - winX;
+                double ry = [r[@"y"] doubleValue] - winY;
+                double rw = [r[@"w"] doubleValue];
+                double rh = [r[@"h"] doubleValue];
+                if (rw > 0.0 && rh > 0.0) {
+                    [out addObject:[NSValue valueWithRect:NSMakeRect(rx, ry, rw, rh)]];
+                }
+            }
+        }
+        NSArray *children = [attrs[(NSString *)kAXChildrenAttribute] isKindOfClass:[NSArray class]]
+            ? attrs[(NSString *)kAXChildrenAttribute] : @[];
+        void (^nextWalk)(AXUIElementRef, int) = weakWalk;
+        for (id cObj in children) {
+            nextWalk((__bridge AXUIElementRef)cObj, depth + 1);
+        }
+    };
+    weakWalk = walk;
+    walk(axWin, 0);
+    CFRelease(axWin);
+    return out;
+}
+
+static NSArray<NSValue *> *parse_mask_rects_json(const uint8_t *json_ptr, size_t json_len) {
+    if (!json_ptr || json_len == 0) return @[];
+    NSData *d = [NSData dataWithBytes:json_ptr length:json_len];
+    id parsed = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if (![parsed isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray<NSValue *> *out = [NSMutableArray array];
+    for (id item in (NSArray *)parsed) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *dict = (NSDictionary *)item;
+        double x = [dict[@"x"] doubleValue];
+        double y = [dict[@"y"] doubleValue];
+        double w = [dict[@"w"] doubleValue];
+        double h = [dict[@"h"] doubleValue];
+        if (w > 0.0 && h > 0.0) {
+            [out addObject:[NSValue valueWithRect:NSMakeRect(x, y, w, h)]];
+        }
+    }
+    return out;
+}
+
+static BOOL write_cgimage_to_path_masked(
+    CGImageRef cgImage, NSString *outPath, int32_t max_width,
+    NSArray<NSValue *> *maskRects, double logicalW, double logicalH,
+    size_t *outW, size_t *outH, NSString **errOut
+) {
     CGImageRef imageToWrite = CGImageRetain(cgImage);
     size_t srcW = CGImageGetWidth(imageToWrite);
     size_t srcH = CGImageGetHeight(imageToWrite);
-    if (max_width > 0 && (int32_t)srcW > max_width && srcW > 0 && srcH > 0) {
-        size_t dstW = (size_t)max_width;
-        size_t dstH = (size_t)MAX(1, (int)llround((double)srcH * ((double)max_width / (double)srcW)));
+    size_t dstW = srcW;
+    size_t dstH = srcH;
+    BOOL needScale = (max_width > 0 && (int32_t)srcW > max_width && srcW > 0 && srcH > 0);
+    if (needScale) {
+        dstW = (size_t)max_width;
+        dstH = (size_t)MAX(1, (int)llround((double)srcH * ((double)max_width / (double)srcW)));
+    }
+    BOOL needMask = (maskRects != nil && maskRects.count > 0 && dstW > 0 && dstH > 0);
+    if (needScale || needMask) {
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
         CGContextRef ctx = CGBitmapContextCreate(NULL, dstW, dstH, 8, 0, cs, (uint32_t)kCGImageAlphaPremultipliedLast);
         CGColorSpaceRelease(cs);
         if (ctx) {
             CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
             CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)dstW, (CGFloat)dstH), imageToWrite);
-            CGImageRef scaled = CGBitmapContextCreateImage(ctx);
+            if (needMask) {
+                double refW = (logicalW > 0.0) ? logicalW : (double)srcW;
+                double refH = (logicalH > 0.0) ? logicalH : (double)srcH;
+                double sx = (double)dstW / refW;
+                double sy = (double)dstH / refH;
+                CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 1.0);
+                for (NSValue *v in maskRects) {
+                    NSRect r = [v rectValue];
+                    // Convert top-down logical rect to CoreGraphics bottom-up pixel rect (+2px safety pad)
+                    double pad = 2.0;
+                    double px = (r.origin.x - pad) * sx;
+                    double pyTop = (r.origin.y - pad) * sy;
+                    double pw = (r.size.width + 2.0 * pad) * sx;
+                    double ph = (r.size.height + 2.0 * pad) * sy;
+                    double cgY = (double)dstH - (pyTop + ph);
+                    CGRect fillR = CGRectIntersection(
+                        CGRectMake(px, cgY, pw, ph),
+                        CGRectMake(0, 0, (CGFloat)dstW, (CGFloat)dstH)
+                    );
+                    if (!CGRectIsEmpty(fillR)) {
+                        CGContextFillRect(ctx, fillR);
+                    }
+                }
+            }
+            CGImageRef rendered = CGBitmapContextCreateImage(ctx);
             CGContextRelease(ctx);
-            if (scaled) {
+            if (rendered) {
                 CGImageRelease(imageToWrite);
-                imageToWrite = scaled;
+                imageToWrite = rendered;
             }
         }
     }
@@ -1475,10 +2196,12 @@ static BOOL write_cgimage_to_path(CGImageRef cgImage, NSString *outPath, int32_t
     return ok;
 }
 
-uint64_t bgcua_sys_write_base64_image(
+uint64_t bgcua_sys_write_base64_image_masked(
     const uint8_t *b64_ptr, size_t b64_len,
     const uint8_t *out_ptr, size_t out_len,
-    int32_t max_width
+    int32_t max_width,
+    const uint8_t *rects_ptr, size_t rects_len,
+    double logical_w, double logical_h
 ) {
     @autoreleasepool {
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
@@ -1497,9 +2220,10 @@ uint64_t bgcua_sys_write_base64_image(
         if (!img) {
             return buf_store_json(@{ @"ok": @NO, @"error": @"Failed to extract CGImage from screenshot" });
         }
+        NSArray<NSValue *> *maskRects = parse_mask_rects_json(rects_ptr, rects_len);
         size_t imgW = 0, imgH = 0;
         NSString *errMsg = nil;
-        BOOL ok = write_cgimage_to_path(img, outPath, max_width, &imgW, &imgH, &errMsg);
+        BOOL ok = write_cgimage_to_path_masked(img, outPath, max_width, maskRects, logical_w, logical_h, &imgW, &imgH, &errMsg);
         CGImageRelease(img);
         if (!ok) {
             return buf_store_json(@{ @"ok": @NO, @"error": errMsg ?: @"Failed to write screenshot" });
@@ -1510,12 +2234,26 @@ uint64_t bgcua_sys_write_base64_image(
             @"path": outPath,
             @"width": @(imgW),
             @"height": @(imgH),
+            @"maskedCount": @(maskRects.count),
             @"elapsedMs": @(elapsed),
         });
     }
 }
 
-uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len, int32_t max_width) {
+uint64_t bgcua_sys_write_base64_image(
+    const uint8_t *b64_ptr, size_t b64_len,
+    const uint8_t *out_ptr, size_t out_len,
+    int32_t max_width
+) {
+    return bgcua_sys_write_base64_image_masked(b64_ptr, b64_len, out_ptr, out_len, max_width, NULL, 0, 0.0, 0.0);
+}
+
+uint64_t bgcua_sys_capture_masked(
+    uint32_t wid, int32_t pid,
+    const uint8_t *out_ptr, size_t out_len,
+    int32_t max_width,
+    const uint8_t *extra_rects_ptr, size_t extra_rects_len
+) {
     @autoreleasepool {
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
         NSString *outPath = nsstr_from_slice(out_ptr, out_len);
@@ -1597,9 +2335,17 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
             return buf_store_json(@{ @"ok": @NO, @"error": msg });
         }
 
+        NSMutableArray<NSValue *> *maskRects = [NSMutableArray array];
+        [maskRects addObjectsFromArray:collect_ax_mask_rects(wid, pid, scWin.frame.origin.x, scWin.frame.origin.y)];
+        [maskRects addObjectsFromArray:parse_mask_rects_json(extra_rects_ptr, extra_rects_len)];
+
         size_t imgW = 0, imgH = 0;
         NSString *errMsg = nil;
-        BOOL ok = write_cgimage_to_path(cgImage, outPath, 0, &imgW, &imgH, &errMsg);
+        BOOL ok = write_cgimage_to_path_masked(
+            cgImage, outPath, 0, maskRects,
+            scWin.frame.size.width, scWin.frame.size.height,
+            &imgW, &imgH, &errMsg
+        );
         CGImageRelease(cgImage);
 
         if (!ok) {
@@ -1613,8 +2359,46 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
             @"wid": @(wid),
             @"width": @(imgW),
             @"height": @(imgH),
+            @"maskedCount": @(maskRects.count),
             @"elapsedMs": @(elapsed),
         });
+    }
+}
+
+uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len, int32_t max_width) {
+    return bgcua_sys_capture_masked(wid, 0, out_ptr, out_len, max_width, NULL, 0);
+}
+
+// Helper for unit/integration tests: reads pixel RGB (0..255) at top-down (x, y) from a saved image.
+int32_t bgcua_sys_image_pixel_luma(const uint8_t *path_ptr, size_t path_len, int32_t x, int32_t y) {
+    @autoreleasepool {
+        NSString *path = nsstr_from_slice(path_ptr, path_len);
+        NSURL *url = [NSURL fileURLWithPath:path];
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+        if (!src) return -1;
+        CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+        CFRelease(src);
+        if (!img) return -1;
+        size_t w = CGImageGetWidth(img);
+        size_t h = CGImageGetHeight(img);
+        if (x < 0 || y < 0 || (size_t)x >= w || (size_t)y >= h) {
+            CGImageRelease(img);
+            return -1;
+        }
+        uint8_t rgba[4] = {0, 0, 0, 0};
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(rgba, 1, 1, 8, 4, cs, (uint32_t)kCGImageAlphaPremultipliedLast);
+        CGColorSpaceRelease(cs);
+        if (!ctx) {
+            CGImageRelease(img);
+            return -1;
+        }
+        // Shift image so top-down pixel (x, y) lands at (0, 0) of our 1x1 context
+        CGFloat cgY = (CGFloat)h - 1.0 - (CGFloat)y;
+        CGContextDrawImage(ctx, CGRectMake(-(CGFloat)x, -cgY, (CGFloat)w, (CGFloat)h), img);
+        CGContextRelease(ctx);
+        CGImageRelease(img);
+        return (int32_t)((rgba[0] + rgba[1] + rgba[2]) / 3);
     }
 }
 
@@ -1758,6 +2542,65 @@ int32_t bgcua_sys_proc_write(uint64_t handle, const uint8_t *data, size_t len) {
         }
     }
     return 1;
+}
+
+// Splices Base64(secret_file) into placeholder inside a JSON-RPC line and writes it directly
+// to the child BrowserMCP pipe without the secret ever entering Blood memory. Wipes all
+// transient buffers with memset_s immediately after write.
+int32_t bgcua_sys_proc_write_secret(
+    uint64_t handle,
+    const uint8_t *tmpl_ptr, size_t tmpl_len,
+    const uint8_t *ph_ptr, size_t ph_len,
+    const uint8_t *file_ptr, size_t file_len,
+    int32_t trim_nl, int32_t delete_after
+) {
+    @autoreleasepool {
+        BgProc *p = proc_find(handle);
+        if (!p || p->exited || p->stdin_fd < 0) return 0;
+        if (!tmpl_ptr || !ph_ptr || ph_len == 0 || tmpl_len < ph_len) return 0;
+
+        // Locate placeholder in template
+        const uint8_t *match = NULL;
+        for (size_t i = 0; i + ph_len <= tmpl_len; i++) {
+            if (memcmp(tmpl_ptr + i, ph_ptr, ph_len) == 0) {
+                match = tmpl_ptr + i;
+                break;
+            }
+        }
+        if (!match) return 0;
+
+        uint8_t *sec_bytes = NULL;
+        size_t sec_len = 0;
+        const char *errMsg = NULL;
+        if (!secret_read_file_bytes(file_ptr, file_len, trim_nl, delete_after, &sec_bytes, &sec_len, &errMsg)) {
+            return 0;
+        }
+
+        NSData *raw = [NSData dataWithBytesNoCopy:sec_bytes length:sec_len freeWhenDone:NO];
+        NSData *b64Data = [raw base64EncodedDataWithOptions:0];
+        const uint8_t *b64_bytes = (const uint8_t *)b64Data.bytes;
+        size_t b64_len = (size_t)b64Data.length;
+
+        size_t prefix_len = (size_t)(match - tmpl_ptr);
+        size_t suffix_len = tmpl_len - prefix_len - ph_len;
+        size_t total_len = prefix_len + b64_len + suffix_len;
+        uint8_t *payload = (uint8_t *)malloc(total_len + 1);
+        if (!payload) {
+            secret_secure_zero(sec_bytes, sec_len + 1);
+            free(sec_bytes);
+            return 0;
+        }
+        memcpy(payload, tmpl_ptr, prefix_len);
+        if (b64_len > 0 && b64_bytes) memcpy(payload + prefix_len, b64_bytes, b64_len);
+        memcpy(payload + prefix_len + b64_len, match + ph_len, suffix_len);
+
+        int32_t ok = bgcua_sys_proc_write(handle, payload, total_len);
+        secret_secure_zero(payload, total_len);
+        free(payload);
+        secret_secure_zero(sec_bytes, sec_len + 1);
+        free(sec_bytes);
+        return ok;
+    }
 }
 
 uint64_t bgcua_sys_proc_readline(uint64_t handle, int64_t timeout_ms) {

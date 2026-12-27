@@ -106,6 +106,12 @@ pub struct ClickOptions {
     pub double_click: bool,
 }
 
+@derive(Copy, Eq, Show)
+pub struct SecretFillOptions {
+    pub trim_newline: bool,
+    pub delete_after_read: bool,
+}
+
 pub fn shutdown_reset(mut state: bgcua.types.BridgeState) needs { bgcua.macos.MacSys } {
     if state.proc_handle != 0u64 {
         bgcua.macos.MacSys.proc_close(state.proc_handle)
@@ -247,6 +253,147 @@ pub fn call_tool(
     fail BridgeError { message: "The browser extension refused $tool: $detail" }
 }
 
+priv fn send_line_with_secret(
+    handle: u64,
+    json_tmpl: str,
+    file_path: str,
+    trim_nl: bool,
+    delete_after: bool,
+) needs { bgcua.macos.MacSys } fails { BridgeError } {
+    let payload = std.bytes.Bytes.with_capacity(json_tmpl.len() + 1u64)
+    payload.push_str(json_tmpl)
+    payload.push_byte(10u8)
+    let t_flag: i32 = if trim_nl { 1i32 } else { 0i32 }
+    let d_flag: i32 = if delete_after { 1i32 } else { 0i32 }
+    if bgcua.macos.MacSys.proc_write_secret(
+        handle,
+        payload.view_of(),
+        "__BGCUA_SECRET_B64__",
+        file_path,
+        t_flag,
+        d_flag,
+    ) == 0i32 {
+        fail BridgeError { message: "CDP secret injection failed (file read or transport error; details redacted)" }
+    }
+}
+
+priv fn request_rpc_with_secret(
+    mut state: bgcua.types.BridgeState,
+    method: str,
+    params_json_tmpl: str,
+    file_path: str,
+    trim_nl: bool,
+    delete_after: bool,
+    timeout_ms: i64,
+) -> std.json.Value needs { bgcua.macos.MacSys, std.sys.Clock } fails { BridgeError } {
+    state.last_id = state.last_id + 1i64
+    let req_id = state.last_id
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":$req_id,\"method\":${quote(method)},\"params\":$params_json_tmpl}"
+    send_line_with_secret(state.proc_handle, line, file_path, trim_nl, delete_after)?
+
+    let timer = std.time.Timer.start()
+    while true {
+        let elapsed = timer.elapsed_ms().to_i64()
+        let rem = timeout_ms - elapsed
+        if rem <= 0i64 {
+            shutdown_reset(mut state)
+            fail BridgeError { message: "CDP secret operation timed out (details redacted)" }
+        }
+        let raw_opt = bgcua.macos.take_buf(bgcua.macos.MacSys.proc_readline(state.proc_handle, rem))
+        let .Some(raw) = raw_opt else {
+            shutdown_reset(mut state)
+            fail BridgeError { message: "CDP secret operation did not answer (details redacted)" }
+        }
+        let parsed_opt: Option<std.json.Value> = try {
+            Option.Some(std.json.Value.parse(raw)?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        if parsed_opt is .Some(msg) {
+            if bgcua.types.ji64(msg, "id") is .Some(got_id) {
+                if got_id == req_id {
+                    return msg
+                }
+            }
+        }
+    }
+    fail BridgeError { message: "CDP secret operation did not answer (details redacted)" }
+}
+
+priv fn call_tool_with_secret(
+    mut state: bgcua.types.BridgeState,
+    tool: str,
+    args_json_tmpl: str,
+    file_path: str,
+    trim_nl: bool,
+    delete_after: bool,
+    timeout_ms: i64,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    ensure_connected(mut state)?
+    let params = "{\"name\":${quote(tool)},\"arguments\":$args_json_tmpl}"
+    let m = request_rpc_with_secret(mut state, "tools/call", params, file_path, trim_nl, delete_after, timeout_ms)?
+
+    let is_error = match m.get_view("result") {
+        .Some(rv) => bgcua.types.jbool(rv, "isError") ?? false,
+        .None => false,
+    }
+    let content = match m.get_view("result") {
+        .Some(rv) => match rv.get_view("content") {
+            .Some(cv) => match cv.at_view(0u64) {
+                .Some(first) => bgcua.types.jstr(first, "text") ?? "",
+                .None => "",
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+    let parsed_opt: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(content)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    match parsed_opt {
+        .Some(r) => {
+            let ok_flag = bgcua.types.jbool(r, "ok") ?? true
+            if !is_error && ok_flag && r.is_object() {
+                return r
+            }
+        }
+        .None => {}
+    }
+    // Never echo raw extension errors on secret calls in case a script snippet is included
+    fail BridgeError { message: "CDP secret operation failed (details redacted)" }
+}
+
+priv fn run_js_with_secret(
+    mut state: bgcua.types.BridgeState,
+    code_tmpl: str,
+    file_path: str,
+    trim_nl: bool,
+    delete_after: bool,
+    timeout_ms: i64,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let args = "{\"code\":${quote(code_tmpl)},\"timeoutMs\":$timeout_ms}"
+    let res = call_tool_with_secret(mut state, "js", args, file_path, trim_nl, delete_after, timeout_ms + 10000i64)?
+    match res.get_view("value") {
+        .Some(v) => try { std.json.Value.parse(v.encode())? } catch { std.json.Bad { .. } => std.json.Value.Null },
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn with_active_tab_secret(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    body_tmpl: str,
+    file_path: str,
+    trim_nl: bool,
+    delete_after: bool,
+    timeout_ms: i64,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let script = "await (async () => {\n  const tabs = await browser.chrome.call(\"tabs.query\", [{windowId: $window_id, active: true}]);\n  if (!tabs || !tabs[0]) throw new Error(\"no active tab\");\n  const tid = tabs[0].id;\n  const zoom = (await browser.chrome.call(\"tabs.getZoom\", [tid])) || 1;\n  const controlled = await browser.tabs.list();\n  const existing = (controlled || []).find(x => x.tabId === tid);\n  const tab = existing ? await browser.tabs.get(existing.id) : await browser.user.claimTab({tabId: tid});\n  if (!existing) await new Promise(r => setTimeout(r, 80));\n  try {\n$body_tmpl\n  } finally {\n    if (!existing) await tab.release().catch(() => {});\n  }\n})()"
+    run_js_with_secret(mut state, script, file_path, trim_nl, delete_after, timeout_ms)?
+}
+
 pub fn run_js(
     mut state: bgcua.types.BridgeState,
     code: str,
@@ -363,6 +510,44 @@ pub fn fill(
     let _ = with_active_tab(mut state, window_id, body, 15000i64)?
 }
 
+/// Focuses the input at AX-relative viewport points (x, y), clears its existing text,
+/// inserts secret bytes read directly from file_path in C (never touching Blood memory),
+/// and tags the element `data-bgcua-redacted="1"` for future DOM/screenshot masking.
+pub fn fill_secret(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    x: f64,
+    y: f64,
+    file_path: str,
+    opts: SecretFillOptions,
+) needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let xs = std.json.encode(x)
+    let ys = std.json.encode(y)
+    let head = "  const x = $xs / zoom, y = $ys / zoom;\n"
+    let rest = r#"
+  const __b64 = "__BGCUA_SECRET_B64__";
+  const val = __b64 ? new TextDecoder().decode(Uint8Array.from(atob(__b64), c => c.charCodeAt(0))) : "";
+  await tab.cdp.send("Input.dispatchMouseEvent", {type: "mouseMoved", x, y, button: "none", buttons: 0});
+  await tab.cdp.send("Input.dispatchMouseEvent", {type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1});
+  await tab.cdp.send("Input.dispatchMouseEvent", {type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1});
+  await tab.evaluate(() => {
+    const el = document.activeElement;
+    if (!el) return;
+    if (el.setAttribute) el.setAttribute("data-bgcua-redacted", "1");
+    if (typeof el.select === "function") el.select();
+    else if (el.isContentEditable) document.execCommand("selectAll");
+  });
+  await tab.cdp.send("Input.dispatchKeyEvent", {type: "rawKeyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});
+  await tab.cdp.send("Input.dispatchKeyEvent", {type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});
+  if (val.length > 0) {
+    await tab.cdp.send("Input.insertText", {text: val});
+  }
+  return true;
+"#
+    let body = "$head$rest"
+    let _ = with_active_tab_secret(mut state, window_id, body, file_path, opts.trim_newline, opts.delete_after_read, 15000i64)?
+}
+
 pub fn scroll(
     mut state: bgcua.types.BridgeState,
     window_id: i64,
@@ -378,7 +563,7 @@ pub fn scroll(
     let head = "  const x = $xs / zoom, y = $ys / zoom, dx = $ndx, dy = $ndy;\n"
     let mid = "  const before = await tab.evaluate(() => ({ x: window.scrollX || 0, y: window.scrollY || 0 }));\n"
     let wheel = "  await tab.cdp.send(\"Input.dispatchMouseEvent\", {type: \"mouseWheel\", x, y, deltaX: dx, deltaY: dy});\n"
-    let fallback = "  await new Promise(r => setTimeout(r, 80));\n  const after = await tab.evaluate(() => ({ x: window.scrollX || 0, y: window.scrollY || 0 }));\n  if (before && after && before.x === after.x && before.y === after.y && (dx !== 0 || dy !== 0)) {\n    const expr = \"(() => { const px=\" + x + \", py=\" + y + \", sdx=\" + dx + \", sdy=\" + dy + \"; let el = document.elementFromPoint(px, py); while (el && el !== document.body && el !== document.documentElement) { const st = getComputedStyle(el); const canY = sdy !== 0 && el.scrollHeight > el.clientHeight && (st.overflowY === 'auto' || st.overflowY === 'scroll'); const canX = sdx !== 0 && el.scrollWidth > el.clientWidth && (st.overflowX === 'auto' || st.overflowX === 'scroll'); if (canY || canX) { el.scrollBy(sdx, sdy); return true; } el = el.parentElement; } window.scrollBy(sdx, sdy); return true; })()\";\n    await tab.cdp.send(\"Runtime.evaluate\", { expression: expr, returnByValue: true });\n  }\n  return true;"
+    let fallback = "  await new Promise(r => setTimeout(r, 80));\n  const after = await tab.evaluate(() => ({ x: window.scrollX || 0, y: window.scrollY || 0 }));\n  if (before && after && before.x === after.x && before.y === after.y && (dx !== 0 || dy !== 0)) {\n    const expr = \"(() => { const px=\" + x + \", py=\" + y + \", sdx=\" + dx + \", sdy=\" + dy + \"; let el = document.elementFromPoint(px, py); while (el && el !== document.body && el !== document.documentElement) { const st = getComputedStyle(el); const canY = sdy !== 0 && el.scrollHeight > el.clientHeight && (st.overflowY === 'auto' || st.overflowY === 'scroll'); const canX = sdx !== 0 && el.scrollWidth > el.clientWidth && (st.overflowX === 'auto' || st.overflowX === 'scroll'); if (canY || canX) { el.scrollBy(sdx, sdy); return true; } el = el.parentElement; } window.scrollBy(sdx, sdy); return true; })()\";\n    await tab.cdp.send(\"Runtime.evaluate\", { expression: expr, returnByValue: true });\n    await new Promise(r => setTimeout(r, 60));\n  }\n  return true;"
     let body = "$head$mid$wheel$fallback"
     let _ = with_active_tab(mut state, window_id, body, 15000i64)?
 }
@@ -625,13 +810,32 @@ priv const CDP_DOM_WALKER_JS: str = r#"
     const txt = (el.innerText || el.textContent || "").trim();
     return trimStr(txt);
   };
-  const valueFor = (el, role) => {
+  const isSensitiveEl = (el, title, desc) => {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.getAttribute && el.getAttribute("data-bgcua-redacted") === "1") return true;
+    const tag = (el.tagName || "").toLowerCase();
+    if (tag === "input" && (el.type || "").toLowerCase() === "password") return true;
+    const ac = ((el.getAttribute && el.getAttribute("autocomplete")) || "").toLowerCase();
+    if (ac && /(password|cc-number|cc-csc|one-time-code)/.test(ac)) return true;
+    if (tag !== "input" && tag !== "textarea" && !el.isContentEditable) return false;
+    const hay = [
+      title || "", desc || "",
+      (el.name || ""), (el.id || ""), (el.placeholder || ""),
+      (el.getAttribute && el.getAttribute("aria-label")) || ""
+    ].join(" ").toLowerCase();
+    if (!hay.trim()) return false;
+    if (/(password|passcode|passphrase|social security|security code|card number|credit card|debit card|routing number|account number|tax id|one-time|verification code|secret key|api key|private key)/.test(hay)) return true;
+    return /(?:^|[^a-z0-9])(ssn|cvv|cvc|pin|otp|2fa|totp|ein|itin)(?:[^a-z0-9]|$)/.test(hay);
+  };
+  const valueFor = (el, role, title, desc) => {
     const tag = (el.tagName || "").toLowerCase();
     if (tag === "input" && (el.type === "checkbox" || el.type === "radio")) return el.checked ? "1" : "0";
-    if (tag === "input" || tag === "textarea" || tag === "select") return trimStr(String(el.value ?? ""));
-    if (el.isContentEditable) return trimStr(el.innerText || "");
-    if (role === "AXStaticText" || role === "AXHeading") return trimStr(el.innerText || "");
-    return null;
+    let rawVal = null;
+    if (tag === "input" || tag === "textarea" || tag === "select") rawVal = trimStr(String(el.value ?? ""));
+    else if (el.isContentEditable) rawVal = trimStr(el.innerText || "");
+    else if (role === "AXStaticText" || role === "AXHeading") rawVal = trimStr(el.innerText || "");
+    if (rawVal && isSensitiveEl(el, title, desc)) return "[REDACTED]";
+    return rawVal;
   };
   const isVisible = (el) => {
     if (!el || el.nodeType !== 1) return false;
@@ -707,7 +911,7 @@ pub fn snapshot_tree(
         if (!isVisible(el)) continue;
         const title = labelFor(el);
         const desc = trimStr(el.getAttribute && el.getAttribute("aria-description"));
-        const val = valueFor(el, role);
+        const val = valueFor(el, role, title, desc);
         const hasContent = !!(title || desc || val);
         if (!roleInteractive && !hasContent && !isRow) continue;
 
@@ -853,7 +1057,7 @@ pub fn find_live(
 
         const title = labelFor(el);
         const desc = trimStr(el.getAttribute && el.getAttribute("aria-description"));
-        const val = valueFor(el, role);
+        const val = valueFor(el, role, title, desc);
 
         let ok = true;
         if (roleLow && !role.toLowerCase().includes(roleLow)) ok = false;
@@ -958,7 +1162,7 @@ pub fn click_live(
         if (!isVisible(el)) continue;
         const title = labelFor(el);
         const desc = trimStr(el.getAttribute && el.getAttribute("aria-description"));
-        const val = valueFor(el, role);
+        const val = valueFor(el, role, title, desc);
         let ok = true;
         if (roleLow && !role.toLowerCase().includes(roleLow)) ok = false;
         if (ok && exactLow) {
@@ -1060,7 +1264,7 @@ pub fn fill_live(
         if (!isVisible(el)) continue;
         const title = labelFor(el);
         const desc = trimStr(el.getAttribute && el.getAttribute("aria-description"));
-        const val = valueFor(el, role);
+        const val = valueFor(el, role, title, desc);
         let ok = true;
         if (roleLow && !role.toLowerCase().includes(roleLow)) ok = false;
         if (ok && exactLow) {
@@ -1118,7 +1322,180 @@ pub fn fill_live(
     .Some(CdpLiveHit { vx, vy, info_json })
 }
 
-/// Captures the active tab directly via CDP Page.captureScreenshot (produces a live screenshot even when macOS occludes Chrome).
+/// Finds a live DOM input, scrolls it into view, focuses/clears it, and injects a secret from file_path
+/// via trusted CDP inside a single claimed-tab session. Tags the input `data-bgcua-redacted="1"` and
+/// never exposes secret bytes to Blood memory or returned NodeInfo.
+pub fn fill_live_secret(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    win: bgcua.types.WindowInfo,
+    role: str,
+    text: str,
+    exact_text: str,
+    nth: i32,
+    file_path: str,
+    opts: SecretFillOptions,
+) -> Option<CdpLiveHit> needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
+    let qrole = quote(role)
+    let qtext = quote(text)
+    let qexact = quote(exact_text)
+    let wx = std.json.encode(win.x)
+    let wy = std.json.encode(win.y)
+    let wh = std.json.encode(win.h)
+
+    let eval_head = "  const __cfgJson = JSON.stringify({ role: $qrole, text: $qtext, exactText: $qexact, nth: $nth, scroll: true, winX: $wx, winY: $wy, winH: $wh, zoom });\n  const __expr = \"(() => { const cfg = \" + __cfgJson + \";\" + "
+    let walker_q = quote(CDP_DOM_WALKER_JS)
+    let eval_body = r#"
+      const root = document.body || document.documentElement;
+      if (!root) return null;
+      const roleLow = (cfg.role || "").toLowerCase();
+      const textLow = (cfg.text || "").toLowerCase();
+      const exactLow = (cfg.exactText || "").toLowerCase();
+      const textParts = textLow.includes("|") ? textLow.split("|").map(s => s.trim()).filter(Boolean) : [];
+      const all = collectElements(root);
+      let matchIdx = 0;
+      const vh = (window.innerHeight || 0) * cfg.zoom;
+      const vpY = cfg.winY + (cfg.winH - vh);
+      for (const el of all) {
+        const role = mapRole(el);
+        if (!role) continue;
+        const roleInteractive = interactiveRoles.has(role);
+        const isRow = role === "AXRow" || role === "AXOutlineRow";
+        const isLeafText = role === "AXStaticText" && el.children.length === 0 && (el.textContent || "").trim().length > 0;
+        const isHeading = role === "AXHeading";
+        if (!roleInteractive && !isRow && !isLeafText && !isHeading) continue;
+        if (!isVisible(el)) continue;
+        const title = labelFor(el);
+        const desc = trimStr(el.getAttribute && el.getAttribute("aria-description"));
+        const val = valueFor(el, role, title, desc);
+        let ok = true;
+        if (roleLow && !role.toLowerCase().includes(roleLow)) ok = false;
+        if (ok && exactLow) {
+          const cands = [title, desc, val].filter(Boolean).map(s => s.toLowerCase());
+          if (!cands.includes(exactLow)) ok = false;
+        }
+        if (ok && textLow) {
+          const hay = [title || "", desc || "", val || ""].join(" ").toLowerCase();
+          if (!hay.includes(textLow)) {
+            if (textParts.length <= 1 || !textParts.some(p => hay.includes(p))) ok = false;
+          }
+        }
+        if (!ok) continue;
+        if (matchIdx === cfg.nth) {
+          if (typeof el.scrollIntoView === "function") {
+            el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+          }
+          if (el.setAttribute) el.setAttribute("data-bgcua-redacted", "1");
+          const r = el.getBoundingClientRect();
+          const cx = (r.left + r.width / 2) * cfg.zoom;
+          const cy = (r.top + r.height / 2) * cfg.zoom;
+          const disabled = !!el.disabled || el.getAttribute("aria-disabled") === "true";
+          const info = {
+            id: "live",
+            role,
+            enabled: !disabled,
+            focused: document.activeElement === el,
+            value: "[REDACTED]",
+            actions: roleInteractive ? ["AXPress"] : [],
+            rect: {
+              x: Math.round(cfg.winX + r.left * cfg.zoom),
+              y: Math.round(vpY + r.top * cfg.zoom),
+              w: Math.round(r.width * cfg.zoom),
+              h: Math.round(r.height * cfg.zoom)
+            }
+          };
+          if (title) info.title = title;
+          if (desc) info.desc = desc;
+          return { vx: cx, vy: cy, info };
+        }
+        matchIdx++;
+      }
+      return null;
+    "#
+    let eval_body_q = quote(eval_body)
+    let tail = r#"
+  const __b64 = "__BGCUA_SECRET_B64__";
+  const val = __b64 ? new TextDecoder().decode(Uint8Array.from(atob(__b64), c => c.charCodeAt(0))) : "";
+  const evalRes = await tab.cdp.send("Runtime.evaluate", { expression: __expr, returnByValue: true });
+  const hit = (evalRes && evalRes.result && evalRes.result.value) ? evalRes.result.value : null;
+  if (!hit) return null;
+  const x = hit.vx / zoom, y = hit.vy / zoom;
+  await tab.cdp.send("Input.dispatchMouseEvent", {type: "mouseMoved", x, y, button: "none", buttons: 0});
+  await tab.cdp.send("Input.dispatchMouseEvent", {type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1});
+  await tab.cdp.send("Input.dispatchMouseEvent", {type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1});
+  await tab.evaluate(() => {
+    const el = document.activeElement;
+    if (!el) return;
+    if (el.setAttribute) el.setAttribute("data-bgcua-redacted", "1");
+    if (typeof el.select === "function") el.select();
+    else if (el.isContentEditable) document.execCommand("selectAll");
+  });
+  await tab.cdp.send("Input.dispatchKeyEvent", {type: "rawKeyDown", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});
+  await tab.cdp.send("Input.dispatchKeyEvent", {type: "keyUp", key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8});
+  if (val.length > 0) {
+    await tab.cdp.send("Input.insertText", {text: val});
+  }
+  return hit;
+"#
+    let body = "$eval_head$walker_q + $eval_body_q + \"})()\";\n$tail"
+    let res = with_active_tab_secret(mut state, window_id, body, file_path, opts.trim_newline, opts.delete_after_read, 15000i64)?
+    if !res.is_object() { return .None }
+    let .Some(vx) = bgcua.types.jf64(res, "vx") else { return .None }
+    let .Some(vy) = bgcua.types.jf64(res, "vy") else { return .None }
+    let info_json = match res.get_view("info") {
+        .Some(iv) => bgcua.types.redact_node_value_json(iv.encode()),
+        .None => "{\"id\":\"live\",\"value\":\"[REDACTED]\"}",
+    }
+    .Some(CdpLiveHit { vx, vy, info_json })
+}
+
+/// Collects window-relative logical rects of all visible sensitive / valueFile-redacted DOM inputs
+/// so ScreenCaptureKit captures can black-box mask them before writing to disk.
+pub fn collect_sensitive_window_rects(
+    mut state: bgcua.types.BridgeState,
+    window_id: i64,
+    win: bgcua.types.WindowInfo,
+) -> str needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } {
+    let wh = std.json.encode(win.h)
+    let walker_q = quote(CDP_DOM_WALKER_JS)
+    let body_tail = r#"
+      const root = document.body || document.documentElement;
+      if (!root) return [];
+      const all = collectElements(root);
+      const vh = (window.innerHeight || 0) * cfg.zoom;
+      const vpOffY = cfg.winH - vh;
+      const out = [];
+      for (const el of all) {
+        if (!isVisible(el)) continue;
+        const title = labelFor(el);
+        const desc = trimStr(el.getAttribute && el.getAttribute("aria-description"));
+        if (!isSensitiveEl(el, title, desc)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        out.push({
+          x: r.left * cfg.zoom,
+          y: vpOffY + r.top * cfg.zoom,
+          w: r.width * cfg.zoom,
+          h: r.height * cfg.zoom
+        });
+      }
+      return out;
+    "#
+    let tail_q = quote(body_tail)
+    let body = "  const __cfgJson = JSON.stringify({ winH: $wh, zoom });\n  const __expr = \"(() => { const cfg = \" + __cfgJson + \";\" + $walker_q + $tail_q + \"})()\";\n  const evalRes = await tab.cdp.send(\"Runtime.evaluate\", { expression: __expr, returnByValue: true });\n  return (evalRes && evalRes.result && evalRes.result.value) ? evalRes.result.value : [];"
+    let res_opt: Option<std.json.Value> = try {
+        Option.Some(with_active_tab(mut state, window_id, body, 8000i64)?)
+    } catch {
+        BridgeError { .. } => Option.None
+    }
+    match res_opt {
+        .Some(v) if v.is_array() => v.encode(),
+        _ => "[]",
+    }
+}
+
+/// Captures the active tab directly via CDP Page.captureScreenshot (produces a live screenshot even when macOS occludes Chrome),
+/// automatically masking any visible sensitive or `data-bgcua-redacted="1"` inputs in solid black pixels before saving.
 pub fn capture_screenshot(
     mut state: bgcua.types.BridgeState,
     window_id: i64,
@@ -1126,24 +1503,45 @@ pub fn capture_screenshot(
     max_width: i32,
 ) -> CdpCaptureResult needs { std.sys.Env, std.sys.Clock, bgcua.macos.MacSys } fails { BridgeError } {
     let timer = std.time.Timer.start()
-    let body = r#"
-      const shot = await tab.cdp.send("Page.captureScreenshot", { format: "png" });
-      return shot && shot.data ? shot.data : "";
+    let walker_q = quote(CDP_DOM_WALKER_JS)
+    let rect_tail = r#"
+      const root = document.body || document.documentElement;
+      const rects = [];
+      if (root) {
+        const all = collectElements(root);
+        for (const el of all) {
+          if (!isVisible(el)) continue;
+          const title = labelFor(el);
+          const desc = trimStr(el.getAttribute && el.getAttribute("aria-description"));
+          if (!isSensitiveEl(el, title, desc)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {
+            rects.push({ x: r.left, y: r.top, w: r.width, h: r.height });
+          }
+        }
+      }
+      return { rects, vw: window.innerWidth || 0, vh: window.innerHeight || 0 };
     "#
+    let rect_tail_q = quote(rect_tail)
+    let body = "  const __expr = \"(() => {\" + $walker_q + $rect_tail_q + \"})()\";\n  const mRes = await tab.cdp.send(\"Runtime.evaluate\", { expression: __expr, returnByValue: true });\n  const meta = (mRes && mRes.result && mRes.result.value) ? mRes.result.value : { rects: [], vw: 0, vh: 0 };\n  const shot = await tab.cdp.send(\"Page.captureScreenshot\", { format: \"png\" });\n  return { data: (shot && shot.data) ? shot.data : \"\", rects: meta.rects || [], vw: meta.vw || 0, vh: meta.vh || 0 };"
     let res = with_active_tab(mut state, window_id, body, 15000i64)?
-    let .Some(b64) = res.as_str() else {
-        fail BridgeError { message: "CDP Page.captureScreenshot returned no image data" }
-    }
+    let b64 = bgcua.types.jstr(res, "data") ?? ""
     if b64.is_empty() {
         fail BridgeError { message: "CDP Page.captureScreenshot returned empty image data" }
     }
-    let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.write_base64_image(b64, out_path, max_width)) else {
+    let rects_json = match res.get_view("rects") {
+        .Some(rv) if rv.is_array() => rv.encode(),
+        _ => "[]",
+    }
+    let vw = bgcua.types.jf64(res, "vw") ?? 0.0
+    let vh = bgcua.types.jf64(res, "vh") ?? 0.0
+    let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.write_base64_image_masked(b64, out_path, max_width, rects_json, vw, vh)) else {
         fail BridgeError { message: "Failed to write CDP screenshot to $out_path" }
     }
     let parsed = try {
         std.json.Value.parse(raw)?
     } catch {
-        std.json.Bad { .. } => { fail BridgeError { message: "Invalid JSON from write_base64_image" } }
+        std.json.Bad { .. } => { fail BridgeError { message: "Invalid JSON from write_base64_image_masked" } }
     }
     if !(bgcua.types.jbool(parsed, "ok") ?? false) {
         let err = bgcua.types.jstr(parsed, "error") ?? "Failed to write CDP screenshot"

@@ -197,3 +197,64 @@ test "cdp cached node lookup and base64 image writer" {
         let _ = try { std.sys.Fs.remove(out_path)?; true } catch { std.sys.IoError { .. } => false }
     }
 }
+
+test "secret file validation, json-aware redaction, sensitive heuristics, and pixel masking" {
+    provide { std.sys.Host, bgcua.macos.MacSys } {
+        bgcua.macos.MacSys.secret_clear_all()
+
+        // 1. Secret file validation rejects missing files and directories
+        assert bgcua.macos.validate_secret_file("").is_some()
+        assert bgcua.macos.validate_secret_file("/tmp/bgcua-nonexistent-secret-99999").is_some()
+        assert bgcua.macos.validate_secret_file("/tmp").is_some()
+
+        let sec_path = "/tmp/bgcua-unit-secret-test.txt"
+        std.sys.Fs.write(sec_path, std.bytes.of_str("987654321\n"))?
+        assert bgcua.macos.validate_secret_file(sec_path).is_none()
+        let _ = try { std.sys.Fs.remove(sec_path)?; true } catch { std.sys.IoError { .. } => false }
+
+        // 2. Register 9-digit SSN + 4-digit PIN and verify JSON-aware redaction preserves JSON structure & numbers
+        bgcua.macos.MacSys.secret_register_test("987654321")
+        bgcua.macos.MacSys.secret_register_test("2697")
+        let sample = "{\"wid\":26978,\"pid\":98765,\"text\":\"SSN 987-65-4321 raw 987654321 spaced 987 65 4321\",\"pin\":\"2697\",\"ok\":true}"
+        let redacted = bgcua.macos.redact_output_json(sample)
+        // Must remain valid JSON with numeric wid/pid completely intact
+        let parsed = std.json.Value.parse(redacted)?
+        assert bgcua.types.ju32(parsed, "wid") is .Some(w) && w == 26978u32
+        assert bgcua.types.ji32(parsed, "pid") is .Some(p) && p == 98765i32
+        assert !redacted.contains("987654321")
+        assert !redacted.contains("987-65-4321")
+        assert !redacted.contains("987 65 4321")
+        assert bgcua.types.jstr(parsed, "pin") is .Some(pv) && pv == "[REDACTED]"
+
+        // 3. Sensitive field classification (catches SSN/password/CVV/PIN without false positives on shipping/email/search)
+        assert bgcua.macos.MacSys.is_sensitive_field("AXSecureTextField", "", "") != 0i32
+        assert bgcua.macos.MacSys.is_sensitive_field("AXTextField", "Social Security Number", "") != 0i32
+        assert bgcua.macos.MacSys.is_sensitive_field("AXTextField", "Enter SSN", "") != 0i32
+        assert bgcua.macos.MacSys.is_sensitive_field("AXTextField", "Card CVV", "") != 0i32
+        assert bgcua.macos.MacSys.is_sensitive_field("AXTextField", "4-digit PIN", "") != 0i32
+        assert bgcua.macos.MacSys.is_sensitive_field("AXTextField", "Shipping Address", "") == 0i32
+        assert bgcua.macos.MacSys.is_sensitive_field("AXTextField", "Search", "") == 0i32
+        assert bgcua.macos.MacSys.is_sensitive_field("AXTextField", "Email Address", "") == 0i32
+
+        // 4. Node JSON value scrubbing
+        let scrubbed = bgcua.types.redact_node_value_json("{\"id\":\"e1\",\"role\":\"AXTextField\",\"title\":\"SSN\",\"value\":\"987-65-4321\",\"enabled\":true}")
+        assert scrubbed.contains("\"value\":\"[REDACTED]\"")
+        assert !scrubbed.contains("987-65-4321")
+
+        // 5. Pixel masking test: 20x20 pure white PNG (#FFFFFF) with a black mask over (4,4,6,6)
+        let white_20x20_b64 = "iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAIAAAAC64paAAAAGElEQVR4nGP4TwFgGNU8qnlU86jmgdUMAOBEq43eXfHrAAAAAElFTkSuQmCC"
+        let masked_path = "/tmp/bgcua-unit-test-masked.png"
+        let mask_raw = bgcua.macos.take_buf(bgcua.macos.MacSys.write_base64_image_masked(
+            white_20x20_b64, masked_path, 0i32,
+            "[{\"x\":4,\"y\":4,\"w\":6,\"h\":6}]", 20.0, 20.0,
+        ))
+        assert mask_raw is .Some(mr) && mr.contains("\"ok\":true") && mr.contains("\"maskedCount\":1")
+        // Center of masked box (7,7) must be pure black (luma 0)
+        assert bgcua.macos.MacSys.image_pixel_luma(masked_path, 7i32, 7i32) == 0i32
+        // Outside masked box (18,18) must remain pure white (luma 255)
+        assert bgcua.macos.MacSys.image_pixel_luma(masked_path, 18i32, 18i32) == 255i32
+        let _ = try { std.sys.Fs.remove(masked_path)?; true } catch { std.sys.IoError { .. } => false }
+
+        bgcua.macos.MacSys.secret_clear_all()
+    }
+}

@@ -97,6 +97,20 @@ bgcua close '{"wid":1234}'
 
 `tests/focus_probe.swift` prints every change of front app, keyboard window and window order while something runs.
 
+### Secret File Injection & Output/Screenshot Redaction
+
+For sensitive values (passwords, PINs, tokens, SSNs), never pass plaintext in `value` — pass a local file path via `valueFile` (for example from T3 Code's `request_secret(delivery: "file")`):
+
+```sh
+bgcua act '{"op":"fill","wid":1234,"text":"Account Password","valueFile":"/tmp/secret.txt","trimNewline":true,"deleteAfterRead":false}'
+```
+
+- **Zero model/argv/Blood-heap exposure:** `c/macos_bridge.m` validates the file (`O_NOFOLLOW`, regular file `<= 64 KiB`), injects bytes directly into CDP (`Input.insertText`), `AXUIElementSetAttributeValue`, or `CGEvent` keyboard events, and wipes all transient C buffers with `memset_s`.
+- **Automatic output redaction:** Every JSON response emitted by MCP and CLI runs through a JSON-aware redactor that scrubs registered secrets (plus common auto-formatted digit variants like `XXX-XX-XXXX` and `XXXX-XXXX-XXXX-XXXX`) strictly inside JSON string values without corrupting numeric IDs or geometry.
+- **DOM & AX sensitive-field scrubbing:** Elements filled via `valueFile` are tagged `data-bgcua-redacted="1"`, and `AXSecureTextField` / sensitive inputs (`password`, `ssn`, `cvv`, `pin`, `card number`, etc.) always report `value: "[REDACTED]"`.
+- **Screenshot pixel masking:** Both `ScreenCaptureKit` and CDP `Page.captureScreenshot` automatically paint solid black boxes over `data-bgcua-redacted="1"` and sensitive inputs before encoding the PNG/JPEG to disk.
+- Run `./tests/verify_secret_redaction.sh` to verify end-to-end zero-leak behavior.
+
 ### Tools
 
 #### `bgcua_open` / `bgcua open`
