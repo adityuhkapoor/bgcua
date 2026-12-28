@@ -1425,6 +1425,54 @@ pub fn run_single(
             }
         }
 
+        "file_dialog" => {
+            let .Some(target_path) = req.path else {
+                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "path is required for op=file_dialog")
+            }
+            let confirm_i: i32 = if (req.confirm ?? true) { 1i32 } else { 0i32 }
+            let confirm_btn = req.confirm_button ?? ""
+            let timeout = req.timeout_ms ?? 5000i64
+            let raw_opt = bgcua.macos.take_buf(bgcua.macos.MacSys.ax_file_dialog(
+                win.wid, win.pid, win.title, target_path, confirm_i, confirm_btn, timeout,
+            ))
+            let .Some(raw) = raw_opt else {
+                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "file_dialog failed")
+            }
+            let parsed = try {
+                std.json.Value.parse(raw)?
+            } catch {
+                std.json.Bad { .. } => {
+                    return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "file_dialog returned invalid JSON")
+                }
+            }
+            if bgcua.types.jbool(parsed, "ok") ?? false {
+                let sel = bgcua.types.jstr(parsed, "selected") ?? ""
+                let btn = bgcua.types.jstr(parsed, "confirmButton") ?? ""
+                let msg = if confirm_i != 0i32 { "selected '$sel' and pressed '$btn'" } else { "selected '$sel'" }
+                bgcua.types.ActionOutcome {
+                    op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                    method: .Some("ax:file_dialog"),
+                    code: .None,
+                    message: .Some(msg),
+                    node_json: .None, tree_json: .None, capture_json: .None,
+                    verification_json: .None, challenge_json: .None,
+                    window: .None, text: .None, truncated: .None,
+                }
+            } else {
+                let err = bgcua.types.jstr(parsed, "error") ?? "file_dialog failed"
+                let hidden = bgcua.types.jbool(parsed, "hiddenComponent") ?? false
+                bgcua.types.ActionOutcome {
+                    op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
+                    method: .Some("ax:file_dialog"),
+                    code: if hidden { .Some("HIDDEN_PATH_IN_FILE_DIALOG") } else { .None },
+                    message: .Some(err),
+                    node_json: .None, tree_json: .None, capture_json: .None,
+                    verification_json: .None, challenge_json: .None,
+                    window: .None, text: .None, truncated: .None,
+                }
+            }
+        }
+
         _ => bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Unknown op: ${req.op}"),
     }
 }

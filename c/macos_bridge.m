@@ -1619,6 +1619,89 @@ int32_t bgcua_sys_ax_web_area_rect(
     }
 }
 
+static AXUIElementRef ax_find_sheet(AXUIElementRef axWin) {
+    if (!axWin) return NULL;
+    NSArray *children = ax_copy_children(axWin);
+    for (id obj in children) {
+        AXUIElementRef c = (__bridge AXUIElementRef)obj;
+        NSString *r = ax_copy_string(c, kAXRoleAttribute);
+        if ([r isEqualToString:@"AXSheet"]) {
+            CFRetain(c);
+            return c;
+        }
+    }
+    return NULL;
+}
+
+static AXUIElementRef ax_resolve_scope_root(AXUIElementRef axWin, NSString *scope) {
+    if (!axWin) return NULL;
+    if ([scope isEqualToString:@"sheet"]) {
+        return ax_find_sheet(axWin);
+    }
+    if ([scope isEqualToString:@"window"]) {
+        CFRetain(axWin);
+        return axWin;
+    }
+    return ax_find_content_root(axWin);
+}
+
+// Fast child ordering for AX tree walks:
+// 1. Inside AXOutline/AXTable/AXBrowser, walk kAXVisibleRowsAttribute (capped at 80) instead of
+//    thousands of offscreen rows (turns 16s NSOpenPanel walks into <20ms).
+// 2. Inside AXWindow, walk attached AXSheet children first.
+// 3. Inside AXSheet/AXSplitGroup, visit leaf/action controls (OKButton/Cancel/Where/Search)
+//    before descending into AXScrollArea/AXOutline/AXTable containers.
+static NSArray *ax_ordered_children(AXUIElementRef el, NSString *role, NSArray *rawChildren) {
+    if ([role isEqualToString:@"AXOutline"] ||
+        [role isEqualToString:@"AXTable"] ||
+        [role isEqualToString:@"AXBrowser"]) {
+        CFTypeRef visRef = NULL;
+        if (AXUIElementCopyAttributeValue(el, kAXVisibleRowsAttribute, &visRef) == kAXErrorSuccess && visRef) {
+            NSArray *vis = (__bridge_transfer NSArray *)visRef;
+            if ([vis isKindOfClass:[NSArray class]] && vis.count > 0) {
+                return vis.count > 80 ? [vis subarrayWithRange:NSMakeRange(0, 80)] : vis;
+            }
+        }
+        return rawChildren.count > 80 ? [rawChildren subarrayWithRange:NSMakeRange(0, 80)] : rawChildren;
+    }
+    if (rawChildren.count <= 1) return rawChildren;
+    if ([role isEqualToString:@"AXWindow"]) {
+        NSMutableArray *sheets = [NSMutableArray array];
+        NSMutableArray *rest = [NSMutableArray arrayWithCapacity:rawChildren.count];
+        for (id obj in rawChildren) {
+            NSString *cr = ax_copy_string((__bridge AXUIElementRef)obj, kAXRoleAttribute);
+            if ([cr isEqualToString:@"AXSheet"]) [sheets addObject:obj];
+            else [rest addObject:obj];
+        }
+        if (sheets.count > 0) {
+            [sheets addObjectsFromArray:rest];
+            return sheets;
+        }
+        return rawChildren;
+    }
+    if (([role isEqualToString:@"AXSheet"] || [role isEqualToString:@"AXSplitGroup"]) && rawChildren.count <= 24) {
+        NSMutableArray *controls = [NSMutableArray arrayWithCapacity:rawChildren.count];
+        NSMutableArray *containers = [NSMutableArray arrayWithCapacity:rawChildren.count];
+        for (id obj in rawChildren) {
+            NSString *cr = ax_copy_string((__bridge AXUIElementRef)obj, kAXRoleAttribute);
+            if ([cr isEqualToString:@"AXScrollArea"] ||
+                [cr isEqualToString:@"AXOutline"] ||
+                [cr isEqualToString:@"AXTable"] ||
+                [cr isEqualToString:@"AXBrowser"] ||
+                [cr isEqualToString:@"AXSplitGroup"]) {
+                [containers addObject:obj];
+            } else {
+                [controls addObject:obj];
+            }
+        }
+        if (controls.count > 0 && containers.count > 0) {
+            [controls addObjectsFromArray:containers];
+            return controls;
+        }
+    }
+    return rawChildren;
+}
+
 static NSDictionary *ax_build_node_info(
     NSString *nid,
     NSString *role,
@@ -1665,8 +1748,9 @@ uint64_t bgcua_sys_ax_tree(
 
         AXUIElementRef axWin = ax_find_window(wid, pid, winTitle);
         if (!axWin) return 0;
-        AXUIElementRef root = [scope isEqualToString:@"window"] ? (CFRetain(axWin), axWin) : ax_find_content_root(axWin);
+        AXUIElementRef root = ax_resolve_scope_root(axWin, scope);
         CFRelease(axWin);
+        if (!root) return 0;
 
         static NSSet<NSString *> *interactiveRoles = nil;
         static NSSet<NSString *> *skipSubtreeRoles = nil;
@@ -1805,8 +1889,9 @@ uint64_t bgcua_sys_ax_tree(
             }
 
             if (depth < max_depth && (int)nodes.count < max_nodes) {
+                NSArray *ordered = ax_ordered_children(el, role, children);
                 void (^nextWalk)(AXUIElementRef, int) = weakWalk;
-                for (id cObj in children) {
+                for (id cObj in ordered) {
                     nextWalk((__bridge AXUIElementRef)cObj, depth + 1);
                     if ((int)nodes.count >= max_nodes) break;
                 }
@@ -1854,8 +1939,9 @@ uint64_t bgcua_sys_ax_read_text(
 
         AXUIElementRef axWin = ax_find_window(wid, pid, winTitle);
         if (!axWin) return 0;
-        AXUIElementRef root = [scope isEqualToString:@"window"] ? (CFRetain(axWin), axWin) : ax_find_content_root(axWin);
+        AXUIElementRef root = ax_resolve_scope_root(axWin, scope);
         CFRelease(axWin);
+        if (!root) return 0;
 
         NSSet<NSString *> *inlineRoles = [NSSet setWithArray:@[@"AXStaticText", @"AXLink", @"AXButton", @"AXImage"]];
         NSSet<NSString *> *leafLabelRoles = [NSSet setWithArray:@[@"AXButton", @"AXLink", @"AXMenuItem", @"AXCheckBox", @"AXRadioButton", @"AXHeading"]];
@@ -2097,8 +2183,9 @@ uint64_t bgcua_sys_ax_find_live(
                 matchIndex++;
             }
 
+            NSArray *ordered = ax_ordered_children(el, r, children);
             void (^nextWalk)(AXUIElementRef, int) = weakWalk;
-            for (id cObj in children) {
+            for (id cObj in ordered) {
                 nextWalk((__bridge AXUIElementRef)cObj, depth + 1);
                 if (foundEl != NULL) return;
             }
@@ -2116,6 +2203,398 @@ uint64_t bgcua_sys_ax_find_live(
             @"found": @YES,
             @"handle": @(h),
             @"info": foundInfo,
+        });
+    }
+}
+
+// ============================================================================
+// Pure-AX background NSOpenPanel / NSSavePanel file_dialog driver (ZERO foregrounding)
+// ============================================================================
+
+static NSString *ax_copy_identifier(AXUIElementRef el) {
+    return ax_copy_string(el, CFSTR("AXIdentifier"));
+}
+
+static NSString *ax_outline_row_label(AXUIElementRef row) {
+    NSArray *cells = ax_copy_children(row);
+    if (cells.count == 0) return @"";
+    AXUIElementRef cell0 = (__bridge AXUIElementRef)cells[0];
+    NSArray *subs = ax_copy_children(cell0);
+    for (id obj in subs) {
+        AXUIElementRef sub = (__bridge AXUIElementRef)obj;
+        NSString *v = ax_copy_string(sub, kAXValueAttribute);
+        if (v && v.length > 0) return v;
+        NSString *t = ax_copy_string(sub, kAXTitleAttribute);
+        if (t && t.length > 0) return t;
+    }
+    NSString *cv = ax_copy_string(cell0, kAXValueAttribute);
+    if (cv && cv.length > 0) return cv;
+    NSString *ct = ax_copy_string(cell0, kAXTitleAttribute);
+    return ct ?: @"";
+}
+
+static NSInteger ax_row_disclosure_level(AXUIElementRef row) {
+    CFTypeRef ref = NULL;
+    if (AXUIElementCopyAttributeValue(row, kAXDisclosureLevelAttribute, &ref) == kAXErrorSuccess && ref) {
+        NSNumber *n = (__bridge_transfer NSNumber *)ref;
+        if ([n isKindOfClass:[NSNumber class]]) return [n integerValue];
+    }
+    return 0;
+}
+
+static NSArray *ax_copy_outline_rows(AXUIElementRef outline) {
+    CFTypeRef ref = NULL;
+    if (AXUIElementCopyAttributeValue(outline, kAXRowsAttribute, &ref) == kAXErrorSuccess && ref) {
+        NSArray *rows = (__bridge_transfer NSArray *)ref;
+        if ([rows isKindOfClass:[NSArray class]]) return rows;
+    }
+    return @[];
+}
+
+static AXUIElementRef ax_sheet_find_control(AXUIElementRef root, NSString *wantRole, NSString *wantId, NSString *wantDesc, NSString *wantTitle, int depth) {
+    if (!root || depth > 7) return NULL;
+    NSString *r = ax_copy_string(root, kAXRoleAttribute) ?: @"";
+    BOOL roleOk = (wantRole.length == 0) || [r isEqualToString:wantRole];
+    if (roleOk) {
+        BOOL match = YES;
+        if (wantId.length > 0) {
+            NSString *ident = ax_copy_identifier(root);
+            if (!ident || ![ident isEqualToString:wantId]) match = NO;
+        }
+        if (match && wantDesc.length > 0) {
+            NSString *d = ax_copy_string(root, kAXDescriptionAttribute);
+            if (!d || ![[d lowercaseString] isEqualToString:[wantDesc lowercaseString]]) match = NO;
+        }
+        if (match && wantTitle.length > 0) {
+            NSString *t = ax_copy_string(root, kAXTitleAttribute);
+            if (!t || ![[t lowercaseString] isEqualToString:[wantTitle lowercaseString]]) match = NO;
+        }
+        if (match) {
+            CFRetain(root);
+            return root;
+        }
+    }
+    if ([r isEqualToString:@"AXOutline"] || [r isEqualToString:@"AXTable"] || [r isEqualToString:@"AXBrowser"]) {
+        return NULL;
+    }
+    for (id obj in ax_copy_children(root)) {
+        AXUIElementRef hit = ax_sheet_find_control((__bridge AXUIElementRef)obj, wantRole, wantId, wantDesc, wantTitle, depth + 1);
+        if (hit) return hit;
+    }
+    return NULL;
+}
+
+static BOOL path_component_exists_on_disk(NSString *dirPath, NSString *name) {
+    if (!dirPath || !name || name.length == 0) return NO;
+    NSString *full = [dirPath stringByAppendingPathComponent:name];
+    struct stat st;
+    return lstat([full fileSystemRepresentation], &st) == 0;
+}
+
+static BOOL path_is_hidden_on_macos(NSString *dirPath, NSString *name) {
+    if ([name hasPrefix:@"."]) return YES;
+    NSString *full = [dirPath stringByAppendingPathComponent:name];
+    struct stat st;
+    if (lstat([full fileSystemRepresentation], &st) == 0) {
+        if ((st.st_flags & UF_HIDDEN) != 0) return YES;
+    }
+    return NO;
+}
+
+// Drives an attached macOS NSOpenPanel / NSSavePanel AXSheet purely through AXUIElement calls
+// with ZERO foregrounding, ZERO cursor movement, and ZERO focus stealing.
+uint64_t bgcua_sys_ax_file_dialog(
+    uint32_t wid, int32_t pid,
+    const uint8_t *title_ptr, size_t title_len,
+    const uint8_t *path_ptr, size_t path_len,
+    int32_t confirm,
+    const uint8_t *confirm_btn_ptr, size_t confirm_btn_len,
+    int64_t timeout_ms
+) {
+    @autoreleasepool {
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+        NSString *winTitle = nsstr_from_slice(title_ptr, title_len);
+        NSString *rawPath = nsstr_from_slice(path_ptr, path_len);
+        NSString *wantBtn = nsstr_from_slice(confirm_btn_ptr, confirm_btn_len);
+        if (timeout_ms <= 0) timeout_ms = 5000;
+
+        if (rawPath.length == 0) {
+            return buf_store_json(@{ @"ok": @NO, @"error": @"path is required for op=file_dialog" });
+        }
+        NSString *expanded = [rawPath stringByExpandingTildeInPath];
+        while (expanded.length > 1 && [expanded hasSuffix:@"/"]) {
+            expanded = [expanded substringToIndex:expanded.length - 1];
+        }
+        struct stat targetSt;
+        if (stat([expanded fileSystemRepresentation], &targetSt) != 0) {
+            return buf_store_json(@{
+                @"ok": @NO,
+                @"error": [NSString stringWithFormat:@"Target path does not exist: %@", expanded],
+            });
+        }
+
+        AXUIElementRef axWin = ax_find_window(wid, pid, winTitle);
+        if (!axWin) {
+            return buf_store_json(@{ @"ok": @NO, @"error": @"Window not found for file_dialog" });
+        }
+
+        // Wait for attached AXSheet to appear
+        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + ((double)timeout_ms / 1000.0);
+        AXUIElementRef sheet = NULL;
+        while (CFAbsoluteTimeGetCurrent() < deadline) {
+            sheet = ax_find_sheet(axWin);
+            if (sheet) break;
+            usleep(25000);
+        }
+        if (!sheet) {
+            CFRelease(axWin);
+            return buf_store_json(@{ @"ok": @NO, @"error": @"No open/save file dialog sheet attached to window" });
+        }
+
+        AXUIElementRef sidebar = ax_sheet_find_control(sheet, @"AXOutline", @"", @"sidebar", @"", 0);
+        AXUIElementRef listView = ax_sheet_find_control(sheet, @"AXOutline", @"ListView", @"", @"", 0);
+        if (!listView) {
+            listView = ax_sheet_find_control(sheet, @"AXOutline", @"", @"list view", @"", 0);
+        }
+        AXUIElementRef wherePopup = ax_sheet_find_control(sheet, @"AXPopUpButton", @"where popup", @"", @"", 0);
+        if (!sidebar || !listView) {
+            if (sidebar) CFRelease(sidebar);
+            if (listView) CFRelease(listView);
+            if (wherePopup) CFRelease(wherePopup);
+            CFRelease(sheet);
+            CFRelease(axWin);
+            return buf_store_json(@{ @"ok": @NO, @"error": @"Could not locate NSOpenPanel sidebar or ListView in AXSheet" });
+        }
+
+        // Choose deepest matching sidebar root
+        NSString *home = NSHomeDirectory();
+        NSString *userName = NSUserName();
+        NSString *rootVol = [[NSFileManager defaultManager] displayNameAtPath:@"/"] ?: @"Macintosh HD";
+        NSArray<NSDictionary<NSString *, NSString *> *> *roots = @[
+            @{ @"dir": [home stringByAppendingPathComponent:@"Desktop"], @"label": @"Desktop" },
+            @{ @"dir": [home stringByAppendingPathComponent:@"Documents"], @"label": @"Documents" },
+            @{ @"dir": [home stringByAppendingPathComponent:@"Downloads"], @"label": @"Downloads" },
+            @{ @"dir": @"/Applications", @"label": @"Applications" },
+            @{ @"dir": home, @"label": userName },
+            @{ @"dir": @"/", @"label": rootVol },
+        ];
+
+        NSString *chosenDir = nil;
+        NSString *chosenLabel = nil;
+        for (NSDictionary<NSString *, NSString *> *cand in roots) {
+            NSString *dir = cand[@"dir"];
+            BOOL matches = [expanded isEqualToString:dir] ||
+                ([dir isEqualToString:@"/"] && [expanded hasPrefix:@"/"]) ||
+                [expanded hasPrefix:[dir stringByAppendingString:@"/"]];
+            if (!matches) continue;
+            NSArray *sbRows = ax_copy_outline_rows(sidebar);
+            for (id obj in sbRows) {
+                AXUIElementRef r = (__bridge AXUIElementRef)obj;
+                NSString *lbl = ax_outline_row_label(r);
+                if ([lbl isEqualToString:cand[@"label"]]) {
+                    (void)AXUIElementSetAttributeValue(r, kAXSelectedAttribute, kCFBooleanTrue);
+                    chosenDir = dir;
+                    chosenLabel = lbl;
+                    break;
+                }
+            }
+            if (chosenDir) break;
+        }
+
+        if (!chosenDir) {
+            CFRelease(sidebar);
+            CFRelease(listView);
+            if (wherePopup) CFRelease(wherePopup);
+            CFRelease(sheet);
+            CFRelease(axWin);
+            return buf_store_json(@{ @"ok": @NO, @"error": @"Could not match any sidebar root in NSOpenPanel" });
+        }
+
+        // Wait for Where: popup to settle on the chosen sidebar root
+        CFAbsoluteTime rootDeadline = CFAbsoluteTimeGetCurrent() + 0.8;
+        while (CFAbsoluteTimeGetCurrent() < rootDeadline) {
+            if (wherePopup) {
+                NSString *wv = ax_copy_string(wherePopup, kAXValueAttribute);
+                if (wv && [wv isEqualToString:chosenLabel]) break;
+            }
+            usleep(25000);
+        }
+        usleep(80000);
+
+        // Compute relative path components from chosenDir to expanded
+        NSString *rel = @"";
+        if ([expanded isEqualToString:chosenDir]) {
+            rel = @"";
+        } else if ([chosenDir isEqualToString:@"/"]) {
+            rel = [expanded substringFromIndex:1];
+        } else {
+            rel = [expanded substringFromIndex:chosenDir.length + 1];
+        }
+        NSMutableArray<NSString *> *components = [NSMutableArray array];
+        if (rel.length > 0) {
+            for (NSString *c in [rel componentsSeparatedByString:@"/"]) {
+                if (c.length > 0) [components addObject:c];
+            }
+        }
+
+        NSString *curDiskDir = chosenDir;
+        NSInteger parentIdx = -1;
+        NSInteger parentLevel = -1;
+        NSString *selectedLeaf = chosenLabel;
+
+        for (NSUInteger ci = 0; ci < components.count; ci++) {
+            NSString *comp = components[ci];
+            BOOL isLast = (ci + 1 == components.count);
+            NSInteger hitIdx = -1;
+            NSInteger hitLevel = 0;
+            AXUIElementRef hitRow = NULL;
+
+            for (int pass = 0; pass < 2 && hitIdx < 0; pass++) {
+                NSArray *rows = ax_copy_outline_rows(listView);
+                NSInteger start = (parentIdx >= 0) ? (parentIdx + 1) : 0;
+                NSMutableArray *groupHeadersToDisclose = [NSMutableArray array];
+
+                for (NSInteger i = start; i < (NSInteger)rows.count; i++) {
+                    AXUIElementRef row = (__bridge AXUIElementRef)rows[(NSUInteger)i];
+                    NSInteger lvl = ax_row_disclosure_level(row);
+                    if (parentIdx >= 0 && lvl <= parentLevel) break;
+                    NSString *lbl = ax_outline_row_label(row);
+                    if ([lbl isEqualToString:comp]) {
+                        hitIdx = i;
+                        hitLevel = lvl;
+                        CFRetain(row);
+                        hitRow = row;
+                        break;
+                    }
+                    // Detect Finder group-by headers (e.g. "Previous 7 Days", "August"):
+                    // not a real entry on disk in curDiskDir, and currently undisclosed.
+                    if (pass == 0 && lvl == (parentLevel < 0 ? 0 : parentLevel + 1)) {
+                        if (lbl.length > 0 && !path_component_exists_on_disk(curDiskDir, lbl)) {
+                            NSNumber *disc = ax_copy_bool(row, kAXDisclosingAttribute);
+                            if (disc != nil && ![disc boolValue]) {
+                                [groupHeadersToDisclose addObject:(__bridge id)row];
+                            }
+                        }
+                    }
+                }
+                if (hitIdx < 0 && pass == 0 && groupHeadersToDisclose.count > 0) {
+                    for (id gObj in groupHeadersToDisclose) {
+                        (void)AXUIElementSetAttributeValue((__bridge AXUIElementRef)gObj, kAXDisclosingAttribute, kCFBooleanTrue);
+                    }
+                    usleep(140000);
+                } else {
+                    break;
+                }
+            }
+
+            if (hitIdx < 0 || !hitRow) {
+                BOOL hidden = path_is_hidden_on_macos(curDiskDir, comp);
+                NSString *errMsg = hidden
+                    ? [NSString stringWithFormat:@"Path component '%@' is hidden in macOS NSOpenPanel (AppleShowAllFiles=false); background AX cannot traverse hidden folders without foregrounding. Use a visible path or enable AppleShowAllFiles.", comp]
+                    : [NSString stringWithFormat:@"Path component '%@' not found in NSOpenPanel under '%@'", comp, curDiskDir];
+                CFRelease(sidebar);
+                CFRelease(listView);
+                if (wherePopup) CFRelease(wherePopup);
+                CFRelease(sheet);
+                CFRelease(axWin);
+                return buf_store_json(@{
+                    @"ok": @NO,
+                    @"hiddenComponent": @(hidden),
+                    @"error": errMsg,
+                });
+            }
+
+            if (isLast) {
+                (void)AXUIElementSetAttributeValue(hitRow, kAXSelectedAttribute, kCFBooleanTrue);
+                selectedLeaf = comp;
+                CFRelease(hitRow);
+            } else {
+                NSArray *beforeRows = ax_copy_outline_rows(listView);
+                NSUInteger beforeCount = beforeRows.count;
+                NSNumber *alreadyDisc = ax_copy_bool(hitRow, kAXDisclosingAttribute);
+                if (!alreadyDisc || ![alreadyDisc boolValue]) {
+                    (void)AXUIElementSetAttributeValue(hitRow, kAXDisclosingAttribute, kCFBooleanTrue);
+                    CFAbsoluteTime expDeadline = CFAbsoluteTimeGetCurrent() + 0.6;
+                    while (CFAbsoluteTimeGetCurrent() < expDeadline) {
+                        NSArray *curRows = ax_copy_outline_rows(listView);
+                        if (curRows.count > beforeCount) break;
+                        if (hitIdx + 1 < (NSInteger)curRows.count) {
+                            NSInteger nextLvl = ax_row_disclosure_level((__bridge AXUIElementRef)curRows[(NSUInteger)(hitIdx + 1)]);
+                            if (nextLvl > hitLevel) break;
+                        }
+                        usleep(20000);
+                    }
+                }
+                CFRelease(hitRow);
+                curDiskDir = [curDiskDir stringByAppendingPathComponent:comp];
+                parentIdx = hitIdx;
+                parentLevel = hitLevel;
+            }
+        }
+
+        NSString *confirmedLabel = @"";
+        if (confirm) {
+            usleep(60000);
+            AXUIElementRef okBtn = NULL;
+            if (wantBtn.length > 0) {
+                okBtn = ax_sheet_find_control(sheet, @"AXButton", @"", @"", wantBtn, 0);
+            }
+            if (!okBtn) {
+                CFTypeRef defRef = NULL;
+                if (AXUIElementCopyAttributeValue(sheet, kAXDefaultButtonAttribute, &defRef) == kAXErrorSuccess && defRef) {
+                    okBtn = (AXUIElementRef)defRef;
+                }
+            }
+            if (!okBtn) {
+                okBtn = ax_sheet_find_control(sheet, @"AXButton", @"OKButton", @"", @"", 0);
+            }
+            if (!okBtn) {
+                CFRelease(sidebar);
+                CFRelease(listView);
+                if (wherePopup) CFRelease(wherePopup);
+                CFRelease(sheet);
+                CFRelease(axWin);
+                return buf_store_json(@{ @"ok": @NO, @"error": @"Selected target in NSOpenPanel, but could not find confirm/OKButton" });
+            }
+            confirmedLabel = ax_copy_string(okBtn, kAXTitleAttribute) ?: @"Select";
+            AXError perr = AXUIElementPerformAction(okBtn, kAXPressAction);
+            CFRelease(okBtn);
+            if (perr != kAXErrorSuccess) {
+                CFRelease(sidebar);
+                CFRelease(listView);
+                if (wherePopup) CFRelease(wherePopup);
+                CFRelease(sheet);
+                CFRelease(axWin);
+                return buf_store_json(@{
+                    @"ok": @NO,
+                    @"error": [NSString stringWithFormat:@"AXPress on confirm button '%@' failed (code %d)", confirmedLabel, (int)perr],
+                });
+            }
+            // Wait briefly for sheet to dismiss
+            CFAbsoluteTime dismissDeadline = CFAbsoluteTimeGetCurrent() + 1.0;
+            while (CFAbsoluteTimeGetCurrent() < dismissDeadline) {
+                AXUIElementRef still = ax_find_sheet(axWin);
+                if (!still) break;
+                CFRelease(still);
+                usleep(25000);
+            }
+        }
+
+        CFRelease(sidebar);
+        CFRelease(listView);
+        if (wherePopup) CFRelease(wherePopup);
+        CFRelease(sheet);
+        CFRelease(axWin);
+
+        double elapsed = round((CFAbsoluteTimeGetCurrent() - t0) * 10000.0) / 10.0;
+        return buf_store_json(@{
+            @"ok": @YES,
+            @"method": @"ax:file_dialog",
+            @"path": expanded,
+            @"selected": selectedLeaf,
+            @"confirmed": @(confirm != 0),
+            @"confirmButton": confirmedLabel,
+            @"elapsedMs": @(elapsed),
         });
     }
 }
