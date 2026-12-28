@@ -267,6 +267,24 @@ function pageDomOp(op, cfg) {
 
   const setNativeValue = (el, val) => {
     const tag = (el.tagName || "").toLowerCase();
+    if (tag === "select") {
+      const want = String(val ?? "").trim();
+      const wantLow = want.toLowerCase();
+      const opts = Array.from(el.options || []);
+      let idx = opts.findIndex((o) => String(o.value ?? "") === want);
+      if (idx < 0) idx = opts.findIndex((o) => String(o.value ?? "").toLowerCase() === wantLow);
+      if (idx < 0) idx = opts.findIndex((o) => String(o.text ?? "").trim().toLowerCase() === wantLow);
+      if (idx < 0 && wantLow) idx = opts.findIndex((o) => String(o.text ?? "").trim().toLowerCase().includes(wantLow));
+      if (idx >= 0) {
+        const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+        if (desc && typeof desc.set === "function") desc.set.call(el, opts[idx].value);
+        else el.value = opts[idx].value;
+        el.selectedIndex = idx;
+        el.dispatchEvent(new Event("input", { bubbles: true, cancelable: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      return;
+    }
     if (tag === "input" || tag === "textarea") {
       const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const desc = Object.getOwnPropertyDescriptor(proto, "value");
@@ -284,7 +302,17 @@ function pageDomOp(op, cfg) {
     const exp = typeof expected === "string" ? expected : String(expected ?? "");
     const tag = (el && el.tagName ? el.tagName : "").toLowerCase();
     let act = null;
-    if (tag === "input" || tag === "textarea" || tag === "select") act = String(el.value ?? "");
+    if (tag === "select") {
+      const selOpt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+      const selText = selOpt ? String(selOpt.text ?? "").trim() : "";
+      const selVal = String(el.value ?? "");
+      const expLow = exp.trim().toLowerCase();
+      if (selVal === exp || selVal.toLowerCase() === expLow || selText.toLowerCase() === expLow) {
+        return { verified: true, mode: "exact", expectedLen: exp.length, actualLen: selText.length || selVal.length };
+      }
+      return { verified: false, mode: "mismatch", expectedLen: exp.length, actualLen: selText.length || selVal.length };
+    }
+    if (tag === "input" || tag === "textarea") act = String(el.value ?? "");
     else if (el && el.isContentEditable) act = String(el.textContent ?? "");
     if (act === null) {
       return { verified: false, mode: "unavailable", expectedLen: exp.length, actualLen: 0 };
@@ -405,6 +433,10 @@ function pageDomOp(op, cfg) {
   }
 
   if (op === "find_live" || op === "click_live" || op === "fill_live") {
+    const fillableRoles = new Set([
+      "AXTextField", "AXSecureTextField", "AXTextArea", "AXSearchField",
+      "AXComboBox", "AXPopUpButton",
+    ]);
     const roleLow = (cfg.role || "").toLowerCase();
     const textLow = (cfg.text || "").toLowerCase();
     const exactLow = (cfg.exactText || "").toLowerCase();
@@ -416,6 +448,7 @@ function pageDomOp(op, cfg) {
     for (const el of all) {
       const role = mapRole(el);
       if (!role) continue;
+      if (op === "fill_live" && !roleLow && !fillableRoles.has(role) && !el.isContentEditable) continue;
       const roleInteractive = interactiveRoles.has(role);
       const isRow = role === "AXRow" || role === "AXOutlineRow";
       const isLeafText = role === "AXStaticText" && el.children.length === 0 && (el.textContent || "").trim().length > 0;
@@ -491,8 +524,9 @@ function pageDomOp(op, cfg) {
         };
         if (title) info.title = title;
         if (desc) info.desc = desc;
+        const postVal = valueFor(el, role, title, desc);
         if (cfg.secretB64 !== undefined) info.value = "[REDACTED]";
-        else if (val !== null) info.value = val;
+        else if (postVal !== null) info.value = postVal;
         const res = { vx: cx, vy: cy, info };
         if (verification) res.verification = verification;
         return res;
@@ -597,6 +631,9 @@ async function handleRequest(msg) {
     let value = null;
     if (cmd === "ping") {
       value = { extensionId: chrome.runtime.id, version: chrome.runtime.getManifest().version };
+    } else if (cmd === "reload") {
+      setTimeout(() => { try { chrome.runtime.reload(); } catch (_) {} }, 50);
+      value = true;
     } else if (cmd === "make_window") {
       const made = await chrome.windows.create({
         url: msg.url,
