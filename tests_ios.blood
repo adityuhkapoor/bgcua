@@ -74,3 +74,17 @@ test "rsd xpc handshake encode and decode roundtrip" {
     assert j.contains("\"SensitivePropertiesVisible\":true")
     assert j.contains("\"RemoteXPCVersionFlags\":72057594037927942")
 }
+
+test "springboard widget removal strips only matching widgets and keeps apps intact" {
+    let xml = "<array><array><dict><key>bundleIdentifier</key><string>com.example.widget.ext</string><key>containerBundleIdentifier</key><string>com.example.widget</string><key>elementType</key><string>widget</string></dict><dict><key>bundleIdentifier</key><string>com.example.widget</string><key>displayName</key><string>Example App</string></dict><dict><key>bundleIdentifier</key><string>com.keep.widget.ext</string><key>containerBundleIdentifier</key><string>com.keep.widget</string><key>elementType</key><string>widget</string></dict></array></array>"
+    let (filtered, count) = bgcua.rsd.remove_widget_from_plist(xml, "com.example.widget.ext")
+    assert count == 1u32
+    assert !filtered.contains("com.example.widget.ext")
+    assert filtered.contains("Example App")
+    assert filtered.contains("com.keep.widget.ext")
+}
+
+test "ios parse_endpoint handles unbracketed ipv6 with port" {
+    assert bgcua.ios.parse_endpoint("fd00:1234::1:56029") is .Some(e) && e.host == "fd00:1234::1" && e.port == 56029u16
+    assert bgcua.ios.parse_endpoint("fd00:1234::1") is .Some(f) && f.host == "fd00:1234::1" && f.port == 8100u16
+}

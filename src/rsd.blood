@@ -852,7 +852,7 @@ priv fn plist_send(fd: std.os.Fd, xml_body: str)
     send_all(fd, pkt.view_of())?
 }
 
-priv fn plist_recv_buf(fd: std.os.Fd, mut rx: std.bytes.Bytes, off: u64) -> (str, u64)
+priv fn plist_recv_bytes_buf(fd: std.os.Fd, mut rx: std.bytes.Bytes, off: u64) -> (Vec<u8>, u64)
     needs { std.sys.Net }
     fails { RsdFailure }
 {
@@ -864,8 +864,96 @@ priv fn plist_recv_buf(fd: std.os.Fd, mut rx: std.bytes.Bytes, off: u64) -> (str
         fail RsdFailure { message: "Plist response too large: $rlen bytes" }
     }
     let _ = recv_exact(fd, mut rx, cur, rlen)?
-    let body = slice_str(rx.view_of(), cur, cur + rlen)
-    (body, cur + rlen)
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    let rv = rx.view_of()
+    while i < rlen {
+        out.push(rv[cur + i])
+        i = i + 1u64
+    }
+    (out, cur + rlen)
+}
+
+priv fn plist_bytes_to_xml(raw: Vec<u8>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { RsdFailure }
+{
+    let v = raw.view_of()
+    let is_bplist = v.len() >= 6u64
+        && v[0u64] == 98u8 && v[1u64] == 112u8 && v[2u64] == 108u8
+        && v[3u64] == 105u8 && v[4u64] == 115u8 && v[5u64] == 116u8
+    if !is_bplist {
+        return slice_str(v, 0u64, v.len())
+    }
+    let pid = std.sys.Process.pid()
+    let ts = std.sys.Clock.now()
+    let bin_path = "/tmp/bgcua_bplist_${pid}_${ts}.plist"
+    let xml_path = "/tmp/bgcua_xmlplist_${pid}_${ts}.plist"
+    try { std.sys.Fs.write(bin_path, raw)? } catch {
+        std.sys.IoError { .. } => { fail RsdFailure { message: "Failed writing bplist temp file" } }
+    }
+    let _ = run_capture("/usr/bin/plutil", ["-convert", "xml1", "-o", xml_path.clone(), bin_path.clone()], 5000u64)?
+    let xml_res: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(xml_path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+    }
+    let _ = try { std.sys.Fs.remove(bin_path)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove(xml_path)?; true } catch { std.sys.IoError { .. } => false }
+    let .Some(xml) = xml_res else {
+        fail RsdFailure { message: "plutil failed converting binary plist to xml1" }
+    }
+    xml
+}
+
+priv fn plist_recv_buf(fd: std.os.Fd, mut rx: std.bytes.Bytes, off: u64) -> (str, u64)
+    needs { std.sys.Net }
+    fails { RsdFailure }
+{
+    let (raw, next_off) = plist_recv_bytes_buf(fd, mut rx, off)?
+    (slice_str(raw.view_of(), 0u64, raw.len()), next_off)
+}
+
+pub fn plist_rsd_checkin_rpc_xml(host: str, port: u16, xml_body: str) -> str
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { RsdFailure }
+{
+    let ip = try {
+        std.sys.IpAddr.parse(host)?
+    } catch {
+        std.Malformed { .. } => { fail RsdFailure { message: "Invalid IP address: $host" } }
+    }
+    let addr = std.sys.SocketAddr.from_ip(ip, port)
+    let ts = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(ts))?
+    } catch {
+        std.sys.IoError { .. } => { fail RsdFailure { message: "Failed connecting to [$host]:$port" } }
+    }
+    let res = try {
+        let rx = std.bytes.Bytes.with_capacity(65536u64)
+        let off: u64 = 0u64
+        let checkin = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Label</key><string>bgcua-ios</string><key>ProtocolVersion</key><string>2</string><key>Request</key><string>RSDCheckin</string></dict></plist>"
+        plist_send(fd, checkin)?
+        let (ack1, off1) = plist_recv_buf(fd, mut rx, off)?
+        if !ack1.contains("RSDCheckin") {
+            fail RsdFailure { message: "Unexpected RSDCheckin reply: $ack1" }
+        }
+        let (ack2, off2) = plist_recv_buf(fd, mut rx, off1)?
+        if ack2.contains("<key>Error</key>") {
+            fail RsdFailure { message: "RSD StartService error: $ack2" }
+        }
+        plist_send(fd, xml_body)?
+        let (raw_reply, _) = plist_recv_bytes_buf(fd, mut rx, off2)?
+        plist_bytes_to_xml(raw_reply)?
+    } catch {
+        RsdFailure { message } => {
+            std.sys.Net.close_quiet(move fd)
+            fail RsdFailure { message }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    res
 }
 
 pub fn plist_rsd_checkin_rpc(host: str, port: u16, xml_body: str) -> str
@@ -934,4 +1022,302 @@ pub fn rsd_battery_plist(host: str, rsd_port: u16, local_uuid: str) -> str
     }
     let req = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Request</key><string>IORegistry</string><key>EntryClass</key><string>IOPMPowerSource</string></dict></plist>"
     plist_rsd_checkin_rpc(host, diag_port, req)?
+}
+
+// ============================================================================
+// Pure-Blood SpringBoardServices (getIconState / lossless widget removal)
+// ============================================================================
+
+priv fn resolve_rsd_service_port(host: str, rsd_port: u16, local_uuid: str, service_name: str) -> u16
+    needs { std.sys.Net, std.sys.Process }
+    fails { RsdFailure }
+{
+    let peer = rsd_handshake_json(host, rsd_port, local_uuid)?
+    let v = try { std.json.Value.parse(peer)? } catch {
+        std.json.Bad { .. } => { fail RsdFailure { message: "Invalid peer_info JSON" } }
+    }
+    let .Some(svcs) = v.get_view("Services") else {
+        fail RsdFailure { message: "No Services dictionary in RSD peer_info" }
+    }
+    let .Some(svc) = svcs.get_view(service_name) else {
+        fail RsdFailure { message: "Service not advertised by device: $service_name" }
+    }
+    let port_s = bgcua.types.jstr(svc, "Port") ?? ""
+    match parse_u64_dec(port_s) {
+        .Some(n) if n > 0u64 && n <= 65535u64 => n.to_u16(),
+        _ => match bgcua.types.ji64(svc, "Port") {
+            .Some(n) if n > 0i64 && n <= 65535i64 => n.to_u16(),
+            _ => { fail RsdFailure { message: "Service missing valid Port: $service_name" } }
+        }
+    }
+}
+
+priv fn plist_dict_has_kv(dict_xml: str, key: str, val: str) -> bool {
+    let b = sb(dict_xml)
+    let kpat = sb("<key>$key</key>")
+    let .Some(kidx) = find_bytes(b.view_of(), kpat.view_of(), 0u64) else { return false }
+    let p = kidx + kpat.len()
+    while p < b.len() && (b[p] == 32u8 || b[p] == 9u8 || b[p] == 10u8 || b[p] == 13u8) {
+        p = p + 1u64
+    }
+    let vpat = sb("<string>$val</string>")
+    if p + vpat.len() > b.len() { return false }
+    let i: u64 = 0u64
+    while i < vpat.len() {
+        if b[p + i] != vpat[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+// Losslessly strips `<dict>...</dict>` widget entries matching `target_bundle_id`
+// (by `bundleIdentifier` or `containerBundleIdentifier` where `elementType == "widget"`),
+// preserving every other byte of the SpringBoard XML plist verbatim.
+pub fn remove_widget_from_plist(xml: str, target_bundle_id: str) -> (str, u32) {
+    let b = sb(xml)
+    let open_tag = sb("<dict>")
+    let close_tag = sb("</dict>")
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let removed: u32 = 0u32
+    let pos: u64 = 0u64
+    while pos < b.len() {
+        let next_open = find_bytes(b.view_of(), open_tag.view_of(), pos)
+        let .Some(start) = next_open else {
+            out.push_bytes(b.view_of()[pos..b.len()])
+            break
+        }
+        // Copy text before `<dict>`
+        out.push_bytes(b.view_of()[pos..start])
+        // Find matching `</dict>` with nesting depth tracking
+        let depth: u32 = 1u32
+        let scan = start + open_tag.len()
+        let end_after: Option<u64> = .None
+        while scan < b.len() && depth > 0u32 {
+            let no = find_bytes(b.view_of(), open_tag.view_of(), scan)
+            let nc = find_bytes(b.view_of(), close_tag.view_of(), scan)
+            match (no, nc) {
+                (.Some(oi), .Some(ci)) if oi < ci => {
+                    depth = depth + 1u32
+                    scan = oi + open_tag.len()
+                }
+                (_, .Some(ci)) => {
+                    depth = depth - 1u32
+                    scan = ci + close_tag.len()
+                    if depth == 0u32 {
+                        end_after = .Some(scan)
+                    }
+                }
+                _ => { break }
+            }
+        }
+        let .Some(d_end) = end_after else {
+            // Unbalanced fallback: copy remaining verbatim
+            out.push_bytes(b.view_of()[start..b.len()])
+            break
+        }
+        let block = slice_str(b.view_of(), start, d_end)
+        let is_target_widget = plist_dict_has_kv(block, "elementType", "widget")
+            && (plist_dict_has_kv(block, "bundleIdentifier", target_bundle_id)
+                || plist_dict_has_kv(block, "containerBundleIdentifier", target_bundle_id))
+        if is_target_widget {
+            removed = removed + 1u32
+            // Trim trailing newline/tabs right after removed block for clean XML
+            let after = d_end
+            if after < b.len() && b[after] == 10u8 { after = after + 1u64 }
+            pos = after
+        } else {
+            // Only drop non-target top-level widget dicts? No: recurse if it contains nested `<dict>`
+            // (e.g. a folder or widget stack) by copying outer `<dict>` wrapper when nested.
+            let has_nested = find_bytes(b.view_of(), open_tag.view_of(), start + open_tag.len()) is .Some(ni) && ni < (d_end - close_tag.len())
+            if has_nested {
+                let inner = slice_str(b.view_of(), start + open_tag.len(), d_end - close_tag.len())
+                let (filtered_inner, sub_rem) = remove_widget_from_plist(inner, target_bundle_id)
+                removed = removed + sub_rem
+                out.push_str("<dict>")
+                out.push_str(filtered_inner)
+                out.push_str("</dict>")
+            } else {
+                out.push_bytes(b.view_of()[start..d_end])
+            }
+            pos = d_end
+        }
+    }
+    let text = try { out.to_str()? } catch { std.Malformed { .. } => xml.clone() }
+    (text, removed)
+}
+
+pub fn extract_plist_root_array(xml: str) -> Option<str> {
+    let b = sb(xml)
+    let start_tag = sb("<array>")
+    let end_tag = sb("</array>")
+    let .Some(s) = find_bytes(b.view_of(), start_tag.view_of(), 0u64) else { return .None }
+    let e_last: Option<u64> = .None
+    let cur = s
+    while cur < b.len() {
+        match find_bytes(b.view_of(), end_tag.view_of(), cur) {
+            .Some(idx) => {
+                e_last = .Some(idx + end_tag.len())
+                cur = idx + end_tag.len()
+            }
+            .None => { break }
+        }
+    }
+    let .Some(e) = e_last else { return .None }
+    .Some(slice_str(b.view_of(), s, e))
+}
+
+pub fn rsd_springboard_get_plist(host: str, rsd_port: u16, local_uuid: str) -> str
+    needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { RsdFailure }
+{
+    let sb_port = resolve_rsd_service_port(host, rsd_port, local_uuid, "com.apple.springboardservices.shim.remote")?
+    let req = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>command</key><string>getIconState</string><key>formatVersion</key><string>2</string></dict></plist>"
+    plist_rsd_checkin_rpc_xml(host, sb_port, req)?
+}
+
+pub fn rsd_springboard_remove_widget(
+    host: str,
+    rsd_port: u16,
+    local_uuid: str,
+    widget_bundle_id: str,
+) -> str
+    needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { RsdFailure }
+{
+    let sb_port = resolve_rsd_service_port(host, rsd_port, local_uuid, "com.apple.springboardservices.shim.remote")?
+    let get_req = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>command</key><string>getIconState</string><key>formatVersion</key><string>2</string></dict></plist>"
+    let raw_plist = plist_rsd_checkin_rpc_xml(host, sb_port, get_req)?
+    let .Some(root_arr) = extract_plist_root_array(raw_plist) else {
+        fail RsdFailure { message: "SpringBoard getIconState did not return root <array>" }
+    }
+    let pid = std.sys.Process.pid()
+    let ts = std.sys.Clock.now()
+    let backup_path = "/tmp/bgcua_sb_backup_${pid}_${ts}.plist"
+    try {
+        std.sys.Fs.write(backup_path, sb(raw_plist))?
+    } catch {
+        std.sys.IoError { .. } => { fail RsdFailure { message: "Failed writing backup plist to $backup_path" } }
+    }
+    let (filtered_arr, removed) = remove_widget_from_plist(root_arr, widget_bundle_id)
+    if removed == 0u32 {
+        return "{\"ok\":true,\"widgetBundleId\":${std.json.encode(widget_bundle_id)},\"removedCount\":0,\"backupPath\":${std.json.encode(backup_path)},\"applied\":false}"
+    }
+    let set_req = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>command</key><string>setIconState</string><key>iconState</key>$filtered_arr</dict></plist>"
+    let ip = try { std.sys.IpAddr.parse(host)? } catch {
+        std.Malformed { .. } => { fail RsdFailure { message: "Invalid IP address: $host" } }
+    }
+    let addr = std.sys.SocketAddr.from_ip(ip, sb_port)
+    let conn_ts = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    let fd = try { std.sys.Net.connect(addr, .Some(conn_ts))? } catch {
+        std.sys.IoError { .. } => { fail RsdFailure { message: "Failed connecting to SpringBoardServices" } }
+    }
+    let _ = try {
+        let rx = std.bytes.Bytes.with_capacity(65536u64)
+        let checkin = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Label</key><string>bgcua-ios</string><key>ProtocolVersion</key><string>2</string><key>Request</key><string>RSDCheckin</string></dict></plist>"
+        plist_send(fd, checkin)?
+        let (ack1, off1) = plist_recv_buf(fd, mut rx, 0u64)?
+        if !ack1.contains("RSDCheckin") {
+            fail RsdFailure { message: "Unexpected RSDCheckin reply for setIconState" }
+        }
+        let (ack2, _) = plist_recv_buf(fd, mut rx, off1)?
+        if ack2.contains("<key>Error</key>") {
+            fail RsdFailure { message: "RSD StartService error for setIconState" }
+        }
+        plist_send(fd, set_req)?
+        true
+    } catch {
+        RsdFailure { message } => {
+            std.sys.Net.close_quiet(move fd)
+            fail RsdFailure { message }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    "{\"ok\":true,\"widgetBundleId\":${std.json.encode(widget_bundle_id)},\"removedCount\":$removed,\"backupPath\":${std.json.encode(backup_path)},\"applied\":true}"
+}
+
+// ============================================================================
+// Pure-Blood live syslog_relay streamer (zero Python!)
+// ============================================================================
+
+pub fn rsd_syslog_stream(host: str, rsd_port: u16, local_uuid: str, seconds: u64)
+    needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { RsdFailure }
+{
+    let sl_port = resolve_rsd_service_port(host, rsd_port, local_uuid, "com.apple.syslog_relay.shim.remote")?
+    let ip = try { std.sys.IpAddr.parse(host)? } catch {
+        std.Malformed { .. } => { fail RsdFailure { message: "Invalid IP address: $host" } }
+    }
+    let addr = std.sys.SocketAddr.from_ip(ip, sl_port)
+    let conn_ts = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    let fd = try { std.sys.Net.connect(addr, .Some(conn_ts))? } catch {
+        std.sys.IoError { .. } => { fail RsdFailure { message: "Failed connecting to syslog_relay" } }
+    }
+    let _ = try {
+        let rx = std.bytes.Bytes.with_capacity(65536u64)
+        let checkin = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Label</key><string>bgcua-ios</string><key>ProtocolVersion</key><string>2</string><key>Request</key><string>RSDCheckin</string></dict></plist>"
+        plist_send(fd, checkin)?
+        let (ack1, off1) = plist_recv_buf(fd, mut rx, 0u64)?
+        if !ack1.contains("RSDCheckin") {
+            fail RsdFailure { message: "Unexpected RSDCheckin reply for syslog_relay" }
+        }
+        let (ack2, off2) = plist_recv_buf(fd, mut rx, off1)?
+        if ack2.contains("<key>Error</key>") {
+            fail RsdFailure { message: "RSD StartService error for syslog_relay" }
+        }
+        let deadline_ns = std.sys.Clock.now() + (seconds * 1000000000u64)
+        let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+        let line_buf = std.bytes.Bytes.with_capacity(4096u64)
+        // Drain any leftover bytes already read past ack2
+        let tail_start = off2
+        let i = tail_start
+        while i < rx.len() {
+            let c = rx.view_of()[i]
+            if c == 0u8 {
+                if !line_buf.is_empty() {
+                    let lv = line_buf.view_of()
+                    if lv[lv.len() - 1u64] != 10u8 { line_buf.push_byte(10u8) }
+                    let _ = try { std.sys.Stdio.write_out(line_buf.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                    line_buf = std.bytes.Bytes.with_capacity(4096u64)
+                }
+            } else {
+                line_buf.push_byte(c)
+            }
+            i = i + 1u64
+        }
+        while std.sys.Clock.now() < deadline_ns {
+            let chunk = std.bytes.Bytes.with_capacity(65536u64)
+            let got = try {
+                std.sys.Net.recv_upto(fd, mut chunk, 65536u64)?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if got == 0u64 {
+                std.sys.Clock.sleep(std.time.millis(15i64)) // 15ms backoff on EAGAIN
+                continue
+            }
+            let cv = chunk.view_of()
+            let j: u64 = 0u64
+            while j < got {
+                let c = cv[j]
+                if c == 0u8 {
+                    if !line_buf.is_empty() {
+                        let lv = line_buf.view_of()
+                        if lv[lv.len() - 1u64] != 10u8 { line_buf.push_byte(10u8) }
+                        let _ = try { std.sys.Stdio.write_out(line_buf.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                        line_buf = std.bytes.Bytes.with_capacity(4096u64)
+                    }
+                } else {
+                    line_buf.push_byte(c)
+                }
+                j = j + 1u64
+            }
+        }
+        true
+    } catch {
+        RsdFailure { message } => {
+            std.sys.Net.close_quiet(move fd)
+            fail RsdFailure { message }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
 }

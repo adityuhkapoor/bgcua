@@ -200,7 +200,32 @@ pub fn parse_endpoint(raw: str) -> Option<Endpoint> {
         }
         i = i + 1u64
     }
-    if colons == 0u64 || colons > 1u64 {
+    if colons == 0u64 {
+        return .Some(Endpoint { host: s, port: 8100u16 })
+    }
+    if colons > 1u64 {
+        // Support unbracketed IPv6:port (e.g. fd00::1:56001) when the full string
+        // is not itself a valid IPv6 literal but the prefix before `:port` is.
+        let direct_v6: Option<std.sys.IpAddr> = try {
+            Option.Some(std.sys.IpAddr.parse(s)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        if direct_v6 is .Some(_) {
+            return .Some(Endpoint { host: s, port: 8100u16 })
+        }
+        let cand_host = slice_to_str(bs.view_of(), 0u64, last_colon)
+        let cand_port = slice_to_str(bs.view_of(), last_colon + 1u64, bs.len())
+        let host_ok: Option<std.sys.IpAddr> = try {
+            Option.Some(std.sys.IpAddr.parse(cand_host)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        if host_ok is .Some(_) {
+            if parse_u16_port(cand_port) is .Some(p) {
+                return .Some(Endpoint { host: cand_host, port: p })
+            }
+        }
         return .Some(Endpoint { host: s, port: 8100u16 })
     }
     let host = slice_to_str(bs.view_of(), 0u64, last_colon)
@@ -1085,7 +1110,7 @@ pub fn run_ios_cli(args: Vec<str>) -> u8
             out_line("{\"ok\":true,\"host\":${std.json.encode(ep.host)},\"port\":${ep.port},\"localUuid\":${std.json.encode(ep.local_uuid)}}")
             0u8
         }
-        "rsd-handshake" | "rsd-services" | "rsd-battery" => {
+        "rsd-handshake" | "rsd-services" | "rsd-battery" | "rsd-springboard-get" => {
             let target = cli_arg(args, 1u64)
             let (host, port, local_uuid) = if target.is_empty() {
                 let ep = try { bgcua.rsd.discover_rsd_endpoint()? } catch {
@@ -1102,6 +1127,12 @@ pub fn run_ios_cli(args: Vec<str>) -> u8
                 }
                 out_line(plist)
                 0u8
+            } else if sub == "rsd-springboard-get" {
+                let plist = try { bgcua.rsd.rsd_springboard_get_plist(host, port, local_uuid)? } catch {
+                    bgcua.rsd.RsdFailure { message } => { return fail_line(message) }
+                }
+                out_line(plist)
+                0u8
             } else {
                 let peer = try { bgcua.rsd.rsd_handshake_json(host, port, local_uuid)? } catch {
                     bgcua.rsd.RsdFailure { message } => { return fail_line(message) }
@@ -1113,6 +1144,42 @@ pub fn run_ios_cli(args: Vec<str>) -> u8
                 }
                 0u8
             }
+        }
+        "rsd-springboard-remove-widget" => {
+            let widget_id = cli_arg(args, 1u64)
+            if widget_id.is_empty() { return fail_line("Usage: rsd-springboard-remove-widget <widgetBundleId> [[host]:port]") }
+            let target = cli_arg(args, 2u64)
+            let (host, port, local_uuid) = if target.is_empty() {
+                let ep = try { bgcua.rsd.discover_rsd_endpoint()? } catch {
+                    bgcua.rsd.RsdFailure { message } => { return fail_line(message) }
+                }
+                (ep.host, ep.port, ep.local_uuid)
+            } else {
+                let .Some(ep) = parse_endpoint(target) else { return fail_line("Invalid RSD endpoint: $target") }
+                (ep.host, ep.port, "")
+            }
+            let res = try { bgcua.rsd.rsd_springboard_remove_widget(host, port, local_uuid, widget_id)? } catch {
+                bgcua.rsd.RsdFailure { message } => { return fail_line(message) }
+            }
+            out_line(res)
+            0u8
+        }
+        "rsd-syslog" => {
+            let secs = parse_u64_dec(cli_arg(args, 1u64)) ?? 3u64
+            let target = cli_arg(args, 2u64)
+            let (host, port, local_uuid) = if target.is_empty() {
+                let ep = try { bgcua.rsd.discover_rsd_endpoint()? } catch {
+                    bgcua.rsd.RsdFailure { message } => { return fail_line(message) }
+                }
+                (ep.host, ep.port, ep.local_uuid)
+            } else {
+                let .Some(ep) = parse_endpoint(target) else { return fail_line("Invalid RSD endpoint: $target") }
+                (ep.host, ep.port, "")
+            }
+            let _ = try { bgcua.rsd.rsd_syslog_stream(host, port, local_uuid, secs)?; true } catch {
+                bgcua.rsd.RsdFailure { message } => { return fail_line(message) }
+            }
+            0u8
         }
         _ => fail_line("Unknown ios subcommand: $sub"),
     }
