@@ -60,7 +60,59 @@ test "macos keycodes and modifiers" {
     assert bgcua.macos.key_code_for("Return") is .Some(c) && c == 36u16
     assert bgcua.macos.key_code_for("escape") is .Some(c) && c == 53u16
     assert bgcua.macos.key_code_for("a") is .Some(c) && c == 0u16
+    // Digits 0-9
+    assert bgcua.macos.key_code_for("0") is .Some(c) && c == 29u16
+    assert bgcua.macos.key_code_for("1") is .Some(c) && c == 18u16
+    assert bgcua.macos.key_code_for("2") is .Some(c) && c == 19u16
+    assert bgcua.macos.key_code_for("3") is .Some(c) && c == 20u16
+    assert bgcua.macos.key_code_for("4") is .Some(c) && c == 21u16
+    assert bgcua.macos.key_code_for("5") is .Some(c) && c == 23u16
+    assert bgcua.macos.key_code_for("6") is .Some(c) && c == 22u16
+    assert bgcua.macos.key_code_for("7") is .Some(c) && c == 26u16
+    assert bgcua.macos.key_code_for("8") is .Some(c) && c == 28u16
+    assert bgcua.macos.key_code_for("9") is .Some(c) && c == 25u16
+    // Punctuation & forward delete
+    assert bgcua.macos.key_code_for("-") is .Some(c) && c == 27u16
+    assert bgcua.macos.key_code_for("=") is .Some(c) && c == 24u16
+    assert bgcua.macos.key_code_for("[") is .Some(c) && c == 33u16
+    assert bgcua.macos.key_code_for("]") is .Some(c) && c == 30u16
+    assert bgcua.macos.key_code_for("\\") is .Some(c) && c == 42u16
+    assert bgcua.macos.key_code_for(";") is .Some(c) && c == 41u16
+    assert bgcua.macos.key_code_for("'") is .Some(c) && c == 39u16
+    assert bgcua.macos.key_code_for(",") is .Some(c) && c == 43u16
+    assert bgcua.macos.key_code_for(".") is .Some(c) && c == 47u16
+    assert bgcua.macos.key_code_for("/") is .Some(c) && c == 44u16
+    assert bgcua.macos.key_code_for("`") is .Some(c) && c == 50u16
+    assert bgcua.macos.key_code_for("forwarddelete") is .Some(c) && c == 117u16
+    // Function keys F1-F12
+    assert bgcua.macos.key_code_for("F1") is .Some(c) && c == 122u16
+    assert bgcua.macos.key_code_for("f2") is .Some(c) && c == 120u16
+    assert bgcua.macos.key_code_for("f3") is .Some(c) && c == 99u16
+    assert bgcua.macos.key_code_for("f4") is .Some(c) && c == 118u16
+    assert bgcua.macos.key_code_for("f5") is .Some(c) && c == 96u16
+    assert bgcua.macos.key_code_for("f6") is .Some(c) && c == 97u16
+    assert bgcua.macos.key_code_for("f7") is .Some(c) && c == 98u16
+    assert bgcua.macos.key_code_for("f8") is .Some(c) && c == 100u16
+    assert bgcua.macos.key_code_for("f9") is .Some(c) && c == 101u16
+    assert bgcua.macos.key_code_for("f10") is .Some(c) && c == 109u16
+    assert bgcua.macos.key_code_for("f11") is .Some(c) && c == 103u16
+    assert bgcua.macos.key_code_for("f12") is .Some(c) && c == 111u16
     assert bgcua.macos.modifier_mask_for(["cmd", "shift"]) == (0x100000u64 | 0x20000u64)
+}
+
+test "menu request parsing and json encoding" {
+    let arr_val = std.json.Value.parse("{\"op\":\"menu\",\"path\":[\"View\",\"Home Screen\"]}")?
+    let req_arr = bgcua.types.parse_action_request(arr_val, .None)
+    assert req_arr is .Some(r) && r.op == "menu" && r.path.len() == 2u64 && r.path[0u64] == "View" && r.path[1u64] == "Home Screen"
+    let encoded = match req_arr {
+        .Some(r) => bgcua.types.encode_str_vec_json(r.path),
+        .None => "",
+    }
+    assert encoded == "[\"View\",\"Home Screen\"]"
+
+    let str_val = std.json.Value.parse("{\"op\":\"menu\",\"path\":\"View > App Switcher\"}")?
+    let req_str = bgcua.types.parse_action_request(str_val, .None)
+    assert req_str is .Some(r) && r.path.len() == 2u64 && r.path[0u64] == "View" && r.path[1u64] == "App Switcher"
 }
 
 test "browser url check, browser detection, and dock placement" {
@@ -198,6 +250,8 @@ test "mcp json-rpc initialize, ping, tools/list (12 tools), and unknown method" 
         let list_str = list ?? ""
         assert list_str.contains("bgcua_profiles")
         assert list_str.contains("bgcua_tabs")
+        assert list_str.contains("\"menu\"")
+        assert list_str.contains("\"path\"")
         assert !list_str.contains("BrowserMCP")
         let parsed = std.json.Value.parse(list_str)?
         let tools_len = match parsed.get_view("result") {
