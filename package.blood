@@ -11,6 +11,7 @@ Package {
                 "AppKit",
                 "CoreGraphics",
                 "ApplicationServices",
+                "Carbon",
                 "ScreenCaptureKit",
                 "ImageIO",
                 "UniformTypeIdentifiers",
