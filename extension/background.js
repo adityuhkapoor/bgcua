@@ -239,7 +239,9 @@ function pageDomOp(op, cfg) {
     const st = getComputedStyle(el);
     if (!st || st.display === "none" || st.visibility === "hidden") return false;
     const tag = (el.tagName || "").toLowerCase();
-    const isOverlayInput = tag === "input" && (el.type === "checkbox" || el.type === "radio");
+    const isOverlayInput =
+      (tag === "input" && (el.type === "checkbox" || el.type === "radio")) ||
+      tag === "select";
     if (!isOverlayInput && parseFloat(st.opacity) === 0) return false;
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
@@ -265,6 +267,29 @@ function pageDomOp(op, cfg) {
     return out;
   };
 
+  const syntheticFocus = (el) => {
+    if (!el || el.nodeType !== 1) return;
+    window.__bgcuaLastTarget = el;
+    try { el.dispatchEvent(new FocusEvent("focus", { bubbles: false, composed: true })); } catch (_) {}
+    try { el.dispatchEvent(new FocusEvent("focusin", { bubbles: true, composed: true })); } catch (_) {}
+  };
+
+  const syntheticBlur = (el) => {
+    if (!el || el.nodeType !== 1) return;
+    try { el.dispatchEvent(new FocusEvent("blur", { bubbles: false, composed: true })); } catch (_) {}
+    try { el.dispatchEvent(new FocusEvent("focusout", { bubbles: true, composed: true })); } catch (_) {}
+  };
+
+  const mayTriggerAutofillPopup = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = (el.tagName || "").toLowerCase();
+    if (tag === "input") {
+      const tp = (el.type || "text").toLowerCase();
+      return tp !== "checkbox" && tp !== "radio" && tp !== "button" && tp !== "submit" && tp !== "reset";
+    }
+    return tag === "textarea";
+  };
+
   const setNativeValue = (el, val) => {
     const tag = (el.tagName || "").toLowerCase();
     if (tag === "select") {
@@ -280,22 +305,126 @@ function pageDomOp(op, cfg) {
         if (desc && typeof desc.set === "function") desc.set.call(el, opts[idx].value);
         else el.value = opts[idx].value;
         el.selectedIndex = idx;
-        el.dispatchEvent(new Event("input", { bubbles: true, cancelable: true }));
-        el.dispatchEvent(new Event("change", { bubbles: true }));
+        el.dispatchEvent(new Event("input", { bubbles: true, cancelable: true, composed: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
       }
       return;
     }
     if (tag === "input" || tag === "textarea") {
+      const sVal = String(val ?? "");
       const proto = tag === "textarea" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const desc = Object.getOwnPropertyDescriptor(proto, "value");
-      if (desc && typeof desc.set === "function") desc.set.call(el, val);
-      else el.value = val;
-      el.dispatchEvent(new Event("input", { bubbles: true, cancelable: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
+      try {
+        el.dispatchEvent(new InputEvent("beforeinput", {
+          bubbles: true, cancelable: true, composed: true,
+          inputType: "insertReplacementText", data: sVal,
+        }));
+      } catch (_) {}
+      if (el._valueTracker && typeof el._valueTracker.setValue === "function") {
+        try { el._valueTracker.setValue(sVal ? "" : " "); } catch (_) {}
+      }
+      if (desc && typeof desc.set === "function") desc.set.call(el, sVal);
+      else el.value = sVal;
+      try {
+        el.dispatchEvent(new InputEvent("input", {
+          bubbles: true, cancelable: true, composed: true,
+          inputType: "insertText", data: sVal,
+        }));
+      } catch (_) {
+        el.dispatchEvent(new Event("input", { bubbles: true, cancelable: true, composed: true }));
+      }
+      const lastCh = sVal.length > 0 ? sVal[sVal.length - 1] : "Unidentified";
+      try {
+        el.dispatchEvent(new KeyboardEvent("keyup", {
+          bubbles: true, cancelable: true, composed: true, key: lastCh,
+        }));
+      } catch (_) {}
+      el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
     } else if (el.isContentEditable) {
       el.textContent = val;
-      el.dispatchEvent(new Event("input", { bubbles: true, cancelable: true }));
+      try {
+        el.dispatchEvent(new InputEvent("input", {
+          bubbles: true, cancelable: true, composed: true,
+          inputType: "insertText", data: String(val ?? ""),
+        }));
+      } catch (_) {
+        el.dispatchEvent(new Event("input", { bubbles: true, cancelable: true, composed: true }));
+      }
     }
+  };
+
+  const dispatchClick = (el, cx, cy, right, doubleClick) => {
+    const r = el.getBoundingClientRect();
+    const x = typeof cx === "number" ? cx : r.left + r.width / 2;
+    const y = typeof cy === "number" ? cy : r.top + r.height / 2;
+    const common = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      clientX: x,
+      clientY: y,
+    };
+    const emitPtr = (type, button, buttons) => {
+      try {
+        el.dispatchEvent(new PointerEvent(type, Object.assign({}, common, {
+          pointerId: 1,
+          pointerType: "mouse",
+          isPrimary: true,
+          button,
+          buttons,
+        })));
+      } catch (_) {}
+    };
+    const emitMouse = (type, button, buttons, detail) => {
+      el.dispatchEvent(new MouseEvent(type, Object.assign({}, common, {
+        button,
+        buttons,
+        detail: detail || 1,
+      })));
+    };
+    emitPtr("pointerover", 0, 0);
+    emitMouse("mouseover", 0, 0, 0);
+    if (right) {
+      emitPtr("pointerdown", 2, 2);
+      emitMouse("mousedown", 2, 2, 1);
+      if (mayTriggerAutofillPopup(el)) syntheticFocus(el);
+      else if (typeof el.focus === "function") el.focus({ preventScroll: true });
+      emitPtr("pointerup", 2, 0);
+      emitMouse("mouseup", 2, 0, 1);
+      emitMouse("contextmenu", 2, 0, 1);
+      return;
+    }
+    emitPtr("pointerdown", 0, 1);
+    emitMouse("mousedown", 0, 1, 1);
+    if (mayTriggerAutofillPopup(el)) syntheticFocus(el);
+    else if (typeof el.focus === "function") el.focus({ preventScroll: true });
+    emitPtr("pointerup", 0, 0);
+    emitMouse("mouseup", 0, 0, 1);
+    el.click();
+    if (doubleClick) {
+      emitPtr("pointerdown", 0, 1);
+      emitMouse("mousedown", 0, 1, 2);
+      emitPtr("pointerup", 0, 0);
+      emitMouse("mouseup", 0, 0, 2);
+      emitMouse("dblclick", 0, 0, 2);
+    }
+  };
+
+  const resolveFillTarget = (el) => {
+    if (!el) return null;
+    const isCtrl = (n) => {
+      if (!n || n.nodeType !== 1) return false;
+      const t = (n.tagName || "").toLowerCase();
+      return t === "input" || t === "textarea" || t === "select" || !!n.isContentEditable;
+    };
+    if (isCtrl(el)) return el;
+    const anc = el.closest && el.closest("select, input, textarea, [contenteditable='true']");
+    if (anc) return anc;
+    const desc = el.querySelector && el.querySelector("select, input:not([type='hidden']), textarea, [contenteditable='true']");
+    if (desc) return desc;
+    if (!mayTriggerAutofillPopup(el) && typeof el.focus === "function") el.focus({ preventScroll: true });
+    return document.activeElement && document.activeElement !== document.body ? document.activeElement : el;
   };
 
   const verifyElementValue = (el, expected, digitsOnly) => {
@@ -342,7 +471,9 @@ function pageDomOp(op, cfg) {
   if (op === "sensitive_rects") {
     const all = collectElements(root);
     const rects = [];
-    const vh = (window.innerHeight || 0) * (cfg.zoom || 1);
+    const vw = window.innerWidth || 0;
+    const vhRaw = window.innerHeight || 0;
+    const vh = vhRaw * (cfg.zoom || 1);
     const vpOffY = (cfg.winH || 0) - vh;
     for (const el of all) {
       if (!isVisible(el)) continue;
@@ -351,18 +482,24 @@ function pageDomOp(op, cfg) {
       if (!isSensitiveEl(el, title, desc)) continue;
       const r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) continue;
+      if (r.bottom <= 0 || r.right <= 0 || r.top >= vhRaw || r.left >= vw) continue;
+      const x1 = Math.max(0, r.left);
+      const y1 = Math.max(0, r.top);
+      const x2 = Math.min(vw, r.right);
+      const y2 = Math.min(vhRaw, r.bottom);
+      if (x2 <= x1 || y2 <= y1) continue;
       if (cfg.windowRelative) {
         rects.push({
-          x: r.left * cfg.zoom,
-          y: vpOffY + r.top * cfg.zoom,
-          w: r.width * cfg.zoom,
-          h: r.height * cfg.zoom,
+          x: x1 * cfg.zoom,
+          y: vpOffY + y1 * cfg.zoom,
+          w: (x2 - x1) * cfg.zoom,
+          h: (y2 - y1) * cfg.zoom,
         });
       } else {
-        rects.push({ x: r.left, y: r.top, w: r.width, h: r.height });
+        rects.push({ x: x1, y: y1, w: x2 - x1, h: y2 - y1 });
       }
     }
-    return { rects, vw: window.innerWidth || 0, vh: window.innerHeight || 0 };
+    return { rects, vw, vh: vhRaw };
   }
 
   if (op === "snapshot_tree") {
@@ -480,27 +617,19 @@ function pageDomOp(op, cfg) {
         }
         let verification = null;
         if (op === "click_live") {
-          if (typeof el.focus === "function") el.focus();
-          if (cfg.right) {
-            el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2 }));
-          } else {
-            el.click();
-            if (cfg.doubleClick) {
-              el.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
-            }
-          }
+          dispatchClick(el, null, null, !!cfg.right, !!cfg.doubleClick);
         } else if (op === "fill_live") {
           if (cfg.secretB64 !== undefined) {
             if (el.setAttribute) el.setAttribute("data-bgcua-redacted", "1");
             const decoded = cfg.secretB64
               ? new TextDecoder().decode(Uint8Array.from(atob(cfg.secretB64), (c) => c.charCodeAt(0)))
               : "";
-            if (typeof el.focus === "function") el.focus();
+            syntheticFocus(el);
             setNativeValue(el, decoded);
             if (cfg.verify) verification = verifyElementValue(el, decoded, !!cfg.verifyDigitsOnly);
           } else {
             const plainVal = cfg.value ?? "";
-            if (typeof el.focus === "function") el.focus();
+            syntheticFocus(el);
             setNativeValue(el, plainVal);
             if (cfg.verify) verification = verifyElementValue(el, plainVal, !!cfg.verifyDigitsOnly);
           }
@@ -541,15 +670,7 @@ function pageDomOp(op, cfg) {
     const py = cfg.y / cfg.zoom;
     const el = document.elementFromPoint(px, py);
     if (!el) return false;
-    if (typeof el.focus === "function") el.focus();
-    if (cfg.right) {
-      el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: px, clientY: py, button: 2 }));
-    } else {
-      el.click();
-      if (cfg.doubleClick) {
-        el.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true, clientX: px, clientY: py }));
-      }
-    }
+    dispatchClick(el, px, py, !!cfg.right, !!cfg.doubleClick);
     return true;
   }
 
@@ -558,8 +679,9 @@ function pageDomOp(op, cfg) {
     const py = cfg.y / cfg.zoom;
     const el = document.elementFromPoint(px, py);
     if (!el) return false;
-    if (typeof el.focus === "function") el.focus();
-    const target = document.activeElement && document.activeElement !== document.body ? document.activeElement : el;
+    const target = resolveFillTarget(el);
+    if (!target) return false;
+    syntheticFocus(target);
     let verification = null;
     if (cfg.secretB64 !== undefined) {
       if (target.setAttribute) target.setAttribute("data-bgcua-redacted", "1");
@@ -595,7 +717,10 @@ function pageDomOp(op, cfg) {
   }
 
   if (op === "key") {
-    const target = document.activeElement || document.body || document.documentElement;
+    const active = document.activeElement && document.activeElement !== document.body && document.activeElement !== document.documentElement
+      ? document.activeElement
+      : null;
+    const target = active || (window.__bgcuaLastTarget && window.__bgcuaLastTarget.isConnected ? window.__bgcuaLastTarget : null) || document.body || document.documentElement;
     const init = {
       key: cfg.key,
       code: cfg.code || cfg.key,
@@ -607,12 +732,19 @@ function pageDomOp(op, cfg) {
       shiftKey: !!(cfg.modMask & 8),
       bubbles: true,
       cancelable: true,
+      composed: true,
     };
     target.dispatchEvent(new KeyboardEvent("keydown", init));
     if (cfg.key === "Enter" && target.form && typeof target.form.requestSubmit === "function") {
       try { target.form.requestSubmit(); } catch (_) {}
     }
     target.dispatchEvent(new KeyboardEvent("keyup", init));
+    if (cfg.key === "Tab" && target && target !== document.body) {
+      syntheticBlur(target);
+      if (typeof target.blur === "function") {
+        try { target.blur(); } catch (_) {}
+      }
+    }
     return true;
   }
 
