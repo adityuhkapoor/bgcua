@@ -1071,6 +1071,49 @@ pub fn run_ios_cli(args: Vec<str>) -> u8
         "wda-url" => with_wda_session_result(cli_arg(args, 1u64), "url", cli_arg(args, 2u64), "", "", "", ""),
         "wda-launch" => with_wda_session_result(cli_arg(args, 1u64), "launch", cli_arg(args, 2u64), "", "", "", ""),
         "wda-terminate" => with_wda_session_result(cli_arg(args, 1u64), "terminate", cli_arg(args, 2u64), "", "", "", ""),
+        "rsd-info" => {
+            let dump = try { bgcua.rsd.remotectl_dumpstate()? } catch {
+                bgcua.rsd.RsdFailure { message } => { return fail_line(message) }
+            }
+            out_line(dump)
+            0u8
+        }
+        "rsd-discover" => {
+            let ep = try { bgcua.rsd.discover_rsd_endpoint()? } catch {
+                bgcua.rsd.RsdFailure { message } => { return fail_line(message) }
+            }
+            out_line("{\"ok\":true,\"host\":${std.json.encode(ep.host)},\"port\":${ep.port},\"localUuid\":${std.json.encode(ep.local_uuid)}}")
+            0u8
+        }
+        "rsd-handshake" | "rsd-services" | "rsd-battery" => {
+            let target = cli_arg(args, 1u64)
+            let (host, port, local_uuid) = if target.is_empty() {
+                let ep = try { bgcua.rsd.discover_rsd_endpoint()? } catch {
+                    bgcua.rsd.RsdFailure { message } => { return fail_line(message) }
+                }
+                (ep.host, ep.port, ep.local_uuid)
+            } else {
+                let .Some(ep) = parse_endpoint(target) else { return fail_line("Invalid RSD endpoint: $target") }
+                (ep.host, ep.port, "")
+            }
+            if sub == "rsd-battery" {
+                let plist = try { bgcua.rsd.rsd_battery_plist(host, port, local_uuid)? } catch {
+                    bgcua.rsd.RsdFailure { message } => { return fail_line(message) }
+                }
+                out_line(plist)
+                0u8
+            } else {
+                let peer = try { bgcua.rsd.rsd_handshake_json(host, port, local_uuid)? } catch {
+                    bgcua.rsd.RsdFailure { message } => { return fail_line(message) }
+                }
+                if sub == "rsd-services" {
+                    out_line(bgcua.rsd.extract_services_map_json(peer))
+                } else {
+                    out_line(peer)
+                }
+                0u8
+            }
+        }
         _ => fail_line("Unknown ios subcommand: $sub"),
     }
 }

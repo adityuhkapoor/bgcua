@@ -50,3 +50,27 @@ test "ios filter_source_elements_json keeps only visible elements with labels" {
     assert !filtered.contains("Hidden")
     assert !filtered.contains("Offscreen")
 }
+
+test "rsd uuid roundtrip, remotectl local uuid, and netstat ipv6 truncation repair" {
+    let u = "11223344-5566-7788-99aa-bbccddeeff00"
+    let raw = bgcua.rsd.uuid_str_to_bytes(u)
+    assert raw is .Some(b) && b.len() == 16u64 && bgcua.rsd.uuid_bytes_to_str(b.view_of()) == u
+
+    let dump = "Local device\n\tUUID: 11223344-5566-7788-99AA-BBCCDDEEFF00\n\tMessaging Protocol Version: 7\n"
+    assert bgcua.rsd.parse_remotectl_local_uuid(dump) is .Some(lu) && lu == "11223344-5566-7788-99AA-BBCCDDEEFF00"
+
+    let ns = "tcp6       0      0  fd00:1234:5678::.59862 fd00:1234:5678::.56001 ESTABLISHED        36656         2743  380352  143352          remoted:345    00182\n"
+    assert bgcua.rsd.parse_netstat_rsd_endpoint(ns) is .Some(pair) && pair.0 == "fd00:1234:5678::1" && pair.1 == 56001u16
+}
+
+test "rsd xpc handshake encode and decode roundtrip" {
+    let u = "11223344-5566-7788-99aa-bbccddeeff00"
+    let msg = bgcua.rsd.xpc_build_handshake_msg(u, 1u64)?
+    let decoded = bgcua.rsd.decode_xpc_wrapper_json(msg.view_of())
+    let .Some(j) = decoded else { assert false; return }
+    assert j.contains("\"MessageType\":\"Handshake\"")
+    assert j.contains("\"MessagingProtocolVersion\":7")
+    assert j.contains("\"UUID\":\"11223344-5566-7788-99aa-bbccddeeff00\"")
+    assert j.contains("\"SensitivePropertiesVisible\":true")
+    assert j.contains("\"RemoteXPCVersionFlags\":72057594037927942")
+}

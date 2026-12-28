@@ -1,0 +1,898 @@
+namespace bgcua.rsd
+
+// Pure-Blood zero-sudo Apple CoreDevice RSD (Remote Service Discovery),
+// HTTP/2 (h2c), RemoteXPC binary codec, and diagnostics_relay plist client.
+//
+// Zero Python, zero pymobiledevice3, zero Node, zero Go, zero sudo tunneld,
+// zero xcodebuild. Speaks directly over macOS `remoted`'s IPv6 utun tunnel
+// using Blood's native `std.sys.Net` TCP sockets.
+
+pub struct RsdEndpoint {
+    pub host: str,
+    pub port: u16,
+    pub local_uuid: str,
+    pub interface_name: str,
+}
+
+pub struct RsdService {
+    pub name: str,
+    pub port: u16,
+    pub uses_remote_xpc: bool,
+}
+
+@derive(Show)
+pub struct RsdFailure {
+    pub message: str,
+}
+
+pub const ROOT_CHANNEL: u32 = 1u32
+pub const REPLY_CHANNEL: u32 = 3u32
+
+pub const H2_FRAME_DATA: u8 = 0u8
+pub const H2_FRAME_HEADERS: u8 = 1u8
+pub const H2_FRAME_RST_STREAM: u8 = 3u8
+pub const H2_FRAME_SETTINGS: u8 = 4u8
+pub const H2_FRAME_PING: u8 = 6u8
+pub const H2_FRAME_GOAWAY: u8 = 7u8
+pub const H2_FRAME_WINDOW_UPDATE: u8 = 8u8
+
+pub const H2_FLAG_ACK: u8 = 1u8
+pub const H2_FLAG_END_STREAM: u8 = 1u8
+pub const H2_FLAG_END_HEADERS: u8 = 4u8
+
+pub const XPC_WRAPPER_MAGIC: u32 = 0x29B00B92u32
+pub const XPC_PAYLOAD_MAGIC: u32 = 0x42133742u32
+pub const XPC_PAYLOAD_VERSION: u32 = 0x00000005u32
+
+pub const XPC_FLAG_ALWAYS_SET: u32 = 0x00000001u32
+pub const XPC_FLAG_DATA_PRESENT: u32 = 0x00000100u32
+pub const XPC_FLAG_WANTING_REPLY: u32 = 0x00010000u32
+pub const XPC_FLAG_INIT_HANDSHAKE: u32 = 0x00400000u32
+
+pub const XPC_TYPE_NULL: u32 = 0x00001000u32
+pub const XPC_TYPE_BOOL: u32 = 0x00002000u32
+pub const XPC_TYPE_INT64: u32 = 0x00003000u32
+pub const XPC_TYPE_UINT64: u32 = 0x00004000u32
+pub const XPC_TYPE_DOUBLE: u32 = 0x00005000u32
+pub const XPC_TYPE_DATE: u32 = 0x00007000u32
+pub const XPC_TYPE_DATA: u32 = 0x00008000u32
+pub const XPC_TYPE_STRING: u32 = 0x00009000u32
+pub const XPC_TYPE_UUID: u32 = 0x0000A000u32
+pub const XPC_TYPE_FD: u32 = 0x0000B000u32
+pub const XPC_TYPE_SHMEM: u32 = 0x0000C000u32
+pub const XPC_TYPE_ARRAY: u32 = 0x0000E000u32
+pub const XPC_TYPE_DICTIONARY: u32 = 0x0000F000u32
+
+// ============================================================================
+// Byte & hex helpers
+// ============================================================================
+
+priv fn sb(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn slice_str(bs: [u8], start: u64, end: u64) -> str {
+    if end <= start || end > bs.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    out.push_bytes(bs[start..end])
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn trim(s: str) -> str {
+    let b = sb(s)
+    let lo: u64 = 0u64
+    let hi = b.len()
+    while lo < hi {
+        let c = b[lo]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { lo = lo + 1u64 } else { break }
+    }
+    while hi > lo {
+        let c = b[hi - 1u64]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { hi = hi - 1u64 } else { break }
+    }
+    slice_str(b.view_of(), lo, hi)
+}
+
+priv fn find_bytes(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    let nlen = needle.len()
+    let hlen = hay.len()
+    if nlen == 0u64 { return .Some(start) }
+    if start + nlen > hlen { return .None }
+    let i = start
+    while i + nlen <= hlen {
+        let ok = true
+        let j: u64 = 0u64
+        while j < nlen {
+            if hay[i + j] != needle[j] { ok = false; break }
+            j = j + 1u64
+        }
+        if ok { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn parse_u64_dec(s: str) -> Option<u64> {
+    let t = trim(s)
+    let b = sb(t)
+    if b.is_empty() { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+priv fn hex_val(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { .Some(c - 48u8) }
+    else if c >= 97u8 && c <= 102u8 { .Some(c - 87u8) }
+    else if c >= 65u8 && c <= 70u8 { .Some(c - 55u8) }
+    else { .None }
+}
+
+priv fn hex_char(n: u8) -> u8 {
+    let lo = n & 0x0Fu8
+    if lo < 10u8 { 48u8 + lo } else { 87u8 + lo }
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(hex_char(b >> 4u8))
+    out.push_byte(hex_char(b))
+}
+
+pub fn uuid_str_to_bytes(s: str) -> Option<Vec<u8>> {
+    let b = sb(trim(s))
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    let hi: Option<u8> = .None
+    while i < b.len() {
+        let c = b[i]
+        if c == 45u8 { i = i + 1u64; continue }
+        let .Some(v) = hex_val(c) else { return .None }
+        match hi {
+            .None => { hi = .Some(v) }
+            .Some(h) => {
+                out.push((h << 4u8) | v)
+                hi = .None
+            }
+        }
+        i = i + 1u64
+    }
+    if hi is .Some(_) || out.len() != 16u64 { return .None }
+    .Some(out)
+}
+
+pub fn uuid_bytes_to_str(bs: [u8]) -> str {
+    if bs.len() < 16u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte(45u8)
+        }
+        push_hex_byte(mut out, bs[i])
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: std.bytes.Bytes, v: u64) {
+    push_u32_le(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    push_u32_le(mut out, (v >> 32u64).to_u32())
+}
+
+priv fn push_u32_be(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte((v & 0xFFu32).to_u8())
+}
+
+priv fn push_u16_be(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push_byte((v & 0xFFu16).to_u8())
+}
+
+priv fn read_u32_le(bs: [u8], pos: u64) -> u32 {
+    bs[pos].to_u32()
+        | (bs[pos + 1u64].to_u32() << 8u32)
+        | (bs[pos + 2u64].to_u32() << 16u32)
+        | (bs[pos + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_u64_le(bs: [u8], pos: u64) -> u64 {
+    read_u32_le(bs, pos).to_u64() | (read_u32_le(bs, pos + 4u64).to_u64() << 32u64)
+}
+
+priv fn read_u32_be(bs: [u8], pos: u64) -> u32 {
+    (bs[pos].to_u32() << 24u32)
+        | (bs[pos + 1u64].to_u32() << 16u32)
+        | (bs[pos + 2u64].to_u32() << 8u32)
+        | bs[pos + 3u64].to_u32()
+}
+
+priv fn read_u24_be(bs: [u8], pos: u64) -> u32 {
+    (bs[pos].to_u32() << 16u32)
+        | (bs[pos + 1u64].to_u32() << 8u32)
+        | bs[pos + 2u64].to_u32()
+}
+
+priv fn pad4(mut out: std.bytes.Bytes, len: u64) {
+    let rem = len % 4u64
+    if rem != 0u64 {
+        let p = 4u64 - rem
+        let i: u64 = 0u64
+        while i < p {
+            out.push_byte(0u8)
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn align4_len(len: u64) -> u64 {
+    let rem = len % 4u64
+    if rem == 0u64 { len } else { len + (4u64 - rem) }
+}
+
+// ============================================================================
+// Pure-Blood XPC binary encoder
+// ============================================================================
+
+priv fn xpc_push_cstring_aligned(mut out: std.bytes.Bytes, s: str) {
+    let b = sb(s)
+    out.push_bytes(b.view_of())
+    out.push_byte(0u8)
+    pad4(mut out, b.len() + 1u64)
+}
+
+priv fn xpc_push_string_val(mut out: std.bytes.Bytes, s: str) {
+    let b = sb(s)
+    let raw_len = b.len() + 1u64
+    push_u32_le(mut out, XPC_TYPE_STRING)
+    push_u32_le(mut out, raw_len.to_u32())
+    out.push_bytes(b.view_of())
+    out.push_byte(0u8)
+    pad4(mut out, raw_len)
+}
+
+priv fn xpc_push_bool_val(mut out: std.bytes.Bytes, v: bool) {
+    push_u32_le(mut out, XPC_TYPE_BOOL)
+    push_u32_le(mut out, if v { 1u32 } else { 0u32 })
+}
+
+priv fn xpc_push_uint64_val(mut out: std.bytes.Bytes, v: u64) {
+    push_u32_le(mut out, XPC_TYPE_UINT64)
+    push_u64_le(mut out, v)
+}
+
+priv fn xpc_push_uuid_val(mut out: std.bytes.Bytes, uuid_bytes: [u8]) {
+    push_u32_le(mut out, XPC_TYPE_UUID)
+    out.push_bytes(uuid_bytes[0u64..16u64])
+}
+
+priv fn xpc_push_dict_raw(mut out: std.bytes.Bytes, count: u32, body: [u8]) {
+    let inner_len = 4u64 + body.len()
+    push_u32_le(mut out, XPC_TYPE_DICTIONARY)
+    push_u32_le(mut out, inner_len.to_u32())
+    push_u32_le(mut out, count)
+    out.push_bytes(body)
+}
+
+pub fn xpc_wrap(flags: u32, message_id: u64, payload_obj: [u8]) -> std.bytes.Bytes {
+    let body_len: u64 = if payload_obj.is_empty() { 0u64 } else { 8u64 + payload_obj.len() }
+    let out = std.bytes.Bytes.with_capacity(24u64 + body_len)
+    push_u32_le(mut out, XPC_WRAPPER_MAGIC)
+    push_u32_le(mut out, flags)
+    push_u64_le(mut out, body_len)
+    push_u64_le(mut out, message_id)
+    if !payload_obj.is_empty() {
+        push_u32_le(mut out, XPC_PAYLOAD_MAGIC)
+        push_u32_le(mut out, XPC_PAYLOAD_VERSION)
+        out.push_bytes(payload_obj)
+    }
+    out
+}
+
+pub fn xpc_build_empty_dict_msg(message_id: u64) -> std.bytes.Bytes {
+    let empty_dict = std.bytes.Bytes.with_capacity(16u64)
+    let none_body = std.bytes.Bytes.new()
+    xpc_push_dict_raw(mut empty_dict, 0u32, none_body.view_of())
+    xpc_wrap(XPC_FLAG_ALWAYS_SET, message_id, empty_dict.view_of())
+}
+
+pub fn xpc_build_handshake_msg(peer_uuid_str: str, message_id: u64) -> std.bytes.Bytes
+    fails { RsdFailure }
+{
+    let .Some(ub) = uuid_str_to_bytes(peer_uuid_str) else {
+        fail RsdFailure { message: "Invalid UUID for RSD handshake: $peer_uuid_str" }
+    }
+    // Inner Properties dict: RemoteXPCVersionFlags + SensitivePropertiesVisible
+    let props_body = std.bytes.Bytes.with_capacity(128u64)
+    xpc_push_cstring_aligned(mut props_body, "RemoteXPCVersionFlags")
+    xpc_push_uint64_val(mut props_body, 0x0100000000000006u64)
+    xpc_push_cstring_aligned(mut props_body, "SensitivePropertiesVisible")
+    xpc_push_bool_val(mut props_body, true)
+
+    // Outer Handshake dict (5 entries)
+    let dict_body = std.bytes.Bytes.with_capacity(256u64)
+    xpc_push_cstring_aligned(mut dict_body, "MessageType")
+    xpc_push_string_val(mut dict_body, "Handshake")
+    xpc_push_cstring_aligned(mut dict_body, "MessagingProtocolVersion")
+    xpc_push_uint64_val(mut dict_body, 7u64)
+    xpc_push_cstring_aligned(mut dict_body, "UUID")
+    xpc_push_uuid_val(mut dict_body, ub.view_of())
+    xpc_push_cstring_aligned(mut dict_body, "Properties")
+    xpc_push_dict_raw(mut dict_body, 2u32, props_body.view_of())
+    xpc_push_cstring_aligned(mut dict_body, "Services")
+    let empty_svc = std.bytes.Bytes.new()
+    xpc_push_dict_raw(mut dict_body, 0u32, empty_svc.view_of())
+
+    let obj = std.bytes.Bytes.with_capacity(dict_body.len() + 16u64)
+    xpc_push_dict_raw(mut obj, 5u32, dict_body.view_of())
+    xpc_wrap(XPC_FLAG_ALWAYS_SET | XPC_FLAG_DATA_PRESENT, message_id, obj.view_of())
+}
+
+// ============================================================================
+// Pure-Blood XPC binary decoder -> JSON
+// ============================================================================
+
+priv fn decode_cstring_aligned(bs: [u8], pos: u64, end: u64) -> Option<(str, u64)> {
+    let i = pos
+    while i < end && bs[i] != 0u8 {
+        i = i + 1u64
+    }
+    if i >= end { return .None }
+    let s = slice_str(bs, pos, i)
+    let raw_len = (i - pos) + 1u64
+    let next = pos + align4_len(raw_len)
+    if next > end { return .None }
+    .Some((s, next))
+}
+
+priv fn decode_xpc_to_json(bs: [u8], pos: u64, end: u64, mut out: std.bytes.Bytes, depth: u32) -> Option<u64> {
+    if depth > 32u32 || pos + 4u64 > end { return .None }
+    let ty = read_u32_le(bs, pos)
+    let p = pos + 4u64
+    match ty {
+        0x00001000u32 => { // NULL
+            out.push_str("null")
+            .Some(p)
+        }
+        0x00002000u32 => { // BOOL
+            if p + 4u64 > end { return .None }
+            let v = read_u32_le(bs, p)
+            out.push_str(if v != 0u32 { "true" } else { "false" })
+            .Some(p + 4u64)
+        }
+        0x00003000u32 => { // INT64
+            if p + 8u64 > end { return .None }
+            let v = read_u64_le(bs, p).to_i64()
+            out.push_str("$v")
+            .Some(p + 8u64)
+        }
+        0x00004000u32 => { // UINT64
+            if p + 8u64 > end { return .None }
+            let v = read_u64_le(bs, p)
+            out.push_str("$v")
+            .Some(p + 8u64)
+        }
+        0x00005000u32 => { // DOUBLE (raw IEEE-754 hex sentinel to keep exact lossless encoding)
+            if p + 8u64 > end { return .None }
+            let bits = read_u64_le(bs, p)
+            out.push_str("{\"$$f64bits\":$bits}")
+            .Some(p + 8u64)
+        }
+        0x00007000u32 => { // DATE (i64 ns)
+            if p + 8u64 > end { return .None }
+            let ns = read_u64_le(bs, p).to_i64()
+            out.push_str("$ns")
+            .Some(p + 8u64)
+        }
+        0x00008000u32 => { // DATA (u32 len + aligned4 bytes)
+            if p + 4u64 > end { return .None }
+            let len = read_u32_le(bs, p).to_u64()
+            let dstart = p + 4u64
+            let next = dstart + align4_len(len)
+            if next > end { return .None }
+            let b64 = std.enc.base64_str(bs[dstart..(dstart + len)], std.enc.Base64.Standard)
+            out.push_str(std.json.encode(b64))
+            .Some(next)
+        }
+        0x00009000u32 => { // STRING (u32 len incl NUL + aligned4 cstring)
+            if p + 4u64 > end { return .None }
+            let len = read_u32_le(bs, p).to_u64()
+            let dstart = p + 4u64
+            let next = dstart + align4_len(len)
+            if next > end { return .None }
+            let str_end = if len > 0u64 && bs[dstart + len - 1u64] == 0u8 { dstart + len - 1u64 } else { dstart + len }
+            let s = slice_str(bs, dstart, str_end)
+            out.push_str(std.json.encode(s))
+            .Some(next)
+        }
+        0x0000A000u32 => { // UUID (16 bytes)
+            if p + 16u64 > end { return .None }
+            let s = uuid_bytes_to_str(bs[p..(p + 16u64)])
+            out.push_str(std.json.encode(s))
+            .Some(p + 16u64)
+        }
+        0x0000B000u32 => { // FD
+            if p + 4u64 > end { return .None }
+            let v = read_u32_le(bs, p)
+            out.push_str("$v")
+            .Some(p + 4u64)
+        }
+        0x0000C000u32 => { // SHMEM (u32 + 4 reserved)
+            if p + 8u64 > end { return .None }
+            let v = read_u32_le(bs, p)
+            out.push_str("$v")
+            .Some(p + 8u64)
+        }
+        0x0000E000u32 => { // ARRAY (u32 byte_len, u32 count, items...)
+            if p + 8u64 > end { return .None }
+            let byte_len = read_u32_le(bs, p).to_u64()
+            let arr_end = p + 4u64 + byte_len
+            if arr_end > end { return .None }
+            let count = read_u32_le(bs, p + 4u64)
+            let cur = p + 8u64
+            out.push_byte(91u8)
+            let i: u32 = 0u32
+            while i < count {
+                if i > 0u32 { out.push_byte(44u8) }
+                let .Some(nxt) = decode_xpc_to_json(bs, cur, arr_end, mut out, depth + 1u32) else { return .None }
+                cur = nxt
+                i = i + 1u32
+            }
+            out.push_byte(93u8)
+            .Some(arr_end)
+        }
+        0x0000F000u32 => { // DICTIONARY (u32 byte_len, u32 count, (aligned cstring, obj)...)
+            if p + 8u64 > end { return .None }
+            let byte_len = read_u32_le(bs, p).to_u64()
+            let dict_end = p + 4u64 + byte_len
+            if dict_end > end { return .None }
+            let count = read_u32_le(bs, p + 4u64)
+            let cur = p + 8u64
+            out.push_byte(123u8)
+            let i: u32 = 0u32
+            while i < count {
+                if i > 0u32 { out.push_byte(44u8) }
+                let .Some((k, after_k)) = decode_cstring_aligned(bs, cur, dict_end) else { return .None }
+                out.push_str(std.json.encode(k))
+                out.push_byte(58u8)
+                let .Some(after_v) = decode_xpc_to_json(bs, after_k, dict_end, mut out, depth + 1u32) else { return .None }
+                cur = after_v
+                i = i + 1u32
+            }
+            out.push_byte(125u8)
+            .Some(dict_end)
+        }
+        _ => {
+            out.push_str("null")
+            .Some(p)
+        }
+    }
+}
+
+pub fn decode_xpc_wrapper_json(wrapper: [u8]) -> Option<str> {
+    if wrapper.len() < 24u64 { return .None }
+    if read_u32_le(wrapper, 0u64) != XPC_WRAPPER_MAGIC { return .None }
+    let payload_len = read_u64_le(wrapper, 8u64)
+    if payload_len == 0u64 { return .Some("{}") }
+    let total = 24u64 + payload_len
+    if wrapper.len() < total || payload_len < 8u64 { return .None }
+    if read_u32_le(wrapper, 24u64) != XPC_PAYLOAD_MAGIC { return .None }
+    let out = std.bytes.Bytes.with_capacity(payload_len * 2u64 + 16u64)
+    let .Some(_) = decode_xpc_to_json(wrapper, 32u64, total, mut out, 0u32) else { return .None }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+// ============================================================================
+// Pure-Blood HTTP/2 (h2c) framing
+// ============================================================================
+
+priv fn h2_encode_frame(ftype: u8, flags: u8, stream_id: u32, payload: [u8]) -> std.bytes.Bytes {
+    let plen = payload.len().to_u32()
+    let out = std.bytes.Bytes.with_capacity(9u64 + payload.len())
+    out.push_byte(((plen >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((plen >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte((plen & 0xFFu32).to_u8())
+    out.push_byte(ftype)
+    out.push_byte(flags)
+    push_u32_be(mut out, stream_id & 0x7FFFFFFFu32)
+    out.push_bytes(payload)
+    out
+}
+
+priv fn h2_encode_init_settings() -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.with_capacity(12u64)
+    push_u16_be(mut p, 3u16)           // MAX_CONCURRENT_STREAMS
+    push_u32_be(mut p, 100u32)
+    push_u16_be(mut p, 4u16)           // INITIAL_WINDOW_SIZE
+    push_u32_be(mut p, 16777216u32)    // 16 MiB
+    h2_encode_frame(H2_FRAME_SETTINGS, 0u8, 0u32, p.view_of())
+}
+
+priv fn h2_encode_window_update(stream_id: u32, incr: u32) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.with_capacity(4u64)
+    push_u32_be(mut p, incr & 0x7FFFFFFFu32)
+    h2_encode_frame(H2_FRAME_WINDOW_UPDATE, 0u8, stream_id, p.view_of())
+}
+
+priv fn send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { RsdFailure } {
+    try {
+        std.sys.Net.send(fd, data)?
+    } catch {
+        std.sys.IoError { .. } => { fail RsdFailure { message: "TCP send failed" } }
+    }
+}
+
+priv fn recv_exact(fd: std.os.Fd, mut rx: std.bytes.Bytes, off: u64, need: u64) -> u64
+    needs { std.sys.Net }
+    fails { RsdFailure }
+{
+    while (rx.len() - off) < need {
+        let got = try {
+            std.sys.Net.recv_upto(fd, mut rx, 65536u64)?
+        } catch {
+            std.sys.IoError { .. } => { fail RsdFailure { message: "TCP recv failed or timed out" } }
+        }
+        if got == 0u64 {
+            fail RsdFailure { message: "RemoteXPC peer closed connection" }
+        }
+    }
+    off
+}
+
+// ============================================================================
+// Zero-sudo macOS remoted RSD auto-discovery
+// ============================================================================
+
+priv fn run_capture(program: str, args: Vec<str>, timeout_ms: u64) -> str
+    needs { std.sys.Process }
+    fails { RsdFailure }
+{
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_ms * 1000000u64,
+        raw_win_args: .None,
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => { fail RsdFailure { message: "Failed running $program" } }
+    }
+    out.stdout
+}
+
+pub fn parse_remotectl_local_uuid(dump_text: str) -> Option<str> {
+    let b = sb(dump_text)
+    let hdr = sb("Local device")
+    let .Some(idx) = find_bytes(b.view_of(), hdr.view_of(), 0u64) else { return .None }
+    let key = sb("UUID: ")
+    let .Some(uidx) = find_bytes(b.view_of(), key.view_of(), idx) else { return .None }
+    let start = uidx + 6u64
+    if start + 36u64 > b.len() { return .None }
+    .Some(slice_str(b.view_of(), start, start + 36u64))
+}
+
+priv fn split_ws(line: str) -> Vec<str> {
+    let b = sb(line)
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < b.len() {
+        while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
+        if i >= b.len() { break }
+        let start = i
+        while i < b.len() && b[i] != 32u8 && b[i] != 9u8 { i = i + 1u64 }
+        out.push(slice_str(b.view_of(), start, i))
+    }
+    out
+}
+
+priv fn parse_netstat_ipv6_addr_port(token: str) -> Option<(str, u16)> {
+    let b = sb(token)
+    let last_dot: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == 46u8 { last_dot = .Some(i) }
+        i = i + 1u64
+    }
+    let .Some(dot) = last_dot else { return .None }
+    let addr = slice_str(b.view_of(), 0u64, dot)
+    let port_s = slice_str(b.view_of(), dot + 1u64, b.len())
+    let .Some(port_u64) = parse_u64_dec(port_s) else { return .None }
+    if port_u64 == 0u64 || port_u64 > 65535u64 { return .None }
+    // netstat truncates `fdXX:XXXX:XXXX::1` to `fdXX:XXXX:XXXX::` — restore `1`
+    let ab = sb(addr)
+    let full = if ab.len() >= 2u64 && ab[ab.len() - 2u64] == 58u8 && ab[ab.len() - 1u64] == 58u8 {
+        "${addr}1"
+    } else {
+        addr
+    }
+    .Some((full, port_u64.to_u16()))
+}
+
+pub fn parse_netstat_rsd_endpoint(netstat_text: str) -> Option<(str, u16)> {
+    let b = sb(netstat_text)
+    let nl = sb("\n")
+    let rem = sb("remoted:")
+    let est = sb("ESTABLISHED")
+    let tcp6 = sb("tcp6")
+    let pos: u64 = 0u64
+    while pos < b.len() {
+        let end = match find_bytes(b.view_of(), nl.view_of(), pos) {
+            .Some(idx) => idx,
+            .None => b.len(),
+        }
+        let line_v = b.view_of()[pos..end]
+        if find_bytes(line_v, tcp6.view_of(), 0u64) is .Some(_)
+            && find_bytes(line_v, rem.view_of(), 0u64) is .Some(_)
+            && find_bytes(line_v, est.view_of(), 0u64) is .Some(_)
+        {
+            let line = slice_str(b.view_of(), pos, end)
+            let cols = split_ws(line)
+            if cols.len() >= 6u64 {
+                if parse_netstat_ipv6_addr_port(cols[4u64]) is .Some(pair) {
+                    return .Some(pair)
+                }
+            }
+        }
+        pos = end + 1u64
+    }
+    .None
+}
+
+pub fn discover_rsd_endpoint() -> RsdEndpoint
+    needs { std.sys.Process }
+    fails { RsdFailure }
+{
+    let dump = run_capture("/usr/libexec/remotectl", ["dumpstate"], 8000u64)?
+    let local_uuid = parse_remotectl_local_uuid(dump) ?? ""
+    let ns = run_capture("/usr/sbin/netstat", ["-anv", "-p", "tcp"], 5000u64)?
+    let .Some((host, port)) = parse_netstat_rsd_endpoint(ns) else {
+        fail RsdFailure { message: "No active remoted IPv6 RSD tunnel found (wake with devicectl or pass [host]:port)" }
+    }
+    RsdEndpoint { host, port, local_uuid, interface_name: "" }
+}
+
+pub fn remotectl_dumpstate() -> str
+    needs { std.sys.Process }
+    fails { RsdFailure }
+{
+    run_capture("/usr/libexec/remotectl", ["dumpstate"], 8000u64)?
+}
+
+// ============================================================================
+// Live RemoteXPC RSD handshake -> full peer_info JSON
+// ============================================================================
+
+pub fn rsd_handshake_json(host: str, port: u16, local_uuid_in: str) -> str
+    needs { std.sys.Net, std.sys.Process }
+    fails { RsdFailure }
+{
+    let local_uuid = if local_uuid_in.is_empty() {
+        let dump = remotectl_dumpstate()?
+        let .Some(u) = parse_remotectl_local_uuid(dump) else {
+            fail RsdFailure { message: "Could not read Local device UUID from remotectl dumpstate" }
+        }
+        u
+    } else {
+        local_uuid_in
+    }
+    let ip = try {
+        std.sys.IpAddr.parse(host)?
+    } catch {
+        std.Malformed { .. } => { fail RsdFailure { message: "Invalid RSD IPv6/IPv4 address: $host" } }
+    }
+    let addr = std.sys.SocketAddr.from_ip(ip, port)
+    let ts = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(ts))?
+    } catch {
+        std.sys.IoError { .. } => { fail RsdFailure { message: "Failed to connect to RSD [$host]:$port" } }
+    }
+
+    let result: Option<str> = try {
+        // 1. HTTP/2 cleartext preface
+        let preface = sb("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        send_all(fd, preface.view_of())?
+        // 2. SETTINGS + connection WINDOW_UPDATE
+        let settings = h2_encode_init_settings()
+        send_all(fd, settings.view_of())?
+        let wu = h2_encode_window_update(0u32, 16777216u32 - 65535u32)
+        send_all(fd, wu.view_of())?
+        // 3. Exact devicectl frame order:
+        //    HEADERS#1, DATA#1({}), HEADERS#3, DATA#1(0x0201), DATA#3(INIT_HANDSHAKE)
+        let empty = std.bytes.Bytes.new()
+        let h1 = h2_encode_frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, ROOT_CHANNEL, empty.view_of())
+        send_all(fd, h1.view_of())?
+        let init_msg = xpc_build_empty_dict_msg(0u64)
+        let d1 = h2_encode_frame(H2_FRAME_DATA, 0u8, ROOT_CHANNEL, init_msg.view_of())
+        send_all(fd, d1.view_of())?
+        let h3 = h2_encode_frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, REPLY_CHANNEL, empty.view_of())
+        send_all(fd, h3.view_of())?
+        let term = xpc_wrap(0x0201u32, 0u64, empty.view_of())
+        let d1t = h2_encode_frame(H2_FRAME_DATA, 0u8, ROOT_CHANNEL, term.view_of())
+        send_all(fd, d1t.view_of())?
+        let rinit = xpc_wrap(XPC_FLAG_ALWAYS_SET | XPC_FLAG_INIT_HANDSHAKE, 0u64, empty.view_of())
+        let d3 = h2_encode_frame(H2_FRAME_DATA, 0u8, REPLY_CHANNEL, rinit.view_of())
+        send_all(fd, d3.view_of())?
+
+        // 4. Wait for peer SETTINGS, send SETTINGS ACK
+        let rx = std.bytes.Bytes.with_capacity(131072u64)
+        let off: u64 = 0u64
+        let got_settings = false
+        let loops: u32 = 0u32
+        while !got_settings && loops < 32u32 {
+            off = recv_exact(fd, mut rx, off, 9u64)?
+            let flen = read_u24_be(rx.view_of(), off).to_u64()
+            let ftype = rx.view_of()[off + 3u64]
+            let fflags = rx.view_of()[off + 4u64]
+            off = off + 9u64
+            off = recv_exact(fd, mut rx, off, flen)?
+            if ftype == H2_FRAME_SETTINGS && (fflags & H2_FLAG_ACK) == 0u8 {
+                let ack = h2_encode_frame(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0u32, empty.view_of())
+                send_all(fd, ack.view_of())?
+                got_settings = true
+            } else if ftype == H2_FRAME_GOAWAY {
+                fail RsdFailure { message: "RSD peer sent GOAWAY during HTTP/2 handshake" }
+            }
+            off = off + flen
+            loops = loops + 1u32
+        }
+        if !got_settings {
+            fail RsdFailure { message: "Timed out waiting for RSD peer SETTINGS" }
+        }
+
+        // 5. Send RemoteXPC Handshake dict with remoted's own UUID (msg_id = 1)
+        let hs_msg = xpc_build_handshake_msg(local_uuid, 1u64)?
+        let hs_frame = h2_encode_frame(H2_FRAME_DATA, 0u8, ROOT_CHANNEL, hs_msg.view_of())
+        send_all(fd, hs_frame.view_of())?
+
+        // 6. Read DATA frames on stream 1/2 until full XpcWrapper with Handshake reply arrives
+        let stream_buf = std.bytes.Bytes.with_capacity(131072u64)
+        let peer_json: Option<str> = .None
+        let rloops: u32 = 0u32
+        while peer_json is .None && rloops < 128u32 {
+            off = recv_exact(fd, mut rx, off, 9u64)?
+            let flen = read_u24_be(rx.view_of(), off).to_u64()
+            let ftype = rx.view_of()[off + 3u64]
+            let fsid = read_u32_be(rx.view_of(), off + 5u64) & 0x7FFFFFFFu32
+            off = off + 9u64
+            off = recv_exact(fd, mut rx, off, flen)?
+            if ftype == H2_FRAME_DATA && (fsid == 1u32 || fsid == 2u32) && flen > 0u64 {
+                stream_buf.push_bytes(rx.view_of()[off..(off + flen)])
+                while stream_buf.len() >= 24u64 {
+                    let sv = stream_buf.view_of()
+                    if read_u32_le(sv, 0u64) != XPC_WRAPPER_MAGIC { break }
+                    let plen = read_u64_le(sv, 8u64)
+                    let total = 24u64 + plen
+                    if stream_buf.len() < total { break }
+                    if plen > 0u64 {
+                        if decode_xpc_wrapper_json(sv[0u64..total]) is .Some(j) {
+                            peer_json = .Some(j)
+                            break
+                        }
+                    }
+                    // Skip empty control frame
+                    let tail = std.bytes.Bytes.with_capacity(stream_buf.len() - total)
+                    tail.push_bytes(sv[total..stream_buf.len()])
+                    stream_buf = tail
+                }
+            } else if ftype == H2_FRAME_GOAWAY {
+                fail RsdFailure { message: "RSD peer sent GOAWAY waiting for peer_info" }
+            }
+            off = off + flen
+            rloops = rloops + 1u32
+        }
+        peer_json
+    } catch {
+        RsdFailure { message } => {
+            std.sys.Net.close_quiet(move fd)
+            fail RsdFailure { message }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    match result {
+        .Some(j) => j,
+        .None => { fail RsdFailure { message: "Did not receive RSD peer_info reply" } }
+    }
+}
+
+pub fn extract_services_map_json(peer_info_json: str) -> str {
+    let v = try { std.json.Value.parse(peer_info_json)? } catch {
+        std.json.Bad { .. } => { return "{}" }
+    }
+    let .Some(svcs) = v.get_view("Services") else { return "{}" }
+    if !svcs.is_object() { return "{}" }
+    svcs.encode()
+}
+
+// ============================================================================
+// Pure-Blood diagnostics_relay plist-over-TCP client (hardware battery!)
+// ============================================================================
+
+pub fn plist_rpc(host: str, port: u16, xml_body: str) -> str
+    needs { std.sys.Net }
+    fails { RsdFailure }
+{
+    let ip = try {
+        std.sys.IpAddr.parse(host)?
+    } catch {
+        std.Malformed { .. } => { fail RsdFailure { message: "Invalid IP address: $host" } }
+    }
+    let addr = std.sys.SocketAddr.from_ip(ip, port)
+    let ts = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(ts))?
+    } catch {
+        std.sys.IoError { .. } => { fail RsdFailure { message: "Failed connecting to [$host]:$port" } }
+    }
+    let res = try {
+        let body = sb(xml_body)
+        let pkt = std.bytes.Bytes.with_capacity(4u64 + body.len())
+        push_u32_be(mut pkt, body.len().to_u32())
+        pkt.push_bytes(body.view_of())
+        send_all(fd, pkt.view_of())?
+
+        let rx = std.bytes.Bytes.with_capacity(65536u64)
+        let off: u64 = 0u64
+        off = recv_exact(fd, mut rx, off, 4u64)?
+        let rlen = read_u32_be(rx.view_of(), off).to_u64()
+        off = off + 4u64
+        if rlen > 16777216u64 {
+            fail RsdFailure { message: "Plist response too large: $rlen bytes" }
+        }
+        off = recv_exact(fd, mut rx, off, rlen)?
+        slice_str(rx.view_of(), off, off + rlen)
+    } catch {
+        RsdFailure { message } => {
+            std.sys.Net.close_quiet(move fd)
+            fail RsdFailure { message }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    res
+}
+
+pub fn rsd_battery_plist(host: str, rsd_port: u16, local_uuid: str) -> str
+    needs { std.sys.Net, std.sys.Process }
+    fails { RsdFailure }
+{
+    let peer = rsd_handshake_json(host, rsd_port, local_uuid)?
+    let v = try { std.json.Value.parse(peer)? } catch {
+        std.json.Bad { .. } => { fail RsdFailure { message: "Invalid peer_info JSON" } }
+    }
+    let .Some(svcs) = v.get_view("Services") else {
+        fail RsdFailure { message: "No Services dictionary in RSD peer_info" }
+    }
+    let .Some(diag) = svcs.get_view("com.apple.mobile.diagnostics_relay.shim.remote") else {
+        fail RsdFailure { message: "diagnostics_relay service not advertised by device" }
+    }
+    let port_s = bgcua.types.jstr(diag, "Port") ?? ""
+    let diag_port: u16 = match parse_u64_dec(port_s) {
+        .Some(n) if n > 0u64 && n <= 65535u64 => n.to_u16(),
+        _ => match bgcua.types.ji64(diag, "Port") {
+            .Some(n) if n > 0i64 && n <= 65535i64 => n.to_u16(),
+            _ => { fail RsdFailure { message: "diagnostics_relay missing valid Port" } }
+        }
+    }
+    let req = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Request</key><string>IORegistry</string><key>EntryClass</key><string>IOPMPowerSource</string></dict></plist>"
+    plist_rpc(host, diag_port, req)?
+}
