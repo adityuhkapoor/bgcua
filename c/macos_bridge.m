@@ -22,6 +22,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -36,6 +37,318 @@
 
 // Private macOS Accessibility bridge for exact AXUIElement -> CGWindowID matching.
 extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *windowID);
+
+typedef CGError (*BgSLPSGetFrontProcessFn)(ProcessSerialNumber *);
+typedef OSStatus (*BgGetProcessPIDFn)(const ProcessSerialNumber *, pid_t *);
+typedef CGError (*BgSLPSSetFrontProcessWithOptionsFn)(const ProcessSerialNumber *, uint32_t, uint32_t);
+typedef OSStatus (*BgGetProcessForPIDFn)(pid_t, ProcessSerialNumber *);
+
+typedef struct {
+    int32_t pid;
+    uint32_t wid;
+    ProcessSerialNumber psn;
+    int valid;
+} BgFocusSnap;
+
+static BgSLPSGetFrontProcessFn g_slps_get_front = NULL;
+static BgGetProcessPIDFn g_as_pid_of = NULL;
+static BgSLPSSetFrontProcessWithOptionsFn g_slps_set_front = NULL;
+static BgGetProcessForPIDFn g_as_psn_of = NULL;
+
+static void bg_init_focus_syms(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+        if (sl) {
+            g_slps_get_front = (BgSLPSGetFrontProcessFn)dlsym(sl, "_SLPSGetFrontProcess");
+            g_slps_set_front = (BgSLPSSetFrontProcessWithOptionsFn)dlsym(sl, "_SLPSSetFrontProcessWithOptions");
+        }
+        void *as = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY);
+        if (as) {
+            g_as_pid_of = (BgGetProcessPIDFn)dlsym(as, "GetProcessPID");
+            g_as_psn_of = (BgGetProcessForPIDFn)dlsym(as, "GetProcessForPID");
+        }
+    });
+}
+
+static int32_t bg_front_pid_fast(ProcessSerialNumber *outPsn) {
+    bg_init_focus_syms();
+    if (!g_slps_get_front || !g_as_pid_of) return 0;
+    ProcessSerialNumber psn = {0, 0};
+    if (g_slps_get_front(&psn) != kCGErrorSuccess) return 0;
+    pid_t pid = 0;
+    if (g_as_pid_of(&psn, &pid) != noErr) return 0;
+    if (outPsn) *outPsn = psn;
+    return (int32_t)pid;
+}
+
+static BgFocusSnap bg_focus_snapshot(void) {
+    BgFocusSnap snap = { 0, 0, {0, 0}, 0 };
+    int32_t pid = bg_front_pid_fast(&snap.psn);
+    if (pid <= 0) return snap;
+    snap.pid = pid;
+    snap.valid = 1;
+
+    CFArrayRef raw = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (raw) {
+        uint32_t fallbackWid = 0;
+        for (NSDictionary *entry in (__bridge_transfer NSArray *)raw) {
+            if ([entry[(id)kCGWindowOwnerPID] intValue] == pid &&
+                [entry[(id)kCGWindowLayer] integerValue] == 0) {
+                uint32_t cand = [entry[(id)kCGWindowNumber] unsignedIntValue];
+                if (fallbackWid == 0) fallbackWid = cand;
+                NSDictionary *b = entry[(id)kCGWindowBounds];
+                if ([b isKindOfClass:[NSDictionary class]] &&
+                    [b[@"Width"] doubleValue] >= 50.0 && [b[@"Height"] doubleValue] >= 50.0) {
+                    snap.wid = cand;
+                    break;
+                }
+            }
+        }
+        if (snap.wid == 0) snap.wid = fallbackWid;
+    }
+    return snap;
+}
+
+static void bg_focus_restore_fast(const BgFocusSnap *snap, AXUIElementRef prevAx, int sameApp) {
+    if (!snap || !snap->valid || snap->pid <= 0) return;
+    bg_init_focus_syms();
+    if (g_slps_set_front && g_as_psn_of) {
+        ProcessSerialNumber p = {0, 0};
+        if (g_as_psn_of(snap->pid, &p) == noErr) {
+            CGError ce = g_slps_set_front(&p, snap->wid, 0x200);
+            if (ce != kCGErrorSuccess) ce = g_slps_set_front(&p, snap->wid, 0x100);
+            if (ce != kCGErrorSuccess) (void)g_slps_set_front(&p, snap->wid, 0x0);
+        }
+    }
+    if (prevAx) {
+        if (sameApp) {
+            (void)AXUIElementSetAttributeValue(prevAx, kAXMainAttribute, kCFBooleanTrue);
+        }
+        (void)AXUIElementPerformAction(prevAx, kAXRaiseAction);
+    }
+}
+
+static AXUIElementRef ax_find_window(uint32_t wid, int32_t pid, NSString *titleHint);
+
+typedef struct {
+    BgFocusSnap prev;
+    _Atomic int32_t browserPid;
+    _Atomic uint32_t avoidWid;
+    _Atomic int32_t stopFlag;
+    AXUIElementRef prevAx;
+    uint32_t *beforeWidsArr;
+    size_t beforeWidsCount;
+    pthread_t thread;
+    int started;
+} BgFocusGuard;
+
+static int bg_wid_in_array(uint32_t wid, const uint32_t *arr, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (arr[i] == wid) return 1;
+    }
+    return 0;
+}
+
+static void bg_inspect_window_order(
+    pid_t bPid, uint32_t prevWid, uint32_t avoidWid,
+    uint32_t *outTopBrowserWid, int *outAvoidAbovePrev
+) {
+    if (outTopBrowserWid) *outTopBrowserWid = 0;
+    if (outAvoidAbovePrev) *outAvoidAbovePrev = 0;
+    CFArrayRef raw = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (!raw) return;
+    int seenPrev = 0;
+    int seenAvoid = 0;
+    uint32_t topB = 0;
+    for (NSDictionary *entry in (__bridge_transfer NSArray *)raw) {
+        if ([entry[(id)kCGWindowLayer] integerValue] != 0) continue;
+        uint32_t w = [entry[(id)kCGWindowNumber] unsignedIntValue];
+        int32_t owner = [entry[(id)kCGWindowOwnerPID] intValue];
+        if (topB == 0 && bPid > 0 && owner == (int32_t)bPid) {
+            NSDictionary *b = entry[(id)kCGWindowBounds];
+            if ([b isKindOfClass:[NSDictionary class]] &&
+                [b[@"Width"] doubleValue] >= 50.0 && [b[@"Height"] doubleValue] >= 50.0) {
+                topB = w;
+            }
+        }
+        if (w == prevWid && prevWid > 0) seenPrev = 1;
+        if (w == avoidWid && avoidWid > 0) {
+            seenAvoid = 1;
+            if (!seenPrev && outAvoidAbovePrev) *outAvoidAbovePrev = 1;
+        }
+        if (topB != 0 && (prevWid == 0 || seenPrev) && (avoidWid == 0 || seenAvoid)) break;
+    }
+    if (outTopBrowserWid) *outTopBrowserWid = topB;
+}
+
+static void *bg_focus_guard_thread(void *ctx) {
+    BgFocusGuard *g = (BgFocusGuard *)ctx;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    int32_t selfPid = (int32_t)getpid();
+    int tick = 0;
+    int otherAppTicks = 0;
+
+    while (!atomic_load_explicit(&g->stopFlag, memory_order_relaxed)) {
+        @autoreleasepool {
+            int32_t bPid = atomic_load_explicit(&g->browserPid, memory_order_relaxed);
+            uint32_t avoid = atomic_load_explicit(&g->avoidWid, memory_order_relaxed);
+            int32_t curPid = bg_front_pid_fast(NULL);
+
+            if (g->prev.valid && g->prev.pid > 0) {
+                if (g->prev.pid != bPid) {
+                    if (bPid > 0 && curPid == bPid) {
+                        otherAppTicks = 0;
+                        bg_focus_restore_fast(&g->prev, g->prevAx, 0);
+                    } else if (curPid > 0 && curPid != g->prev.pid && curPid != bPid && curPid != selfPid) {
+                        if (++otherAppTicks >= 6) {
+                            BgFocusSnap adopted = bg_focus_snapshot();
+                            if (adopted.valid && adopted.pid == curPid) {
+                                if (g->prevAx) { CFRelease(g->prevAx); g->prevAx = NULL; }
+                                g->prev = adopted;
+                                if (adopted.wid > 0) {
+                                    g->prevAx = ax_find_window(adopted.wid, adopted.pid, @"");
+                                    if (g->prevAx) AXUIElementSetMessagingTimeout(g->prevAx, 0.05f);
+                                }
+                            }
+                            otherAppTicks = 0;
+                        }
+                    } else {
+                        otherAppTicks = 0;
+                        if (avoid > 0 && g->prev.wid > 0 && (tick % 2 == 0)) {
+                            int avoidAbove = 0;
+                            bg_inspect_window_order(bPid, g->prev.wid, avoid, NULL, &avoidAbove);
+                            if (avoidAbove) {
+                                bg_focus_restore_fast(&g->prev, g->prevAx, 0);
+                            }
+                        }
+                    }
+                } else if (bPid > 0) {
+                    if (curPid > 0 && curPid != bPid && curPid != selfPid) {
+                        if (++otherAppTicks >= 6) {
+                            BgFocusSnap adopted = bg_focus_snapshot();
+                            if (adopted.valid && adopted.pid == curPid) {
+                                if (g->prevAx) { CFRelease(g->prevAx); g->prevAx = NULL; }
+                                g->prev = adopted;
+                                if (adopted.wid > 0) {
+                                    g->prevAx = ax_find_window(adopted.wid, adopted.pid, @"");
+                                    if (g->prevAx) AXUIElementSetMessagingTimeout(g->prevAx, 0.05f);
+                                }
+                            }
+                            otherAppTicks = 0;
+                        }
+                    } else if (curPid == bPid && (tick % 2 == 0)) {
+                        otherAppTicks = 0;
+                        uint32_t topB = 0;
+                        bg_inspect_window_order(bPid, g->prev.wid, avoid, &topB, NULL);
+                        if (topB != 0 && topB != g->prev.wid) {
+                            int isTargetIntruder = (avoid > 0 && topB == avoid) ||
+                                (g->beforeWidsCount > 0 && !bg_wid_in_array(topB, g->beforeWidsArr, g->beforeWidsCount));
+                            if (isTargetIntruder) {
+                                bg_focus_restore_fast(&g->prev, g->prevAx, 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tick++;
+        usleep(500);
+    }
+    return NULL;
+}
+
+static void bg_focus_guard_start(
+    BgFocusGuard *g,
+    BgFocusSnap prev,
+    pid_t browserPid,
+    NSSet<NSNumber *> *beforeWids,
+    uint32_t avoidWid
+) {
+    memset(g, 0, sizeof(*g));
+    g->prev = prev;
+    atomic_init(&g->browserPid, (int32_t)browserPid);
+    atomic_init(&g->avoidWid, avoidWid);
+    atomic_init(&g->stopFlag, 0);
+    if (!prev.valid || prev.pid <= 0) return;
+    if (prev.wid > 0) {
+        g->prevAx = ax_find_window(prev.wid, prev.pid, @"");
+        if (g->prevAx) AXUIElementSetMessagingTimeout(g->prevAx, 0.05f);
+    }
+    if (beforeWids.count > 0) {
+        g->beforeWidsArr = (uint32_t *)calloc(beforeWids.count, sizeof(uint32_t));
+        if (g->beforeWidsArr) {
+            size_t idx = 0;
+            for (NSNumber *n in beforeWids) {
+                g->beforeWidsArr[idx++] = n.unsignedIntValue;
+            }
+            g->beforeWidsCount = idx;
+        }
+    }
+    if (pthread_create(&g->thread, NULL, bg_focus_guard_thread, g) == 0) {
+        g->started = 1;
+    }
+}
+
+static void bg_focus_guard_stop(BgFocusGuard *g) {
+    if (!g) return;
+    if (g->started) {
+        atomic_store_explicit(&g->stopFlag, 1, memory_order_relaxed);
+        pthread_join(g->thread, NULL);
+        g->started = 0;
+    }
+    if (g->prevAx) {
+        CFRelease(g->prevAx);
+        g->prevAx = NULL;
+    }
+    if (g->beforeWidsArr) {
+        free(g->beforeWidsArr);
+        g->beforeWidsArr = NULL;
+        g->beforeWidsCount = 0;
+    }
+}
+
+static pid_t bg_find_running_chromium_pid(void) {
+    static NSArray<NSString *> *bundles = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        bundles = @[
+            @"com.google.Chrome",
+            @"com.brave.Browser",
+            @"org.chromium.Chromium",
+            @"company.thebrowser.Browser",
+            @"com.microsoft.edgemac"
+        ];
+    });
+    for (NSString *bid in bundles) {
+        NSRunningApplication *r = [NSRunningApplication runningApplicationsWithBundleIdentifier:bid].firstObject;
+        if (r && r.processIdentifier > 0) return r.processIdentifier;
+    }
+    return 0;
+}
+
+static NSSet<NSNumber *> *bg_wids_for_pid(pid_t pid) {
+    NSMutableSet *s = [NSMutableSet set];
+    if (pid <= 0) return s;
+    CFArrayRef raw = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (!raw) return s;
+    for (NSDictionary *entry in (__bridge_transfer NSArray *)raw) {
+        if ([entry[(id)kCGWindowOwnerPID] intValue] == (int)pid &&
+            [entry[(id)kCGWindowLayer] integerValue] == 0) {
+            [s addObject:entry[(id)kCGWindowNumber]];
+        }
+    }
+    return s;
+}
 
 // ============================================================================
 // 1. Opaque Handle-Based UTF-8 Result Buffers (Zero raw pointers in Blood)
@@ -2795,9 +3108,23 @@ int32_t bgcua_sys_ax_set_value_from_file(
 }
 
 int32_t bgcua_sys_ax_focus(uint64_t el_handle) {
-    AXUIElementRef el = ax_get_handle(el_handle);
-    if (!el) return 0;
-    return AXUIElementSetAttributeValue(el, kAXFocusedAttribute, kCFBooleanTrue) == kAXErrorSuccess ? 1 : 0;
+    @autoreleasepool {
+        AXUIElementRef el = ax_get_handle(el_handle);
+        if (!el) return 0;
+        BgFocusSnap prev = bg_focus_snapshot();
+        pid_t elPid = 0;
+        (void)AXUIElementGetPid(el, &elPid);
+        int32_t ok = AXUIElementSetAttributeValue(el, kAXFocusedAttribute, kCFBooleanTrue) == kAXErrorSuccess ? 1 : 0;
+        if (prev.valid && elPid > 0 && prev.pid != (int32_t)elPid) {
+            BgFocusSnap cur = bg_focus_snapshot();
+            if (cur.valid && cur.pid == (int32_t)elPid) {
+                AXUIElementRef prevAx = (prev.wid > 0) ? ax_find_window(prev.wid, prev.pid, @"") : NULL;
+                bg_focus_restore_fast(&prev, prevAx, 0);
+                if (prevAx) CFRelease(prevAx);
+            }
+        }
+        return ok;
+    }
 }
 
 int32_t bgcua_sys_ax_element_pid(uint64_t el_handle) {
@@ -2867,60 +3194,73 @@ static void bg_post_event(CGEventRef ev, int32_t pid, uint32_t wid) {
 }
 
 int32_t bgcua_sys_click_at(int32_t pid, uint32_t wid, double x, double y, int32_t right, int32_t double_click, int32_t primer) {
-    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-    CGPoint pt = CGPointMake(x, y);
-    CGMouseButton btn = right ? kCGMouseButtonRight : kCGMouseButtonLeft;
-    CGEventType downType = right ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
-    CGEventType upType = right ? kCGEventRightMouseUp : kCGEventLeftMouseUp;
-    int clicks = double_click ? 2 : 1;
-
-    if (primer) {
-        CGPoint off = CGPointMake(-1, -1);
-        CGEventRef pd = CGEventCreateMouseEvent(src, kCGEventLeftMouseDown, off, kCGMouseButtonLeft);
-        CGEventRef pu = CGEventCreateMouseEvent(src, kCGEventLeftMouseUp, off, kCGMouseButtonLeft);
-        if (pd && pu) {
-            CGEventSetIntegerValueField(pd, kCGMouseEventNumber, ++g_event_seq);
-            CGEventSetIntegerValueField(pu, kCGMouseEventNumber, ++g_event_seq);
-            bg_post_event(pd, pid, wid);
-            usleep(6000);
-            bg_post_event(pu, pid, wid);
-            usleep(6000);
+    @autoreleasepool {
+        BgFocusSnap prev = bg_focus_snapshot();
+        BgFocusGuard guard;
+        BOOL guardActive = NO;
+        if (prev.valid && pid > 0 && (prev.pid != pid || (wid > 0 && prev.wid != wid))) {
+            bg_focus_guard_start(&guard, prev, (pid_t)pid, nil, (prev.wid != wid) ? wid : 0);
+            guardActive = YES;
         }
-        if (pd) CFRelease(pd);
-        if (pu) CFRelease(pu);
-    }
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        CGPoint pt = CGPointMake(x, y);
+        CGMouseButton btn = right ? kCGMouseButtonRight : kCGMouseButtonLeft;
+        CGEventType downType = right ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
+        CGEventType upType = right ? kCGEventRightMouseUp : kCGEventLeftMouseUp;
+        int clicks = double_click ? 2 : 1;
 
-    CGEventRef move = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, btn);
-    if (move) {
-        bg_post_event(move, pid, wid);
-        CFRelease(move);
-        usleep(12000);
-    }
-
-    int32_t ok = 1;
-    for (int c = 1; c <= clicks; c++) {
-        int64_t num = ++g_event_seq;
-        CGEventRef down = CGEventCreateMouseEvent(src, downType, pt, btn);
-        CGEventRef up = CGEventCreateMouseEvent(src, upType, pt, btn);
-        if (!down || !up) {
-            if (down) CFRelease(down);
-            if (up) CFRelease(up);
-            ok = 0;
-            break;
+        if (primer) {
+            CGPoint off = CGPointMake(-1, -1);
+            CGEventRef pd = CGEventCreateMouseEvent(src, kCGEventLeftMouseDown, off, kCGMouseButtonLeft);
+            CGEventRef pu = CGEventCreateMouseEvent(src, kCGEventLeftMouseUp, off, kCGMouseButtonLeft);
+            if (pd && pu) {
+                CGEventSetIntegerValueField(pd, kCGMouseEventNumber, ++g_event_seq);
+                CGEventSetIntegerValueField(pu, kCGMouseEventNumber, ++g_event_seq);
+                bg_post_event(pd, pid, wid);
+                usleep(6000);
+                bg_post_event(pu, pid, wid);
+                usleep(6000);
+            }
+            if (pd) CFRelease(pd);
+            if (pu) CFRelease(pu);
         }
-        CGEventSetIntegerValueField(down, kCGMouseEventClickState, c);
-        CGEventSetIntegerValueField(up, kCGMouseEventClickState, c);
-        CGEventSetIntegerValueField(down, kCGMouseEventNumber, num);
-        CGEventSetIntegerValueField(up, kCGMouseEventNumber, num);
-        bg_post_event(down, pid, wid);
-        usleep(20000);
-        bg_post_event(up, pid, wid);
-        CFRelease(down);
-        CFRelease(up);
-        if (c < clicks) usleep(35000);
+
+        CGEventRef move = CGEventCreateMouseEvent(src, kCGEventMouseMoved, pt, btn);
+        if (move) {
+            bg_post_event(move, pid, wid);
+            CFRelease(move);
+            usleep(12000);
+        }
+
+        int32_t ok = 1;
+        for (int c = 1; c <= clicks; c++) {
+            int64_t num = ++g_event_seq;
+            CGEventRef down = CGEventCreateMouseEvent(src, downType, pt, btn);
+            CGEventRef up = CGEventCreateMouseEvent(src, upType, pt, btn);
+            if (!down || !up) {
+                if (down) CFRelease(down);
+                if (up) CFRelease(up);
+                ok = 0;
+                break;
+            }
+            CGEventSetIntegerValueField(down, kCGMouseEventClickState, c);
+            CGEventSetIntegerValueField(up, kCGMouseEventClickState, c);
+            CGEventSetIntegerValueField(down, kCGMouseEventNumber, num);
+            CGEventSetIntegerValueField(up, kCGMouseEventNumber, num);
+            bg_post_event(down, pid, wid);
+            usleep(20000);
+            bg_post_event(up, pid, wid);
+            CFRelease(down);
+            CFRelease(up);
+            if (c < clicks) usleep(35000);
+        }
+        if (src) CFRelease(src);
+        if (guardActive) {
+            usleep(30000);
+            bg_focus_guard_stop(&guard);
+        }
+        return ok;
     }
-    if (src) CFRelease(src);
-    return ok;
 }
 
 int32_t bgcua_sys_scroll_at(int32_t pid, uint32_t wid, double x, double y, int32_t delta_y, int32_t delta_x) {
@@ -4207,28 +4547,64 @@ static uint64_t sock_roundtrip(const char *sock_path, const uint8_t *payload, si
     return sock_roundtrip_connected(fd, payload, payload_len, timeout_ms);
 }
 
+static BOOL sock_req_needs_focus_guard(const uint8_t *req_ptr, size_t req_len, BOOL *outIsWindowLifecycle) {
+    if (outIsWindowLifecycle) *outIsWindowLifecycle = NO;
+    if (!req_ptr || req_len == 0) return NO;
+    NSString *s = nsstr_from_slice(req_ptr, req_len);
+    if ([s containsString:@"\"cmd\":\"make_window\""] || [s containsString:@"\"cmd\":\"close_window\""]) {
+        if (outIsWindowLifecycle) *outIsWindowLifecycle = YES;
+        return YES;
+    }
+    return [s containsString:@"\"cmd\":\"load\""] ||
+           [s containsString:@"\"cmd\":\"click_live\""] ||
+           [s containsString:@"\"cmd\":\"fill_live\""] ||
+           [s containsString:@"\"cmd\":\"click_at\""] ||
+           [s containsString:@"\"cmd\":\"fill_at\""] ||
+           [s containsString:@"\"cmd\":\"key\""];
+}
+
 uint64_t bgcua_sys_sock_call(
     const uint8_t *sock_ptr, size_t sock_len,
     const uint8_t *req_ptr, size_t req_len,
     int64_t timeout_ms
 ) {
-    if (!sock_ptr || sock_len == 0 || !req_ptr || req_len == 0) return 0;
-    char *sock_path = (char *)malloc(sock_len + 1);
-    uint8_t *payload = (uint8_t *)malloc(req_len + 1);
-    if (!sock_path || !payload) {
+    @autoreleasepool {
+        if (!sock_ptr || sock_len == 0 || !req_ptr || req_len == 0) return 0;
+        char *sock_path = (char *)malloc(sock_len + 1);
+        uint8_t *payload = (uint8_t *)malloc(req_len + 1);
+        if (!sock_path || !payload) {
+            free(sock_path);
+            free(payload);
+            return 0;
+        }
+        memcpy(sock_path, sock_ptr, sock_len);
+        sock_path[sock_len] = '\0';
+        memcpy(payload, req_ptr, req_len);
+        payload[req_len] = '\n';
+
+        BOOL isLifecycle = NO;
+        BOOL useGuard = sock_req_needs_focus_guard(req_ptr, req_len, &isLifecycle);
+        BgFocusGuard guard;
+        BOOL guardActive = NO;
+        if (useGuard) {
+            pid_t bPid = bg_find_running_chromium_pid();
+            if (bPid > 0) {
+                BgFocusSnap prev = bg_focus_snapshot();
+                NSSet<NSNumber *> *beforeWids = isLifecycle ? bg_wids_for_pid(bPid) : nil;
+                bg_focus_guard_start(&guard, prev, bPid, beforeWids, 0);
+                guardActive = YES;
+            }
+        }
+
+        uint64_t h = sock_roundtrip(sock_path, payload, req_len + 1, timeout_ms);
+        if (guardActive) {
+            if (isLifecycle) usleep(150000);
+            bg_focus_guard_stop(&guard);
+        }
         free(sock_path);
         free(payload);
-        return 0;
+        return h;
     }
-    memcpy(sock_path, sock_ptr, sock_len);
-    sock_path[sock_len] = '\0';
-    memcpy(payload, req_ptr, req_len);
-    payload[req_len] = '\n';
-
-    uint64_t h = sock_roundtrip(sock_path, payload, req_len + 1, timeout_ms);
-    free(sock_path);
-    free(payload);
-    return h;
 }
 
 // Splices Base64(secret_file) into placeholder inside req_tmpl, sends over the first-party
@@ -4289,7 +4665,16 @@ uint64_t bgcua_sys_sock_call_secret(
         memcpy(payload + prefix_len + b64_len, match + ph_len, suffix_len);
         payload[total_len - 1] = '\n';
 
+        BgFocusGuard guard;
+        BOOL guardActive = NO;
+        pid_t bPid = bg_find_running_chromium_pid();
+        if (bPid > 0) {
+            bg_focus_guard_start(&guard, bg_focus_snapshot(), bPid, nil, 0);
+            guardActive = YES;
+        }
+
         uint64_t h = sock_roundtrip_connected(fd, payload, total_len, timeout_ms);
+        if (guardActive) bg_focus_guard_stop(&guard);
         secret_secure_zero(payload, total_len);
         free(payload);
         secret_secure_zero(sec_bytes, sec_len + 1);
