@@ -414,6 +414,7 @@ pub fn run_single(
                 return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err_msg)
             }
             let cap_path = bgcua.types.jstr(parsed, "path") ?? out_path
+            let cap_method = bgcua.types.jstr(parsed, "method") ?? "screencapturekit"
             let cap_w = bgcua.types.ji64(parsed, "width") ?? 0i64
             let cap_h = bgcua.types.ji64(parsed, "height") ?? 0i64
             let cap_el = bgcua.types.jf64(parsed, "elapsedMs") ?? 0.0
@@ -422,7 +423,7 @@ pub fn run_single(
                 op: req.op.clone(),
                 ok: true,
                 elapsed_ms: elapsed_ms(timer),
-                method: .Some("screencapturekit"),
+                method: .Some(cap_method),
                 message: .None,
                 node_json: .None,
                 tree_json: .None,
@@ -770,6 +771,29 @@ pub fn run_single(
                 method: .Some("cg_pid_scroll(pid=$target_pid)"), message: .None,
                 node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
             }
+        }
+
+        "menu" => {
+            if req.path.is_empty() {
+                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "path required (array of menu titles or 'Menu > Item')")
+            }
+            let path_json = bgcua.types.encode_str_vec_json(req.path)
+            let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.ax_menu_press(win.pid, path_json)) else {
+                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Menu action failed")
+            }
+            let parsed = try {
+                std.json.Value.parse(raw)?
+            } catch {
+                std.json.Bad { .. } => {
+                    return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Menu action returned invalid JSON")
+                }
+            }
+            if bgcua.types.jbool(parsed, "ok") ?? false {
+                let act = bgcua.types.jstr(parsed, "actionUsed") ?? "AXPress"
+                return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "ax_menu:$act")
+            }
+            let err_msg = bgcua.types.jstr(parsed, "error") ?? "Menu action failed"
+            bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err_msg)
         }
 
         "key" => {

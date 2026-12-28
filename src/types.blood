@@ -70,6 +70,7 @@ pub struct ActionRequest {
     pub delta_y: Option<i32>,
     pub key: Option<str>,
     pub modifiers: Vec<str>,
+    pub path: Vec<str>,
     pub delivery: Option<str>,
     pub timeout_ms: Option<i64>,
     pub filter: Option<str>,
@@ -113,6 +114,7 @@ pub fn ActionRequest.new(op: str) -> ActionRequest {
         delta_y: .None,
         key: .None,
         modifiers: [],
+        path: [],
         delivery: .None,
         timeout_ms: .None,
         filter: .None,
@@ -443,6 +445,41 @@ pub fn encode_outcomes_json(list: Vec<ActionOutcome>) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
 }
 
+pub fn parse_menu_path(v: std.json.Value, key: str) -> Vec<str> {
+    match v.get_view(key) {
+        .Some(fv) => {
+            if fv.is_array() {
+                return jstr_vec(v, key)
+            }
+            if fv.as_str() is .Some(s) {
+                let out: Vec<str> = []
+                for part in s.split(">") {
+                    let t = part.trim()
+                    if !t.is_empty() {
+                        out.push(t.clone())
+                    }
+                }
+                return out
+            }
+            []
+        }
+        .None => [],
+    }
+}
+
+pub fn encode_str_vec_json(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_json_str(mut out, items[i])
+        i = i + 1u64
+    }
+    out.push_byte(']')
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
 pub fn parse_action_request(v: std.json.Value, forced_op: Option<str>) -> Option<ActionRequest> {
     if !v.is_object() { return .None }
     let op = match forced_op {
@@ -480,6 +517,7 @@ pub fn parse_action_request(v: std.json.Value, forced_op: Option<str>) -> Option
     req.delta_y = ji32(v, "deltaY")
     req.key = jstr(v, "key")
     req.modifiers = jstr_vec(v, "modifiers")
+    req.path = parse_menu_path(v, "path")
     req.delivery = jstr(v, "delivery")
     req.timeout_ms = ji64(v, "timeoutMs")
     req.filter = jstr(v, "filter")
