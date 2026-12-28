@@ -367,3 +367,20 @@ test "fail-closed human verification challenge detection" {
     assert strict_out.code is .Some(code) && code == "HUMAN_VERIFICATION_REQUIRED"
     assert strict_out.challenge_json is .Some(cj) && cj.contains("\"kind\":\"captcha\"")
 }
+
+test "file_dialog request parsing and fail-closed nonexistent path" {
+    provide { std.sys.Host, bgcua.macos.MacSys } {
+        let parsed = std.json.Value.parse("{\"op\":\"file_dialog\",\"wid\":123,\"path\":\"/tmp/bgcua-nonexistent-dir-99999\",\"confirm\":true,\"confirmButton\":\"Select\",\"timeoutMs\":1000}")?
+        let req_opt = bgcua.types.parse_action_request(parsed, .None)
+        assert req_opt is .Some(req) && req.op == "file_dialog"
+            && (req.path is .Some(p) && p == "/tmp/bgcua-nonexistent-dir-99999")
+            && (req.confirm is .Some(c) && c)
+            && (req.confirm_button is .Some(b) && b == "Select")
+
+        // Nonexistent target path fails fast inside C without touching any window
+        let raw = bgcua.macos.take_buf(bgcua.macos.MacSys.ax_file_dialog(
+            123u32, 99999i32, "", "/tmp/bgcua-nonexistent-dir-99999", 1i32, "", 500i64,
+        )) ?? ""
+        assert raw.contains("\"ok\":false") && raw.contains("does not exist")
+    }
+}

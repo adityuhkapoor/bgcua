@@ -76,6 +76,9 @@ pub struct ActionRequest {
     pub filter: Option<str>,
     pub interactive_only: Option<bool>,
     pub out_path: Option<str>,
+    pub path: Option<str>,
+    pub confirm: Option<bool>,
+    pub confirm_button: Option<str>,
     pub max_width: Option<i32>,
     pub ms: Option<i64>,
     pub url: Option<str>,
@@ -122,6 +125,9 @@ pub fn ActionRequest.new(op: str) -> ActionRequest {
         filter: .None,
         interactive_only: .None,
         out_path: .None,
+        path: .None,
+        confirm: .None,
+        confirm_button: .None,
         max_width: .None,
         ms: .None,
         url: .None,
@@ -519,6 +525,9 @@ pub fn parse_action_request(v: std.json.Value, forced_op: Option<str>) -> Option
     req.filter = jstr(v, "filter")
     req.interactive_only = jbool(v, "interactiveOnly")
     req.out_path = jstr(v, "outPath")
+    req.path = jstr(v, "path")
+    req.confirm = jbool(v, "confirm")
+    req.confirm_button = jstr(v, "confirmButton")
     req.max_width = ji32(v, "maxWidth")
     req.ms = ji64(v, "ms")
     req.url = jstr(v, "url")

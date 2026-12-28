@@ -42,7 +42,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "pid": {"type": "integer"},
         "app": {"type": "string"},
         "titleContains": {"type": "string"},
-        "scope": {"type": "string", "enum": ["content", "window"]},
+        "scope": {"type": "string", "enum": ["content", "window", "sheet"]},
         "maxChars": {"type": "integer", "description": "Default 20000"},
         "stopOnChallenge": {"type": "boolean", "description": "Fail closed with code HUMAN_VERIFICATION_REQUIRED if a CAPTCHA, 2FA, or security challenge is detected (default false)"}
       }
@@ -80,7 +80,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "pid": {"type": "integer"},
         "app": {"type": "string"},
         "titleContains": {"type": "string"},
-        "scope": {"type": "string", "enum": ["content", "window"], "description": "content (default, skips Chrome bookmarks/toolbars) or window"},
+        "scope": {"type": "string", "enum": ["content", "window", "sheet"], "description": "content (default, skips Chrome bookmarks/toolbars), sheet (attached AXSheet / NSOpenPanel), or window"},
         "interactiveOnly": {"type": "boolean"},
         "filter": {"type": "string", "description": "Pipe-separated case-insensitive filter (e.g. 'Sign|Enable|Close')"},
         "maxDepth": {"type": "integer"},
@@ -105,17 +105,17 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_act",
-    "description": "Perform one background UI action (press, select, fill, click_at, key, scroll) without moving the cursor or stealing window focus. Prefers direct AXPress/AXSelected (~2ms) with trusted CDP input routing for bridged browser windows (immune to occluded same-PID windows and React/MUI controlled inputs/menus) and PID-targeted CGEvent fallback for native apps.",
+    "description": "Perform one background UI action (press, select, fill, click_at, key, scroll, file_dialog) without moving the cursor or stealing window focus. Prefers direct AXPress/AXSelected (~2ms) with trusted CDP input routing for bridged browser windows (immune to occluded same-PID windows and React/MUI controlled inputs/menus), pure-AX background NSOpenPanel navigation (file_dialog), and PID-targeted CGEvent fallback for native apps.",
     "inputSchema": {
       "type": "object",
       "required": ["op"],
       "properties": {
-        "op": {"type": "string", "enum": ["press", "select", "fill", "click_at", "key", "scroll"]},
+        "op": {"type": "string", "enum": ["press", "select", "fill", "click_at", "key", "scroll", "file_dialog"]},
         "wid": {"type": "integer"},
         "pid": {"type": "integer"},
         "app": {"type": "string"},
         "titleContains": {"type": "string"},
-        "scope": {"type": "string", "enum": ["content", "window"]},
+        "scope": {"type": "string", "enum": ["content", "window", "sheet"]},
         "snapshotId": {"type": "string"},
         "id": {"type": "string", "description": "Element ID from bgcua_tree (e.g. e12)"},
         "role": {"type": "string"},
@@ -140,7 +140,11 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "deltaY": {"type": "integer"},
         "key": {"type": "string"},
         "modifiers": {"type": "array", "items": {"type": "string"}},
-        "delivery": {"type": "string", "enum": ["auto", "ax", "event"]}
+        "delivery": {"type": "string", "enum": ["auto", "ax", "event"]},
+        "path": {"type": "string", "description": "Target file or directory path for op=file_dialog (navigates attached NSOpenPanel/NSSavePanel purely via AX with zero foregrounding)"},
+        "confirm": {"type": "boolean", "description": "Press the sheet's default confirm button (Select/Open) after selecting path in op=file_dialog (default true)"},
+        "confirmButton": {"type": "string", "description": "Optional explicit confirm button title for op=file_dialog"},
+        "timeoutMs": {"type": "integer", "description": "Sheet wait timeout in ms for op=file_dialog (default 5000)"}
       }
     }
   },
@@ -156,7 +160,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "pid": {"type": "integer"},
         "app": {"type": "string"},
         "titleContains": {"type": "string"},
-        "scope": {"type": "string", "enum": ["content", "window"]},
+        "scope": {"type": "string", "enum": ["content", "window", "sheet"]},
         "role": {"type": "string"},
         "text": {"type": "string", "description": "Case-insensitive match (supports pipe-separated alternatives like 'Saved|Updated')"},
         "exactText": {"type": "string"},
