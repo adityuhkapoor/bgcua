@@ -1,6 +1,6 @@
 Package {
     name: "bgcua"
-    version: "1.1.0"
+    version: "2.0.0"
     entry: "bgcua.main"
     ffi: Ffi {
         symbols: ["bgcua_sys_*"]

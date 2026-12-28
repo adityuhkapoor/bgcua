@@ -4,71 +4,66 @@ priv fn sample_windows() -> Vec<bgcua.types.WindowInfo> {
     [
         bgcua.types.WindowInfo {
             wid: 101u32, pid: 10i32, app: "Google Chrome", bundle_id: "com.google.Chrome",
+            profile: "Aditya",
             title: "Docs - Google Chrome", x: 0.0, y: 33.0, w: 1200.0, h: 800.0, on_screen: true, layer: 0i64,
         },
         bgcua.types.WindowInfo {
             wid: 102u32, pid: 10i32, app: "Google Chrome", bundle_id: "com.google.Chrome",
+            profile: "Order",
             title: "Background Tab", x: 10.0, y: 40.0, w: 1400.0, h: 900.0, on_screen: false, layer: 0i64,
         },
         bgcua.types.WindowInfo {
             wid: 201u32, pid: 20i32, app: "System Settings", bundle_id: "com.apple.systempreferences",
+            profile: "",
             title: "", x: 0.0, y: 33.0, w: 723.0, h: 888.0, on_screen: true, layer: 0i64,
         },
         bgcua.types.WindowInfo {
             wid: 301u32, pid: 30i32, app: "Terminal", bundle_id: "com.apple.Terminal",
+            profile: "",
             title: "zsh", x: 100.0, y: 100.0, w: 800.0, h: 500.0, on_screen: true, layer: 0i64,
         },
     ]
 }
 
-test "window resolution prefers exact wid and refuses missing wid or empty selector" {
+test "window resolution prefers exact wid, filters by profile, and refuses missing wid or empty selector" {
     let wins = sample_windows()
     // Empty selector is refused
     let none_empty = bgcua.windows.resolve_from_list(wins, bgcua.types.WindowSelector.empty())
     assert none_empty.is_none()
 
     // Exact wid resolves even if title is empty
-    let sel_wid = bgcua.types.WindowSelector { wid: .Some(201u32), pid: .None, app: .None, title_contains: .None }
+    let sel_wid = bgcua.types.WindowSelector { wid: .Some(201u32), ..bgcua.types.WindowSelector.empty() }
     let hit_wid = bgcua.windows.resolve_from_list(wins, sel_wid)
     assert hit_wid is .Some(w) && w.wid == 201u32
 
     // Missing wid never falls through
-    let sel_missing = bgcua.types.WindowSelector { wid: .Some(9999u32), pid: .None, app: .Some("Chrome"), title_contains: .None }
+    let sel_missing = bgcua.types.WindowSelector { wid: .Some(9999u32), app: .Some("Chrome"), ..bgcua.types.WindowSelector.empty() }
     assert bgcua.windows.resolve_from_list(wins, sel_missing).is_none()
 
     // On-screen window wins over larger off-screen window
-    let sel_chrome = bgcua.types.WindowSelector { wid: .None, pid: .None, app: .Some("chrome"), title_contains: .None }
+    let sel_chrome = bgcua.types.WindowSelector { app: .Some("chrome"), ..bgcua.types.WindowSelector.empty() }
     let hit_chrome = bgcua.windows.resolve_from_list(wins, sel_chrome)
     assert hit_chrome is .Some(w) && w.wid == 101u32
 
+    // Profile filter selects exact profile window
+    let sel_prof = bgcua.types.WindowSelector { profile: .Some("order"), ..bgcua.types.WindowSelector.empty() }
+    let hit_prof = bgcua.windows.resolve_from_list(wins, sel_prof)
+    assert hit_prof is .Some(w) && w.wid == 102u32
+
     // Untitled fallback works when matching by app without titleContains
-    let sel_settings = bgcua.types.WindowSelector { wid: .None, pid: .None, app: .Some("System Settings"), title_contains: .None }
+    let sel_settings = bgcua.types.WindowSelector { app: .Some("System Settings"), ..bgcua.types.WindowSelector.empty() }
     let hit_settings = bgcua.windows.resolve_from_list(wins, sel_settings)
     assert hit_settings is .Some(w) && w.wid == 201u32
 }
 
-test "cdp key spec and macos keycodes and modifiers" {
-    let enter = bgcua.bridge.cdp_key_spec("Return", [])
-    assert enter.key == "Enter"
-    assert enter.code == "Enter"
-    assert enter.vk == 13i64
-    assert enter.text is .Some(t) && t == "\r"
-    assert enter.mod_mask == 0i64
-
-    let cmd_k = bgcua.bridge.cdp_key_spec("k", ["cmd", "shift"])
-    assert cmd_k.key == "K"
-    assert cmd_k.code == "KeyK"
-    assert cmd_k.vk == 75i64
-    assert cmd_k.text.is_none()
-    assert cmd_k.mod_mask == 12i64
-
+test "macos keycodes and modifiers" {
     assert bgcua.macos.key_code_for("Return") is .Some(c) && c == 36u16
     assert bgcua.macos.key_code_for("escape") is .Some(c) && c == 53u16
     assert bgcua.macos.key_code_for("a") is .Some(c) && c == 0u16
     assert bgcua.macos.modifier_mask_for(["cmd", "shift"]) == (0x100000u64 | 0x20000u64)
 }
 
-test "browser url check, chromium check, and dock placement" {
+test "browser url check, browser detection, and dock placement" {
     let ok_https = try { bgcua.browser.check_url("https://example.com")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
     let ok_http = try { bgcua.browser.check_url("http://127.0.0.1:8080/")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
     let bad_file = try { bgcua.browser.check_url("file:///etc/passwd")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
@@ -77,6 +72,11 @@ test "browser url check, chromium check, and dock placement" {
     assert ok_http
     assert !bad_file
     assert !bad_empty
+
+    let wins = sample_windows()
+    assert bgcua.browser.is_chromium(wins[0u64])
+    assert bgcua.browser.is_browser(wins[0u64])
+    assert !bgcua.browser.is_browser(wins[3u64])
 
     let dock = bgcua.types.RectInfo { x: 100.0, y: 900.0, w: 1300.0, h: 60.0 }
     let placed = bgcua.browser.compute_placement(900.0, 700.0, .Some(dock))
@@ -90,17 +90,11 @@ test "browser url check, chromium check, and dock placement" {
     assert fallback.y == 60.0
 }
 
-test "executor safety guards and role routing" {
+test "executor safety guards and read-only ops" {
     assert bgcua.executor.is_blocked_cmd_n("n", ["cmd"])
     assert bgcua.executor.is_blocked_cmd_n("N", ["Command", "shift"])
     assert !bgcua.executor.is_blocked_cmd_n("n", ["ctrl"])
     assert !bgcua.executor.is_blocked_cmd_n("t", ["cmd"])
-
-    assert bgcua.executor.web_role_prefers_cdp("AXMenuItem")
-    assert bgcua.executor.web_role_prefers_cdp("AXRow")
-    assert bgcua.executor.web_role_prefers_cdp("AXOutlineRow")
-    assert bgcua.executor.web_role_prefers_cdp("AXCell")
-    assert !bgcua.executor.web_role_prefers_cdp("AXButton")
 
     assert bgcua.executor.is_read_only_op("tree")
     assert bgcua.executor.is_read_only_op("text")
@@ -109,14 +103,14 @@ test "executor safety guards and role routing" {
     assert !bgcua.executor.is_read_only_op("close")
 }
 
-test "mcp json-rpc initialize, ping, tools/list, and unknown method" {
+test "mcp json-rpc initialize, ping, tools/list (12 tools), and unknown method" {
     provide { std.sys.Host, bgcua.macos.MacSys } {
         let state = bgcua.types.BridgeState.new()
         let init_resp = bgcua.mcp.handle_rpc_line(
             mut state,
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
         )
-        assert init_resp is .Some(s) && s.contains("\"name\":\"bgcua\"") && s.contains("\"version\":\"1.1.0\"")
+        assert init_resp is .Some(s) && s.contains("\"name\":\"bgcua\"") && s.contains("\"version\":\"2.0.0\"")
 
         let notif = bgcua.mcp.handle_rpc_line(mut state, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
         assert notif.is_none()
@@ -127,10 +121,12 @@ test "mcp json-rpc initialize, ping, tools/list, and unknown method" {
         let list = bgcua.mcp.handle_rpc_line(mut state, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}")
         assert list.is_some()
         let unknown = bgcua.mcp.handle_rpc_line(mut state, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nope/method\"}")
-        bgcua.bridge.shutdown(move state)
 
         assert unknown is .Some(s) && s.contains("-32601")
         let list_str = list ?? ""
+        assert list_str.contains("bgcua_profiles")
+        assert list_str.contains("bgcua_tabs")
+        assert !list_str.contains("BrowserMCP")
         let parsed = std.json.Value.parse(list_str)?
         let tools_len = match parsed.get_view("result") {
             .Some(rv) => match rv.get_view("tools") {
@@ -139,7 +135,7 @@ test "mcp json-rpc initialize, ping, tools/list, and unknown method" {
             },
             .None => 0u64,
         }
-        assert tools_len == 10u64
+        assert tools_len == 12u64
     }
 }
 
@@ -148,8 +144,7 @@ test "sleep batch and json roundtrip" {
         let state = bgcua.types.BridgeState.new()
         let req = bgcua.types.ActionRequest.new("sleep")
         req.ms = .Some(10i64)
-        let out = bgcua.executor.run_batch(mut state, [move req], .None, true)
-        bgcua.bridge.shutdown(move state)
+        let out = bgcua.executor.run_batch(mut state, [move req], .None, .None, true)
         assert out.len() == 1u64
         assert out[0u64].ok
         let json = bgcua.types.encode_outcomes_json(out)
