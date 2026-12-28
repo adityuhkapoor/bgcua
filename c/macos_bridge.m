@@ -73,6 +73,10 @@ static void bg_focus_guard_start(
     uint32_t avoidWid
 );
 static void bg_focus_guard_stop(BgFocusGuard *g);
+static int bg_wid_in_array(uint32_t wid, const uint32_t *arr, size_t n);
+static BOOL bg_is_browser_pid(int32_t pid, NSString **outBundleId);
+static NSSet<NSNumber *> *bg_wids_for_pid(pid_t pid);
+static void bg_demote_browser_wid(int32_t pid, uint32_t wid, uint32_t restore_prev_wid);
 
 static NSDictionary<NSNumber *, NSString *> *bg_chromium_wid_profiles(NSDictionary<NSNumber *, NSArray<NSString *> *> *appMeta);
 
@@ -1171,7 +1175,9 @@ typedef struct {
     BgFocusSnap prev;
     int32_t targetPid;
     uint32_t targetWid;
+    uint32_t prevTopBrowserWid;
     int guarding;
+    int isBrowser;
 } BgAxGuardScope;
 
 static void bg_ax_element_target(AXUIElementRef el, int32_t *out_pid, uint32_t *out_wid) {
@@ -1186,6 +1192,13 @@ static void bg_ax_element_target(AXUIElementRef el, int32_t *out_pid, uint32_t *
                 CFRelease(winEl);
             }
         }
+        if (w == 0) {
+            AXUIElementRef topEl = ax_copy_element(el, kAXTopLevelUIElementAttribute);
+            if (topEl) {
+                (void)_AXUIElementGetWindow(topEl, &w);
+                CFRelease(topEl);
+            }
+        }
     }
     if (out_pid) *out_pid = (int32_t)p;
     if (out_wid) *out_wid = (uint32_t)w;
@@ -1197,10 +1210,16 @@ static void bg_ax_guard_begin_target(BgAxGuardScope *s, int32_t target_pid, uint
     s->targetWid = target_wid;
     s->prev = bg_focus_snapshot();
     if (!s->prev.valid || target_pid <= 0) return;
+    NSString *bundleId = nil;
+    s->isBrowser = bg_is_browser_pid(target_pid, &bundleId) ? 1 : 0;
     int differentApp = (s->prev.pid != target_pid);
     int sameAppDiffWin = (s->prev.pid == target_pid && target_wid > 0 && s->prev.wid > 0 && s->prev.wid != target_wid);
     if (differentApp || sameAppDiffWin) {
-        bg_focus_guard_start(&s->guard, s->prev, target_pid, nil, nil, target_wid);
+        if (s->isBrowser && s->prev.wid == 0 && differentApp) {
+            bg_inspect_window_order(target_pid, 0, 0, &s->prevTopBrowserWid, NULL);
+        }
+        NSSet<NSNumber *> *beforeWids = s->isBrowser ? bg_wids_for_pid((pid_t)target_pid) : nil;
+        bg_focus_guard_start(&s->guard, s->prev, target_pid, bundleId, beforeWids, target_wid);
         s->guarding = 1;
     }
 }
@@ -1212,31 +1231,104 @@ static void bg_ax_guard_begin(BgAxGuardScope *s, AXUIElementRef el) {
     bg_ax_guard_begin_target(s, target_pid, target_wid);
 }
 
-static void bg_ax_guard_end(BgAxGuardScope *s, useconds_t settle_us) {
+static uint32_t bg_ax_new_raised_wid(BgAxGuardScope *s, uint32_t topB) {
+    if (!s || topB == 0 || s->prev.wid == 0 || topB == s->prev.wid) return 0;
+    if (s->guard.beforeWidsCount == 0) return 0;
+    if (bg_wid_in_array(topB, s->guard.beforeWidsArr, s->guard.beforeWidsCount)) return 0;
+    int topAbove = 0;
+    bg_inspect_window_order(s->targetPid, s->prev.wid, topB, NULL, &topAbove);
+    return topAbove ? topB : 0;
+}
+
+static void bg_ax_guard_end_adaptive(BgAxGuardScope *s, useconds_t min_settle_us, useconds_t max_settle_us, useconds_t extend_us) {
     if (!s || !s->guarding) return;
-    if (settle_us > 0) usleep(settle_us);
+    if (max_settle_us < min_settle_us) max_settle_us = min_settle_us;
+    if (min_settle_us > 0) {
+        CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+        CFAbsoluteTime deadline = start + ((double)min_settle_us / 1e6);
+        CFAbsoluteTime maxDeadline = start + ((double)max_settle_us / 1e6);
+        int32_t lastSeen = atomic_load_explicit(&s->guard.interventions, memory_order_relaxed);
+        while (1) {
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (now >= deadline) break;
+            double remUs = (deadline - now) * 1e6;
+            useconds_t chunk = (remUs > 15000.0) ? 15000 : (useconds_t)(remUs > 0.0 ? remUs : 0.0);
+            if (chunk > 0) usleep(chunk);
+            if (extend_us > 0) {
+                int32_t curCount = atomic_load_explicit(&s->guard.interventions, memory_order_relaxed);
+                if (curCount > lastSeen) {
+                    lastSeen = curCount;
+                    CFAbsoluteTime ext = CFAbsoluteTimeGetCurrent() + ((double)extend_us / 1e6);
+                    if (ext > maxDeadline) ext = maxDeadline;
+                    if (ext > deadline) deadline = ext;
+                }
+            }
+        }
+    }
+
+    int32_t guardInterventions = atomic_load_explicit(&s->guard.interventions, memory_order_relaxed);
     BgFocusSnap cur = bg_focus_snapshot();
     int needRestore = 0;
     int sameApp = (s->prev.pid == s->targetPid);
+    uint32_t topB = 0;
+    int avoidAbove = 0;
+    uint32_t newRaisedWid = 0;
+    int zeroPrevWinRaised = 0;
+
     if (!sameApp && cur.valid && cur.pid == s->targetPid) {
         needRestore = 1;
-    } else if (s->targetWid > 0 && s->prev.wid > 0 && s->prev.wid != s->targetWid) {
-        uint32_t topB = 0;
-        int avoidAbove = 0;
-        bg_inspect_window_order(s->targetPid, s->prev.wid, s->targetWid, &topB, &avoidAbove);
-        if (avoidAbove || (sameApp && topB == s->targetWid) || (cur.valid && cur.pid == s->targetPid && cur.wid == s->targetWid)) {
-            needRestore = 1;
+    }
+    if (s->targetWid > 0 || s->guard.beforeWidsCount > 0) {
+        if (s->prev.wid > 0 && s->prev.wid != s->targetWid) {
+            bg_inspect_window_order(s->targetPid, s->prev.wid, s->targetWid, &topB, &avoidAbove);
+            newRaisedWid = bg_ax_new_raised_wid(s, topB);
+            if (avoidAbove || newRaisedWid != 0 || (sameApp && topB != 0 && topB == s->targetWid) ||
+                (cur.valid && cur.pid == s->targetPid && cur.wid == s->targetWid)) {
+                needRestore = 1;
+            }
+        } else if (s->prev.wid == 0 && !sameApp && s->targetWid > 0) {
+            bg_inspect_window_order(s->targetPid, 0, s->targetWid, &topB, NULL);
+            if (topB != 0 && topB == s->targetWid && (s->targetWid != s->prevTopBrowserWid || guardInterventions > 0)) {
+                zeroPrevWinRaised = 1;
+            }
         }
     }
-    if (needRestore) {
+
+    int32_t selfPid = (int32_t)getpid();
+    int userSwitchedAway = (cur.valid && cur.pid > 0 && cur.pid != s->prev.pid && cur.pid != s->targetPid && cur.pid != selfPid);
+    int shouldDemote = !userSwitchedAway && s->isBrowser && (
+        avoidAbove ||
+        newRaisedWid != 0 ||
+        zeroPrevWinRaised ||
+        (sameApp && topB != 0 && topB == s->targetWid) ||
+        needRestore ||
+        guardInterventions > 0
+    );
+    if (userSwitchedAway) {
+        needRestore = 0;
+    }
+
+    if (needRestore || shouldDemote) {
         AXUIElementRef prevAx = (s->prev.wid > 0) ? ax_find_window(s->prev.wid, s->prev.pid, @"") : NULL;
-        if (prevAx) AXUIElementSetMessagingTimeout(prevAx, 0.05f);
-        bg_focus_restore_fast(&s->prev, prevAx, sameApp);
+        if (prevAx) AXUIElementSetMessagingTimeout(prevAx, 0.02f);
+        if (needRestore) {
+            bg_focus_restore_fast(&s->prev, prevAx, sameApp);
+            atomic_fetch_add_explicit(&s->guard.interventions, 1, memory_order_relaxed);
+        }
+        if (shouldDemote) {
+            uint32_t restorePrev = (sameApp && s->prev.wid > 0) ? s->prev.wid : 0;
+            if (newRaisedWid != 0) bg_demote_browser_wid(s->targetPid, newRaisedWid, restorePrev);
+            if (s->targetWid > 0) bg_demote_browser_wid(s->targetPid, s->targetWid, restorePrev);
+            bg_focus_restore_fast(&s->prev, prevAx, sameApp);
+        }
         if (prevAx) CFRelease(prevAx);
-        atomic_fetch_add_explicit(&s->guard.interventions, 1, memory_order_relaxed);
     }
     bg_focus_guard_stop(&s->guard);
     s->guarding = 0;
+}
+
+static void bg_ax_guard_end(BgAxGuardScope *s, useconds_t settle_us) {
+    bg_ax_guard_end_adaptive(s, settle_us, settle_us, 0);
 }
 
 uint64_t bgcua_sys_ax_press(uint64_t el_handle) {
@@ -1256,13 +1348,21 @@ uint64_t bgcua_sys_ax_press(uint64_t el_handle) {
             if ([actions containsObject:act]) {
                 AXError err = AXUIElementPerformAction(el, (__bridge CFStringRef)act);
                 if (err == kAXErrorSuccess) {
-                    bg_ax_guard_end(&scope, 15000);
+                    if (scope.isBrowser) {
+                        bg_ax_guard_end_adaptive(&scope, 250000, 600000, 150000);
+                    } else {
+                        bg_ax_guard_end(&scope, 15000);
+                    }
                     return buf_store_json(@{ @"ok": @YES, @"actionUsed": act, @"error": @0 });
                 }
             }
         }
         AXError err = AXUIElementPerformAction(el, kAXPressAction);
-        bg_ax_guard_end(&scope, 15000);
+        if (scope.isBrowser) {
+            bg_ax_guard_end_adaptive(&scope, 250000, 600000, 150000);
+        } else {
+            bg_ax_guard_end(&scope, 15000);
+        }
         if (err == kAXErrorSuccess) {
             return buf_store_json(@{ @"ok": @YES, @"actionUsed": (NSString *)kAXPressAction, @"error": @0 });
         }
@@ -1566,7 +1666,10 @@ int32_t bgcua_sys_ax_scroll(
         AXUIElementRef chosen = bestEl ? bestEl : fallbackEl;
         int32_t ok = 0;
         if (chosen) {
+            BgAxGuardScope scope;
+            bg_ax_guard_begin_target(&scope, pid, wid);
             AXError e = AXUIElementPerformAction(chosen, CFSTR("AXScrollToVisible"));
+            bg_ax_guard_end(&scope, 8000);
             ok = (e == kAXErrorSuccess) ? 1 : 0;
         }
         if (bestEl) CFRelease(bestEl);
@@ -1642,8 +1745,15 @@ uint64_t bgcua_sys_ax_click_at(
         if (!bestEl) {
             return buf_store_json(@{ @"ok": @NO });
         }
+        BgAxGuardScope scope;
+        bg_ax_guard_begin_target(&scope, pid, wid);
         AXError err = AXUIElementPerformAction(bestEl, kAXPressAction);
         if (err != kAXErrorSuccess) err = AXUIElementPerformAction(bestEl, kAXConfirmAction);
+        if (scope.isBrowser) {
+            bg_ax_guard_end_adaptive(&scope, 250000, 600000, 150000);
+        } else {
+            bg_ax_guard_end(&scope, 15000);
+        }
         CFRelease(bestEl);
         return buf_store_json(@{
             @"ok": @(err == kAXErrorSuccess),
@@ -2421,10 +2531,17 @@ static void *bg_focus_guard_thread(void *ctx) {
                         }
                     } else {
                         otherAppTicks = 0;
-                        if (avoid > 0 && g->prev.wid > 0 && (tick % 2 == 0)) {
+                        if (bPid > 0 && g->prev.wid > 0) {
+                            uint32_t topB = 0;
                             int avoidAbove = 0;
-                            bg_inspect_window_order(bPid, g->prev.wid, avoid, NULL, &avoidAbove);
-                            if (avoidAbove) {
+                            bg_inspect_window_order(bPid, g->prev.wid, avoid, &topB, &avoidAbove);
+                            int newWinRaised = 0;
+                            if (topB != 0 && g->beforeWidsCount > 0 && !bg_wid_in_array(topB, g->beforeWidsArr, g->beforeWidsCount)) {
+                                int topAbove = 0;
+                                bg_inspect_window_order(bPid, g->prev.wid, topB, NULL, &topAbove);
+                                newWinRaised = topAbove;
+                            }
+                            if (avoidAbove || newWinRaised) {
                                 bg_focus_restore_fast(&g->prev, g->prevAx, 0);
                                 atomic_fetch_add_explicit(&g->interventions, 1, memory_order_relaxed);
                             }
@@ -2445,7 +2562,7 @@ static void *bg_focus_guard_thread(void *ctx) {
                             }
                             otherAppTicks = 0;
                         }
-                    } else if (curPid == bPid && (tick % 2 == 0)) {
+                    } else if (curPid == bPid) {
                         otherAppTicks = 0;
                         uint32_t topB = 0;
                         int avoidAbove = 0;
@@ -2490,7 +2607,7 @@ static void bg_focus_guard_start(
 
     if (prev.wid > 0) {
         g->prevAx = ax_find_window(prev.wid, prev.pid, @"");
-        if (g->prevAx) AXUIElementSetMessagingTimeout(g->prevAx, 0.05f);
+        if (g->prevAx) AXUIElementSetMessagingTimeout(g->prevAx, 0.02f);
     }
     if (beforeWids.count > 0) {
         g->beforeWidsArr = (uint32_t *)calloc(beforeWids.count, sizeof(uint32_t));
@@ -2802,6 +2919,40 @@ static NSString *bg_resolve_as_win_id_for_cg_wid(const BgBrowserSpec *spec, pid_
         }
     }
     return nil;
+}
+
+static BOOL bg_is_browser_pid(int32_t pid, NSString **outBundleId) {
+    if (pid <= 0) return NO;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+    if (!app || !app.bundleIdentifier) return NO;
+    if (outBundleId) *outBundleId = app.bundleIdentifier;
+    return bg_spec_for_bundle(app.bundleIdentifier) != NULL;
+}
+
+static void bg_demote_browser_wid(int32_t pid, uint32_t wid, uint32_t restore_prev_wid) {
+    if (pid <= 0 || wid == 0) return;
+    NSString *bundleId = nil;
+    if (!bg_is_browser_pid(pid, &bundleId) || !bundleId) return;
+    const BgBrowserSpec *spec = bg_spec_for_bundle(bundleId);
+    if (!spec) return;
+    NSString *asWinId = bg_resolve_as_win_id_for_cg_wid(spec, (pid_t)pid, wid, @"");
+    if (asWinId.length == 0) return;
+    NSString *restoreLine = @"";
+    if (restore_prev_wid > 0 && restore_prev_wid != wid) {
+        NSString *prevAsWinId = bg_resolve_as_win_id_for_cg_wid(spec, (pid_t)pid, restore_prev_wid, @"");
+        if (prevAsWinId.length > 0) {
+            restoreLine = [NSString stringWithFormat:@"  try\n    set index of window id %@ to 1\n  end try\n", prevAsWinId];
+        }
+    }
+    NSString *appName = [NSString stringWithUTF8String:spec->name];
+    NSString *src = [NSString stringWithFormat:
+        @"tell application \"%@\" to try\n"
+        @"  set n to count of windows\n"
+        @"  if n > 1 then set index of window id %@ to n\n"
+        @"%@"
+        @"end try",
+        bg_as_escape(appName), asWinId, restoreLine];
+    (void)bg_run_applescript(src, nil);
 }
 
 // Execute JS in a specific browser tab (active or non-active) via Apple Events (0ms focus steal!)
@@ -3350,6 +3501,47 @@ uint64_t bgcua_sys_browser_open(
             CFRelease(axw3);
         }
 
+        // Final z-order & focus verification before stopping the guard (closes paint-time raise/flash gap,
+        // including when the frontmost app has wid == 0 such as Finder/loginwindow).
+        if (prevFocus.valid && browserPid > 0) {
+            int32_t guardHits = atomic_load_explicit(&guard.interventions, memory_order_relaxed);
+            BgFocusSnap cur = bg_focus_snapshot();
+            uint32_t topB = 0;
+            int avoidAbove = 0;
+            if (prevFocus.wid != newWid) {
+                bg_inspect_window_order(browserPid, prevFocus.wid, newWid, &topB, &avoidAbove);
+            }
+            int sameApp = (prevFocus.pid == browserPid);
+            int32_t selfPid = (int32_t)getpid();
+            int userSwitchedAway = (cur.valid && cur.pid > 0 && cur.pid != prevFocus.pid && cur.pid != browserPid && cur.pid != selfPid);
+            int newWinOnTop = (topB != 0 && topB == newWid);
+            int leaked = !userSwitchedAway && ((!sameApp && cur.valid && cur.pid == browserPid) ||
+                avoidAbove ||
+                (sameApp && newWinOnTop));
+            int needDemote = !userSwitchedAway && (leaked || guardHits > 0 || (prevFocus.wid == 0 && newWinOnTop));
+            if (needDemote) {
+                if (newAsWinId.length > 0) {
+                    NSString *restorePrevLine = (prevAsWinId.length > 0 && sameApp)
+                        ? [NSString stringWithFormat:@"  try\n    set index of window id %@ to 1\n  end try\n", prevAsWinId]
+                        : @"";
+                    NSString *demoteSrc = [NSString stringWithFormat:
+                        @"tell application \"%@\" to try\n"
+                        @"  set n to count of windows\n"
+                        @"  if n > 1 then set index of window id %@ to n\n"
+                        @"%@"
+                        @"end try",
+                        bg_as_escape(appName), newAsWinId, restorePrevLine];
+                    (void)bg_run_applescript(demoteSrc, nil);
+                }
+                if (leaked) {
+                    AXUIElementRef prevAx = (prevFocus.wid > 0) ? ax_find_window(prevFocus.wid, prevFocus.pid, @"") : NULL;
+                    if (prevAx) AXUIElementSetMessagingTimeout(prevAx, 0.02f);
+                    bg_focus_restore_fast(&prevFocus, prevAx, sameApp);
+                    if (prevAx) CFRelease(prevAx);
+                }
+            }
+        }
+
         bg_focus_guard_stop(&guard);
         return buf_store_json(@{
             @"ok": @YES,
@@ -3839,7 +4031,23 @@ uint64_t bgcua_sys_tab_act(
             bg_js_literal(op), bg_js_literal(role), bg_js_literal(text), bg_js_literal(exact),
             nth, bg_js_literal(val), vx, vy, delta_x, delta_y, bg_js_literal(keyName)];
 
+        BOOL isMutatingTabOp = [op isEqualToString:@"press"] ||
+            [op isEqualToString:@"select"] ||
+            [op isEqualToString:@"click_at"] ||
+            [op isEqualToString:@"key"];
+        BgAxGuardScope scope;
+        memset(&scope, 0, sizeof(scope));
+        if (isMutatingTabOp) {
+            bg_ax_guard_begin_target(&scope, pid, wid);
+        }
         NSDictionary *res = bg_exec_tab_js(spec, asWinId, tabId, js);
+        if (isMutatingTabOp) {
+            if ([res[@"ok"] boolValue]) {
+                bg_ax_guard_end_adaptive(&scope, 200000, 500000, 150000);
+            } else {
+                bg_ax_guard_end(&scope, 10000);
+            }
+        }
         if (![res[@"ok"] boolValue]) return buf_store_json(res);
         NSString *valStr = res[@"value"] ?: @"";
         NSData *d = [valStr dataUsingEncoding:NSUTF8StringEncoding];
@@ -3900,7 +4108,12 @@ int32_t bgcua_sys_press_key_bg(
                 (void)AXUIElementSetAttributeValue(prevMainWin, kAXMainAttribute, kCFBooleanTrue);
             }
         }
-        bg_ax_guard_end(&scope, 8000);
+        BOOL isActivationKey = (keycode == 36 || keycode == 76 || keycode == 49);
+        if (scope.isBrowser && isActivationKey) {
+            bg_ax_guard_end_adaptive(&scope, 250000, 600000, 150000);
+        } else {
+            bg_ax_guard_end(&scope, scope.isBrowser ? 30000 : 8000);
+        }
         if (prevMainWin) CFRelease(prevMainWin);
         if (targetWin) CFRelease(targetWin);
         return ok;

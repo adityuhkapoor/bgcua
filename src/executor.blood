@@ -39,6 +39,17 @@ pub fn classify_foreground_leak(
     .None
 }
 
+pub struct PendingFgCheck {
+    pub before: bgcua.types.FrontInfo,
+    pub target_pid: i32,
+    pub target_wid: u32,
+    pub trigger_op: str,
+}
+
+pub fn should_check_pending_leak(op: str, has_pending: bool) -> bool {
+    has_pending && (op == "sleep" || is_read_only_op(op))
+}
+
 priv fn snapshot_front() -> Option<bgcua.types.FrontInfo> needs { bgcua.macos.MacSys } {
     let pid: i32 = 0i32
     let wid: u32 = 0u32
@@ -49,7 +60,7 @@ priv fn snapshot_front() -> Option<bgcua.types.FrontInfo> needs { bgcua.macos.Ma
     }
 }
 
-priv fn enforce_zero_foreground(
+priv fn enforce_zero_foreground_checked(
     op: str,
     before_front: Option<bgcua.types.FrontInfo>,
     target_pid: i32,
@@ -57,8 +68,9 @@ priv fn enforce_zero_foreground(
     allow_fg: bool,
     move outcome: bgcua.types.ActionOutcome,
     timer: std.time.Timer,
+    force_check: bool,
 ) -> bgcua.types.ActionOutcome needs { std.sys.Clock, bgcua.macos.MacSys } {
-    if allow_fg || is_read_only_op(op) || op == "sleep" {
+    if allow_fg || (!force_check && (is_read_only_op(op) || op == "sleep")) {
         return outcome
     }
     let .Some(before) = before_front else { return outcome }
@@ -108,6 +120,18 @@ priv fn enforce_zero_foreground(
         error_code: .Some("FOREGROUND_LEAK_DETECTED"),
         leak_json: .Some(leak_json),
     }
+}
+
+priv fn enforce_zero_foreground(
+    op: str,
+    before_front: Option<bgcua.types.FrontInfo>,
+    target_pid: i32,
+    target_wid: u32,
+    allow_fg: bool,
+    move outcome: bgcua.types.ActionOutcome,
+    timer: std.time.Timer,
+) -> bgcua.types.ActionOutcome needs { std.sys.Clock, bgcua.macos.MacSys } {
+    enforce_zero_foreground_checked(op, before_front, target_pid, target_wid, allow_fg, move outcome, timer, false)
 }
 
 pub fn is_blocked_cmd_n(key: str, modifiers: Vec<str>) -> bool {
@@ -239,6 +263,16 @@ pub fn run_single(
     default_target: Option<bgcua.types.WindowSelector>,
     default_tab_id: Option<str>,
 ) -> bgcua.types.ActionOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+    let (out, _pending) = run_single_tracked(mut state, req, default_target, default_tab_id)
+    out
+}
+
+priv fn run_single_tracked(
+    mut state: bgcua.types.BridgeState,
+    req: bgcua.types.ActionRequest,
+    default_target: Option<bgcua.types.WindowSelector>,
+    default_tab_id: Option<str>,
+) -> (bgcua.types.ActionOutcome, Option<PendingFgCheck>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
     let timer = std.time.Timer.start()
     state.seq = state.seq + 1i64
 
@@ -246,7 +280,7 @@ pub fn run_single(
         let raw_ms = req.ms ?? 250i64
         let dur = std.num.clamp(raw_ms, 0i64, 30000i64)
         std.time.sleep(std.time.millis(dur))
-        return bgcua.types.ActionOutcome {
+        let out = bgcua.types.ActionOutcome {
             op: req.op.clone(),
             ok: true,
             elapsed_ms: elapsed_ms(timer),
@@ -263,6 +297,7 @@ pub fn run_single(
             error_code: .None,
             leak_json: .None,
         }
+        return (out, .None)
     }
 
     let allow_fg = req.allow_foreground ?? false
@@ -301,9 +336,18 @@ pub fn run_single(
             .None => .None,
         }
         if open_target is .Some((wpid, wwid)) {
-            return enforce_zero_foreground(req.op, before_front, wpid, wwid, allow_fg, move open_outcome, timer)
+            let checked = enforce_zero_foreground(req.op, before_front, wpid, wwid, allow_fg, move open_outcome, timer)
+            let pending: Option<PendingFgCheck> = if guard_leak && checked.foreground_leak != .Some(true) {
+                match before_front {
+                    .Some(bf) => .Some(PendingFgCheck { before: bf, target_pid: wpid, target_wid: wwid, trigger_op: req.op.clone() }),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            return (checked, pending)
         }
-        return open_outcome
+        return (open_outcome, .None)
     }
 
     let def_wid: Option<u32> = match default_target { .Some(d) => d.wid, .None => .None }
@@ -328,7 +372,7 @@ pub fn run_single(
         title_contains: if req.title_contains.is_some() { req.title_contains.clone() } else { def_title },
     }
     let .Some(win) = bgcua.windows.resolve(sel) else {
-        return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Window not found for selector")
+        return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Window not found for selector"), .None)
     }
     let eff_tab_id: Option<str> = match req.tab_id {
         .Some(t) if !t.is_empty() => .Some(t.clone()),
@@ -341,12 +385,25 @@ pub fn run_single(
 
     if !is_read_only_op(req.op) {
         if bgcua.browser.blocked(win, eff_tab_id, allow_fg) is .Some(why) {
-            return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), why)
+            return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), why), .None)
         }
     }
 
     let out = run_resolved(req, win, eff_tab_id, scope, timer)
-    enforce_zero_foreground(req.op, before_front, win.pid, win.wid, allow_fg, move out, timer)
+    let checked = enforce_zero_foreground(req.op, before_front, win.pid, win.wid, allow_fg, move out, timer)
+    let pending: Option<PendingFgCheck> = if guard_leak && checked.foreground_leak != .Some(true) {
+        match before_front {
+            .Some(bf) => {
+                // After a successful close, target_wid no longer exists so only check app-level foregrounding.
+                let twid: u32 = if req.op == "close" && checked.ok { 0u32 } else { win.wid }
+                .Some(PendingFgCheck { before: bf, target_pid: win.pid, target_wid: twid, trigger_op: req.op.clone() })
+            }
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    (checked, pending)
 }
 
 priv fn run_resolved(
@@ -975,13 +1032,42 @@ pub fn run_batch(
     let out: Vec<bgcua.types.ActionOutcome> = []
     let cur_default = default_target.clone()
     let cur_tab = default_tab_id.clone()
+    let pending_fg: Option<PendingFgCheck> = .None
     for step in steps {
-        let is_open = step.op == "open"
+        let step_op = step.op.clone()
+        let step_allow_fg = step.allow_foreground ?? false
+        let is_open = step_op == "open"
         let is_tab_open = is_open && match step.mode {
             .Some(m) => bgcua.types.to_ascii_lower(m) == "tab",
             .None => false,
         }
-        let r = run_single(mut state, step, cur_default, cur_tab)
+        let step_timer = std.time.Timer.start()
+        let (r0, step_pending) = run_single_tracked(mut state, step, cur_default, cur_tab)
+        let r = if step_allow_fg {
+            pending_fg = .None
+            r0
+        } else if should_check_pending_leak(step_op, pending_fg.is_some()) {
+            match pending_fg {
+                .Some(p) => {
+                    let check_label = "${step_op}(after=${p.trigger_op})"
+                    let checked = enforce_zero_foreground_checked(
+                        check_label, .Some(p.before), p.target_pid, p.target_wid, false, move r0, step_timer, true,
+                    )
+                    if checked.foreground_leak == .Some(true) {
+                        pending_fg = .None
+                    }
+                    checked
+                }
+                .None => r0,
+            }
+        } else {
+            if r0.foreground_leak == .Some(true) {
+                pending_fg = .None
+            } else if step_pending.is_some() {
+                pending_fg = step_pending
+            }
+            r0
+        }
         if is_open {
             if r.window is .Some(w) {
                 cur_default = .Some(bgcua.types.WindowSelector {

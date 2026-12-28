@@ -111,6 +111,16 @@ test "executor safety guards and read-only ops" {
     assert bgcua.executor.is_read_only_op("wait_for")
     assert !bgcua.executor.is_read_only_op("press")
     assert !bgcua.executor.is_read_only_op("close")
+
+    // Batch delayed-leak checks run on sleep and read-only ops only when a prior mutating step armed tracking.
+    assert bgcua.executor.should_check_pending_leak("sleep", true)
+    assert bgcua.executor.should_check_pending_leak("text", true)
+    assert bgcua.executor.should_check_pending_leak("wait_for", true)
+    assert bgcua.executor.should_check_pending_leak("capture", true)
+    assert !bgcua.executor.should_check_pending_leak("sleep", false)
+    assert !bgcua.executor.should_check_pending_leak("text", false)
+    assert !bgcua.executor.should_check_pending_leak("press", true)
+    assert !bgcua.executor.should_check_pending_leak("open", true)
 }
 
 test "deterministic foreground leak classifier and loud outcome encoding" {
