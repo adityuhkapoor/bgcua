@@ -6,6 +6,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -25,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -2326,20 +2328,211 @@ static NSString *bg_js_literal(NSString *s) {
     return inner;
 }
 
-static NSAppleEventDescriptor *bg_run_applescript(NSString *source, NSString **outErr) {
-    pthread_mutex_lock(&g_as_mu);
-    NSAppleScript *script = [[NSAppleScript alloc] initWithSource:source];
-    NSDictionary *errDict = nil;
-    NSAppleEventDescriptor *res = [script executeAndReturnError:&errDict];
-    pthread_mutex_unlock(&g_as_mu);
-    if (errDict) {
-        if (outErr) {
-            NSString *msg = errDict[NSAppleScriptErrorMessage] ?: [errDict description];
-            *outErr = msg;
+static pid_t g_osa_target_pid = 0;
+static ComponentInstance g_osa_ci = NULL;
+static OSASendUPP g_osa_send_upp = NULL;
+
+static OSErr bg_osa_pid_send_proc(
+    const AppleEvent *theAppleEvent,
+    AppleEvent *reply,
+    AESendMode sendMode,
+    AESendPriority sendPriority,
+    SInt32 timeOutInTicks,
+    AEIdleUPP idleProc,
+    AEFilterUPP filterProc,
+    SRefCon refcon
+) {
+    (void)sendPriority; (void)idleProc; (void)filterProc; (void)refcon;
+    if (g_osa_target_pid > 0) {
+        // Leave local scripting-addition events (kCurrentProcess) untouched; redirect all external app events to g_osa_target_pid.
+        BOOL isSelf = NO;
+        AEDesc curAddr;
+        if (AEGetAttributeDesc(theAppleEvent, keyAddressAttr, typeWildCard, &curAddr) == noErr) {
+            if (curAddr.descriptorType == typeProcessSerialNumber) {
+                ProcessSerialNumber psn = {0, 0};
+                if (AEGetDescData(&curAddr, &psn, sizeof(psn)) == noErr &&
+                    psn.highLongOfPSN == 0 && psn.lowLongOfPSN == kCurrentProcess) {
+                    isSelf = YES;
+                }
+            }
+            AEDisposeDesc(&curAddr);
         }
+        if (!isSelf) {
+            AppleEvent patched;
+            if (AEDuplicateDesc(theAppleEvent, &patched) == noErr) {
+                AEAddressDesc pidAddr;
+                if (AECreateDesc(typeKernelProcessID, &g_osa_target_pid, sizeof(g_osa_target_pid), &pidAddr) == noErr) {
+                    AEPutAttributeDesc(&patched, keyAddressAttr, &pidAddr);
+                    AEDisposeDesc(&pidAddr);
+                }
+                OSErr err = AESendMessage(&patched, reply, sendMode, timeOutInTicks);
+                AEDisposeDesc(&patched);
+                return err;
+            }
+        }
+    }
+    return AESendMessage(theAppleEvent, reply, sendMode, timeOutInTicks);
+}
+
+static NSAppleEventDescriptor *bg_run_applescript_for_pid(NSString *source, pid_t targetPid, NSString **outErr) {
+    if (targetPid <= 0) {
+        pthread_mutex_lock(&g_as_mu);
+        NSAppleScript *script = [[NSAppleScript alloc] initWithSource:source];
+        NSDictionary *errDict = nil;
+        NSAppleEventDescriptor *res = [script executeAndReturnError:&errDict];
+        pthread_mutex_unlock(&g_as_mu);
+        if (errDict) {
+            if (outErr) {
+                NSString *msg = errDict[NSAppleScriptErrorMessage] ?: [errDict description];
+                *outErr = msg;
+            }
+            return nil;
+        }
+        return res;
+    }
+
+    pthread_mutex_lock(&g_as_mu);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (!g_osa_ci) {
+        g_osa_ci = OpenDefaultComponent(kOSAComponentType, kAppleScriptSubtype);
+        if (g_osa_ci) {
+            g_osa_send_upp = NewOSASendUPP(bg_osa_pid_send_proc);
+            OSASetSendProc(g_osa_ci, g_osa_send_upp, 0);
+        }
+    }
+#pragma clang diagnostic pop
+    if (!g_osa_ci) {
+        pthread_mutex_unlock(&g_as_mu);
+        return bg_run_applescript_for_pid(source, 0, outErr);
+    }
+
+    g_osa_target_pid = targetPid;
+    NSData *utf8 = [source dataUsingEncoding:NSUTF8StringEncoding];
+    AEDesc srcDesc;
+    memset(&srcDesc, 0, sizeof(srcDesc));
+    AECreateDesc(typeUTF8Text, utf8.bytes, utf8.length, &srcDesc);
+
+    OSAID scriptId = kOSANullScript;
+    OSAID resultId = kOSANullScript;
+    OSAError err = OSACompile(g_osa_ci, &srcDesc, kOSAModeNull, &scriptId);
+    AEDisposeDesc(&srcDesc);
+    if (err == noErr) {
+        err = OSAExecute(g_osa_ci, scriptId, kOSANullScript, kOSAModeNull, &resultId);
+    }
+
+    NSAppleEventDescriptor *outDesc = nil;
+    NSString *errMsg = nil;
+    if (err == noErr) {
+        if (resultId != kOSANullScript) {
+            AEDesc resDesc;
+            memset(&resDesc, 0, sizeof(resDesc));
+            if (OSACoerceToDesc(g_osa_ci, resultId, typeWildCard, kOSAModeNull, &resDesc) == noErr) {
+                outDesc = [[NSAppleEventDescriptor alloc] initWithAEDescNoCopy:&resDesc];
+            }
+        }
+    } else {
+        AEDesc eDesc;
+        memset(&eDesc, 0, sizeof(eDesc));
+        if (OSAScriptError(g_osa_ci, kOSAErrorMessage, typeUTF8Text, &eDesc) == noErr) {
+            Size sz = AEGetDescDataSize(&eDesc);
+            if (sz > 0) {
+                NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)sz];
+                if (AEGetDescData(&eDesc, buf.mutableBytes, sz) == noErr) {
+                    errMsg = [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding];
+                }
+            }
+            AEDisposeDesc(&eDesc);
+        }
+        if (errMsg.length == 0) {
+            errMsg = [NSString stringWithFormat:@"AppleScript error %d (pid=%d)", (int)err, (int)targetPid];
+        }
+    }
+
+    if (resultId != kOSANullScript) OSADispose(g_osa_ci, resultId);
+    if (scriptId != kOSANullScript) OSADispose(g_osa_ci, scriptId);
+    g_osa_target_pid = 0;
+    pthread_mutex_unlock(&g_as_mu);
+
+    if (errMsg) {
+        if (outErr) *outErr = errMsg;
         return nil;
     }
-    return res;
+    return outDesc;
+}
+
+static BOOL bg_pid_has_custom_user_data_dir(pid_t pid) {
+    if (pid <= 0) return NO;
+    int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
+    size_t sz = 0;
+    if (sysctl(mib, 3, NULL, &sz, NULL, 0) != 0 || sz < sizeof(int) || sz > (1024 * 1024)) {
+        return NO;
+    }
+    char *buf = (char *)malloc(sz);
+    if (!buf) return NO;
+    BOOL custom = NO;
+    if (sysctl(mib, 3, buf, &sz, NULL, 0) == 0 && sz >= sizeof(int)) {
+        int argc = 0;
+        memcpy(&argc, buf, sizeof(int));
+        size_t pos = sizeof(int);
+        // Skip exec_path and trailing NUL padding
+        while (pos < sz && buf[pos] != '\0') pos++;
+        while (pos < sz && buf[pos] == '\0') pos++;
+        for (int i = 0; i < argc && pos < sz; i++) {
+            const char *arg = buf + pos;
+            if (strncmp(arg, "--user-data-dir=", 16) == 0 || strcmp(arg, "--user-data-dir") == 0) {
+                custom = YES;
+                break;
+            }
+            while (pos < sz && buf[pos] != '\0') pos++;
+            pos++;
+        }
+    }
+    free(buf);
+    return custom;
+}
+
+// Pick the user's primary browser PID when multiple instances of the same bundle ID are running
+// (e.g., regular Google Chrome alongside a Playwright/automated --user-data-dir Chrome).
+static pid_t bg_primary_browser_pid(NSString *bundleId) {
+    if (bundleId.length == 0) return 0;
+    NSArray<NSRunningApplication *> *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:bundleId];
+    if (apps.count == 0) return 0;
+    if (apps.count == 1) return apps[0].processIdentifier;
+
+    // Count on-screen and total standard layer-0 windows per candidate PID in a single CG query.
+    NSMutableDictionary<NSNumber *, NSNumber *> *onScreenCounts = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSNumber *, NSNumber *> *totalCounts = [NSMutableDictionary dictionary];
+    CFArrayRef raw = CGWindowListCopyWindowInfo(kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (raw) {
+        for (NSDictionary *e in (__bridge_transfer NSArray *)raw) {
+            if ([e[(id)kCGWindowLayer] integerValue] != 0) continue;
+            NSDictionary *b = e[(id)kCGWindowBounds];
+            if (![b isKindOfClass:[NSDictionary class]]) continue;
+            if ([b[@"Width"] doubleValue] < 50.0 || [b[@"Height"] doubleValue] < 50.0) continue;
+            NSNumber *pNum = e[(id)kCGWindowOwnerPID];
+            totalCounts[pNum] = @([totalCounts[pNum] integerValue] + 1);
+            if ([e[(id)kCGWindowIsOnscreen] boolValue]) {
+                onScreenCounts[pNum] = @([onScreenCounts[pNum] integerValue] + 1);
+            }
+        }
+    }
+
+    pid_t bestPid = 0;
+    long bestScore = LONG_MIN;
+    for (NSRunningApplication *app in apps) {
+        pid_t p = app.processIdentifier;
+        if (p <= 0) continue;
+        BOOL customDir = bg_pid_has_custom_user_data_dir(p);
+        long onScr = [onScreenCounts[@(p)] longValue];
+        long tot = [totalCounts[@(p)] longValue];
+        long score = (customDir ? 0L : 100000L) + (onScr * 100L) + (tot * 10L);
+        if (score > bestScore || (score == bestScore && (bestPid == 0 || p < bestPid))) {
+            bestScore = score;
+            bestPid = p;
+        }
+    }
+    return bestPid > 0 ? bestPid : apps[0].processIdentifier;
 }
 
 static SLPSGetFrontProcessFn g_slps_get_front = NULL;
@@ -2435,7 +2628,7 @@ static void bg_focus_restore(BgFocusSnap snap, pid_t browserPid, NSString *brows
             NSString *src = [NSString stringWithFormat:
                 @"tell application \"%@\" to try\n  set index of window id %@ to 1\nend try",
                 bg_as_escape(browserName), prevAsWinId];
-            (void)bg_run_applescript(src, nil);
+            (void)bg_run_applescript_for_pid(src, browserPid, nil);
         }
         bg_focus_restore_fast(&snap, prevAx, 1);
     }
@@ -2498,9 +2691,9 @@ static void *bg_focus_guard_thread(void *ctx) {
             int32_t bPid = atomic_load_explicit(&g->browserPid, memory_order_relaxed);
             if (bPid <= 0 && g->bundleIdBuf[0] != '\0' && (tick % 10 == 0)) {
                 NSString *bid = [NSString stringWithUTF8String:g->bundleIdBuf];
-                NSRunningApplication *r = [NSRunningApplication runningApplicationsWithBundleIdentifier:bid].firstObject;
-                if (r && r.processIdentifier > 0) {
-                    bPid = (int32_t)r.processIdentifier;
+                pid_t candPid = bg_primary_browser_pid(bid);
+                if (candPid > 0) {
+                    bPid = (int32_t)candPid;
                     atomic_store_explicit(&g->browserPid, bPid, memory_order_relaxed);
                 }
             }
@@ -2855,7 +3048,7 @@ static NSArray<NSDictionary *> *bg_as_list_browser_tabs(const BgBrowserSpec *spe
     }
 
     NSString *err = nil;
-    NSAppleEventDescriptor *desc = bg_run_applescript(script, &err);
+    NSAppleEventDescriptor *desc = bg_run_applescript_for_pid(script, pid, &err);
     NSString *raw = desc.stringValue ?: @"";
     if (raw.length == 0) return @[];
 
@@ -2952,11 +3145,11 @@ static void bg_demote_browser_wid(int32_t pid, uint32_t wid, uint32_t restore_pr
         @"%@"
         @"end try",
         bg_as_escape(appName), asWinId, restoreLine];
-    (void)bg_run_applescript(src, nil);
+    (void)bg_run_applescript_for_pid(src, (pid_t)pid, nil);
 }
 
 // Execute JS in a specific browser tab (active or non-active) via Apple Events (0ms focus steal!)
-static NSDictionary *bg_exec_tab_js(const BgBrowserSpec *spec, NSString *asWinId, NSString *tabId, NSString *jsCode) {
+static NSDictionary *bg_exec_tab_js(const BgBrowserSpec *spec, pid_t pid, NSString *asWinId, NSString *tabId, NSString *jsCode) {
     if (!spec || asWinId.length == 0) {
         return @{ @"ok": @NO, @"jsDisabled": @NO, @"error": @"missing browser window id" };
     }
@@ -2978,7 +3171,7 @@ static NSDictionary *bg_exec_tab_js(const BgBrowserSpec *spec, NSString *asWinId
             bg_as_escape(appName), bg_as_escape(jsCode), tabTarget];
     }
     NSString *err = nil;
-    NSAppleEventDescriptor *res = bg_run_applescript(script, &err);
+    NSAppleEventDescriptor *res = bg_run_applescript_for_pid(script, pid, &err);
     if (err) {
         NSString *low = [err lowercaseString];
         BOOL disabled = [low containsString:@"javascript"] && ([low containsString:@"turned off"] || [low containsString:@"apple events"] || [low containsString:@"allow javascript"]);
@@ -3007,9 +3200,9 @@ uint64_t bgcua_sys_list_profiles(const uint8_t *browser_ptr, size_t browser_len)
             if (filter.length > 0 && ![[bName lowercaseString] containsString:filter] && ![[bId lowercaseString] containsString:filter]) {
                 continue;
             }
-            NSRunningApplication *running = [NSRunningApplication runningApplicationsWithBundleIdentifier:bId].firstObject;
-            if (!running && ![fm fileExistsAtPath:appPath]) continue;
-            pid_t pid = running ? running.processIdentifier : 0;
+            pid_t pid = bg_primary_browser_pid(bId);
+            if (pid <= 0 && ![fm fileExistsAtPath:appPath]) continue;
+            BOOL isRunning = (pid > 0);
 
             if (spec->is_chromium) {
                 NSArray<NSDictionary *> *profs = bg_read_chromium_profiles(spec);
@@ -3030,7 +3223,7 @@ uint64_t bgcua_sys_list_profiles(const uint8_t *browser_ptr, size_t browser_len)
                         @"name": pName,
                         @"gaiaName": p[@"gaiaName"],
                         @"email": p[@"email"],
-                        @"running": (running != nil ? @YES : @NO),
+                        @"running": (isRunning ? @YES : @NO),
                         @"pid": @(pid),
                         @"openWindows": openWids,
                         @"jsAppleEvents": p[@"jsAppleEvents"],
@@ -3051,7 +3244,7 @@ uint64_t bgcua_sys_list_profiles(const uint8_t *browser_ptr, size_t browser_len)
                     @"name": @"Default",
                     @"gaiaName": @"",
                     @"email": @"",
-                    @"running": (running != nil ? @YES : @NO),
+                    @"running": (isRunning ? @YES : @NO),
                     @"pid": @(pid),
                     @"openWindows": openWids,
                     @"jsAppleEvents": @NO,
@@ -3090,16 +3283,16 @@ uint64_t bgcua_sys_list_tabs(
             if (bFilt.length > 0 && ![[bName lowercaseString] containsString:bFilt] && ![[bId lowercaseString] containsString:bFilt]) {
                 continue;
             }
-            NSRunningApplication *running = [NSRunningApplication runningApplicationsWithBundleIdentifier:bId].firstObject;
-            if (!running) continue;
-
-            NSArray<NSDictionary *> *tabs = bg_as_list_browser_tabs(spec, running.processIdentifier, widProfiles);
-            for (NSDictionary *tab in tabs) {
-                if (wid_filter > 0 && [tab[@"wid"] unsignedIntValue] != wid_filter) continue;
-                if (pFilt.length > 0 && ![[(NSString *)tab[@"profile"] lowercaseString] containsString:pFilt]) continue;
-                if (tFilt.length > 0 && ![[(NSString *)tab[@"title"] lowercaseString] containsString:tFilt]) continue;
-                if (uFilt.length > 0 && ![[(NSString *)tab[@"url"] lowercaseString] containsString:uFilt]) continue;
-                [allTabs addObject:tab];
+            NSArray<NSRunningApplication *> *runningApps = [NSRunningApplication runningApplicationsWithBundleIdentifier:bId];
+            for (NSRunningApplication *running in runningApps) {
+                NSArray<NSDictionary *> *tabs = bg_as_list_browser_tabs(spec, running.processIdentifier, widProfiles);
+                for (NSDictionary *tab in tabs) {
+                    if (wid_filter > 0 && [tab[@"wid"] unsignedIntValue] != wid_filter) continue;
+                    if (pFilt.length > 0 && ![[(NSString *)tab[@"profile"] lowercaseString] containsString:pFilt]) continue;
+                    if (tFilt.length > 0 && ![[(NSString *)tab[@"title"] lowercaseString] containsString:tFilt]) continue;
+                    if (uFilt.length > 0 && ![[(NSString *)tab[@"url"] lowercaseString] containsString:uFilt]) continue;
+                    [allTabs addObject:tab];
+                }
             }
         }
         return buf_store_json(allTabs);
@@ -3133,24 +3326,31 @@ static NSDictionary *bg_resolve_profile_entry(const BgBrowserSpec *spec, NSStrin
 static BOOL bg_wait_for_load(const BgBrowserSpec *spec, pid_t pid, uint32_t wid, NSString *asWinId, NSString *tabId, int64_t timeoutMs) {
     CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + ((double)MAX(500, timeoutMs) / 1000.0);
     NSString *appName = [NSString stringWithUTF8String:spec->name];
+    int consecutiveAsFails = 0;
     while (CFAbsoluteTimeGetCurrent() < deadline) {
         usleep(50000);
-        if (spec->is_chromium && asWinId.length > 0) {
+        BOOL checkedViaAs = NO;
+        if (spec->is_chromium && asWinId.length > 0 && consecutiveAsFails < 3) {
             NSString *tabTarget = (tabId.length > 0)
                 ? [NSString stringWithFormat:@"tab id %@ of window id %@", tabId, asWinId]
                 : [NSString stringWithFormat:@"active tab of window id %@", asWinId];
             NSString *s = [NSString stringWithFormat:
                 @"tell application \"%@\" to get {loading, URL} of %@",
                 bg_as_escape(appName), tabTarget];
-            NSAppleEventDescriptor *d = bg_run_applescript(s, nil);
+            NSAppleEventDescriptor *d = bg_run_applescript_for_pid(s, pid, nil);
             if (d && d.numberOfItems >= 2) {
+                checkedViaAs = YES;
+                consecutiveAsFails = 0;
                 BOOL loading = [[d descriptorAtIndex:1] booleanValue];
                 NSString *curUrl = [[d descriptorAtIndex:2] stringValue] ?: @"";
                 if (!loading && curUrl.length > 0 && ![curUrl isEqualToString:@"about:blank"]) {
                     return YES;
                 }
+            } else {
+                consecutiveAsFails++;
             }
-        } else if (wid > 0 && pid > 0) {
+        }
+        if (!checkedViaAs && wid > 0 && pid > 0) {
             AXUIElementRef axWin = ax_find_window(wid, pid, @"");
             if (axWin) {
                 AXUIElementRef web = ax_find_web_area(axWin);
@@ -3164,6 +3364,55 @@ static BOOL bg_wait_for_load(const BgBrowserSpec *spec, pid_t pid, uint32_t wid,
         }
     }
     return NO;
+}
+
+// Shared post-operation z-order & focus verification before stopping BgFocusGuard.
+static void bg_finalize_guarded_browser_op(
+    BgFocusSnap prevFocus,
+    pid_t browserPid,
+    NSString *appName,
+    uint32_t targetWid,
+    NSString *targetAsWinId,
+    NSString *prevAsWinId,
+    BgFocusGuard *guard
+) {
+    if (!prevFocus.valid || browserPid <= 0) return;
+    int32_t guardHits = guard ? atomic_load_explicit(&guard->interventions, memory_order_relaxed) : 0;
+    BgFocusSnap cur = bg_focus_snapshot();
+    uint32_t topB = 0;
+    int avoidAbove = 0;
+    if (prevFocus.wid != targetWid) {
+        bg_inspect_window_order(browserPid, prevFocus.wid, targetWid, &topB, &avoidAbove);
+    }
+    int sameApp = (prevFocus.pid == browserPid);
+    int32_t selfPid = (int32_t)getpid();
+    int userSwitchedAway = (cur.valid && cur.pid > 0 && cur.pid != prevFocus.pid && cur.pid != browserPid && cur.pid != selfPid);
+    int targetWinOnTop = (targetWid > 0 && topB != 0 && topB == targetWid);
+    int leaked = !userSwitchedAway && ((!sameApp && cur.valid && cur.pid == browserPid) ||
+        avoidAbove ||
+        (sameApp && targetWinOnTop));
+    int needDemote = !userSwitchedAway && (leaked || guardHits > 0 || (prevFocus.wid == 0 && targetWinOnTop));
+    if (needDemote) {
+        if (targetAsWinId.length > 0 && appName.length > 0) {
+            NSString *restorePrevLine = (prevAsWinId.length > 0 && sameApp)
+                ? [NSString stringWithFormat:@"  try\n    set index of window id %@ to 1\n  end try\n", prevAsWinId]
+                : @"";
+            NSString *demoteSrc = [NSString stringWithFormat:
+                @"tell application \"%@\" to try\n"
+                @"  set n to count of windows\n"
+                @"  if n > 1 then set index of window id %@ to n\n"
+                @"%@"
+                @"end try",
+                bg_as_escape(appName), targetAsWinId, restorePrevLine];
+            (void)bg_run_applescript_for_pid(demoteSrc, browserPid, nil);
+        }
+        if (leaked) {
+            AXUIElementRef prevAx = (prevFocus.wid > 0) ? ax_find_window(prevFocus.wid, prevFocus.pid, @"") : NULL;
+            if (prevAx) AXUIElementSetMessagingTimeout(prevAx, 0.02f);
+            bg_focus_restore_fast(&prevFocus, prevAx, sameApp);
+            if (prevAx) CFRelease(prevAx);
+        }
+    }
 }
 
 uint64_t bgcua_sys_browser_open(
@@ -3203,8 +3452,7 @@ uint64_t bgcua_sys_browser_open(
             profileName = pEntry[@"name"] ?: profileDir;
         }
 
-        NSRunningApplication *running = [NSRunningApplication runningApplicationsWithBundleIdentifier:bundleId].firstObject;
-        pid_t browserPid = running ? running.processIdentifier : 0;
+        pid_t browserPid = bg_primary_browser_pid(bundleId);
 
         // Snapshot exact foreground process + window before opening!
         BgFocusSnap prevFocus = bg_focus_snapshot();
@@ -3217,6 +3465,17 @@ uint64_t bgcua_sys_browser_open(
         if ([mode isEqualToString:@"tab"]) {
             if (browserPid <= 0) {
                 return buf_store_json(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"%@ is not running; use mode='window' to open a window first", appName] });
+            }
+            if (target_wid > 0) {
+                // If caller passed a specific wid belonging to another instance of the same browser, follow its exact PID.
+                CFArrayRef rawW = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, target_wid);
+                if (rawW) {
+                    NSArray *arrW = (__bridge_transfer NSArray *)rawW;
+                    if (arrW.count > 0) {
+                        pid_t ownerPid = (pid_t)[arrW[0][(id)kCGWindowOwnerPID] intValue];
+                        if (ownerPid > 0) browserPid = ownerPid;
+                    }
+                }
             }
             NSString *asWinId = (target_wid > 0) ? bg_resolve_as_win_id_for_cg_wid(spec, browserPid, target_wid, @"") : nil;
             if (!asWinId) {
@@ -3265,7 +3524,7 @@ uint64_t bgcua_sys_browser_open(
                     @"end tell",
                     bg_as_escape(appName), asWinId, bg_as_escape(url)];
             }
-            NSAppleEventDescriptor *res = bg_run_applescript(src, &err);
+            NSAppleEventDescriptor *res = bg_run_applescript_for_pid(src, browserPid, &err);
             if (!res || err) {
                 bg_focus_guard_stop(&guard);
                 return buf_store_json(@{ @"ok": @NO, @"error": err ?: @"Failed to create tab" });
@@ -3298,7 +3557,7 @@ uint64_t bgcua_sys_browser_open(
                 @"  return ids as text\n"
                 @"on error\n  return \"\"\nend try",
                 bg_as_escape(appName)];
-            NSAppleEventDescriptor *d = bg_run_applescript(s, nil);
+            NSAppleEventDescriptor *d = bg_run_applescript_for_pid(s, browserPid, nil);
             NSString *csv = d.stringValue ?: @"";
             for (NSString *part in [csv componentsSeparatedByString:@","]) {
                 NSString *tr = [part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -3351,7 +3610,7 @@ uint64_t bgcua_sys_browser_open(
                 @"  return (id of front window as text)\n"
                 @"end tell",
                 bg_as_escape(appName), bg_as_escape(url)];
-            NSAppleEventDescriptor *res = bg_run_applescript(s, &err);
+            NSAppleEventDescriptor *res = bg_run_applescript_for_pid(s, browserPid, &err);
             if (!res || err) {
                 bg_focus_guard_stop(&guard);
                 return buf_store_json(@{ @"ok": @NO, @"error": err ?: @"Failed to open Safari window" });
@@ -3365,9 +3624,9 @@ uint64_t bgcua_sys_browser_open(
         CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 8.0;
         while (CFAbsoluteTimeGetCurrent() < deadline) {
             if (browserPid <= 0) {
-                NSRunningApplication *r = [NSRunningApplication runningApplicationsWithBundleIdentifier:bundleId].firstObject;
-                if (r) {
-                    browserPid = r.processIdentifier;
+                pid_t candPid = bg_primary_browser_pid(bundleId);
+                if (candPid > 0) {
+                    browserPid = candPid;
                     bg_focus_guard_set_browser_pid(&guard, browserPid);
                 }
             }
@@ -3450,7 +3709,7 @@ uint64_t bgcua_sys_browser_open(
                     @"  return widOut & \"|\" & tabOut\n"
                     @"on error\n  return \"\"\nend try",
                     bg_as_escape(appName), beforeList, tabExpr, bx1, by1, bx2, by2, restorePrevLine];
-                NSAppleEventDescriptor *cDesc = bg_run_applescript(combinedSrc, nil);
+                NSAppleEventDescriptor *cDesc = bg_run_applescript_for_pid(combinedSrc, browserPid, nil);
                 NSString *cRaw = cDesc.stringValue ?: @"";
                 NSArray<NSString *> *parts = [cRaw componentsSeparatedByString:@"|"];
                 if (parts.count >= 1 && parts[0].length > 0) newAsWinId = parts[0];
@@ -3468,7 +3727,7 @@ uint64_t bgcua_sys_browser_open(
                     @"  return tabOut\n"
                     @"on error\n  return \"\"\nend try",
                     bg_as_escape(appName), newAsWinId, tabExpr, bx1, by1, bx2, by2, restorePrevLine];
-                NSAppleEventDescriptor *tDesc = bg_run_applescript(tuckSrc, nil);
+                NSAppleEventDescriptor *tDesc = bg_run_applescript_for_pid(tuckSrc, browserPid, nil);
                 newTabId = tDesc.stringValue ?: @"";
             }
             if (newAsWinId.length == 0) {
@@ -3503,44 +3762,7 @@ uint64_t bgcua_sys_browser_open(
 
         // Final z-order & focus verification before stopping the guard (closes paint-time raise/flash gap,
         // including when the frontmost app has wid == 0 such as Finder/loginwindow).
-        if (prevFocus.valid && browserPid > 0) {
-            int32_t guardHits = atomic_load_explicit(&guard.interventions, memory_order_relaxed);
-            BgFocusSnap cur = bg_focus_snapshot();
-            uint32_t topB = 0;
-            int avoidAbove = 0;
-            if (prevFocus.wid != newWid) {
-                bg_inspect_window_order(browserPid, prevFocus.wid, newWid, &topB, &avoidAbove);
-            }
-            int sameApp = (prevFocus.pid == browserPid);
-            int32_t selfPid = (int32_t)getpid();
-            int userSwitchedAway = (cur.valid && cur.pid > 0 && cur.pid != prevFocus.pid && cur.pid != browserPid && cur.pid != selfPid);
-            int newWinOnTop = (topB != 0 && topB == newWid);
-            int leaked = !userSwitchedAway && ((!sameApp && cur.valid && cur.pid == browserPid) ||
-                avoidAbove ||
-                (sameApp && newWinOnTop));
-            int needDemote = !userSwitchedAway && (leaked || guardHits > 0 || (prevFocus.wid == 0 && newWinOnTop));
-            if (needDemote) {
-                if (newAsWinId.length > 0) {
-                    NSString *restorePrevLine = (prevAsWinId.length > 0 && sameApp)
-                        ? [NSString stringWithFormat:@"  try\n    set index of window id %@ to 1\n  end try\n", prevAsWinId]
-                        : @"";
-                    NSString *demoteSrc = [NSString stringWithFormat:
-                        @"tell application \"%@\" to try\n"
-                        @"  set n to count of windows\n"
-                        @"  if n > 1 then set index of window id %@ to n\n"
-                        @"%@"
-                        @"end try",
-                        bg_as_escape(appName), newAsWinId, restorePrevLine];
-                    (void)bg_run_applescript(demoteSrc, nil);
-                }
-                if (leaked) {
-                    AXUIElementRef prevAx = (prevFocus.wid > 0) ? ax_find_window(prevFocus.wid, prevFocus.pid, @"") : NULL;
-                    if (prevAx) AXUIElementSetMessagingTimeout(prevAx, 0.02f);
-                    bg_focus_restore_fast(&prevFocus, prevAx, sameApp);
-                    if (prevAx) CFRelease(prevAx);
-                }
-            }
-        }
+        bg_finalize_guarded_browser_op(prevFocus, browserPid, appName, newWid, newAsWinId, prevAsWinId, &guard);
 
         bg_focus_guard_stop(&guard);
         return buf_store_json(@{
@@ -3641,6 +3863,11 @@ uint64_t bgcua_sys_browser_navigate(
         }
 
         BgFocusSnap prev = bg_focus_snapshot();
+        NSString *prevAsWinId = nil;
+        if (spec && pid > 0 && prev.valid && prev.pid == pid && prev.wid > 0 && prev.wid != wid) {
+            prevAsWinId = bg_resolve_as_win_id_for_cg_wid(spec, pid, prev.wid, @"");
+        }
+        NSString *appName = spec ? [NSString stringWithUTF8String:spec->name] : @"";
         BgFocusGuard guard;
         int guarding = (prev.valid && pid > 0 && prev.wid != wid);
         if (guarding) {
@@ -3649,7 +3876,7 @@ uint64_t bgcua_sys_browser_navigate(
 
         // Tier 1 (0ms focus steal, works on active AND non-active tabs!):
         // Browser-internal schemes (chrome://, brave://, edge://, vivaldi://, arc://, about:) cannot be navigated
-        // via window.location.assign (SecurityError); use Apple Events URL property directly under BgFocusGuard!
+        // via window.location.assign (SecurityError); use PID-targeted Apple Events URL property directly under BgFocusGuard!
         if (spec && asWinId.length > 0) {
             NSString *urlLow = [url lowercaseString];
             BOOL isInternalScheme = [urlLow hasPrefix:@"chrome://"] ||
@@ -3659,7 +3886,6 @@ uint64_t bgcua_sys_browser_navigate(
                 [urlLow hasPrefix:@"arc://"] ||
                 [urlLow hasPrefix:@"about:"];
             if (isInternalScheme) {
-                NSString *appName = [NSString stringWithUTF8String:spec->name];
                 NSString *setSrc = nil;
                 if (tabId.length > 0) {
                     setSrc = spec->is_chromium
@@ -3671,10 +3897,13 @@ uint64_t bgcua_sys_browser_navigate(
                         : [NSString stringWithFormat:@"tell application \"%@\" to set URL of current tab of window id %@ to \"%@\"", bg_as_escape(appName), asWinId, bg_as_escape(url)];
                 }
                 NSString *setErr = nil;
-                (void)bg_run_applescript(setSrc, &setErr);
+                (void)bg_run_applescript_for_pid(setSrc, pid, &setErr);
                 if (!setErr) {
                     BOOL loaded = bg_wait_for_load(spec, pid, wid, asWinId, tabId, timeout_ms);
-                    if (guarding) bg_focus_guard_stop(&guard);
+                    if (guarding) {
+                        bg_finalize_guarded_browser_op(prev, pid, appName, wid, asWinId, prevAsWinId, &guard);
+                        bg_focus_guard_stop(&guard);
+                    }
                     return buf_store_json(@{
                         @"ok": @YES,
                         @"loaded": @(loaded),
@@ -3683,40 +3912,63 @@ uint64_t bgcua_sys_browser_navigate(
                 }
             }
             NSString *js = [NSString stringWithFormat:@"window.location.assign(%@); 'ok'", bg_js_literal(url)];
-            NSDictionary *r = bg_exec_tab_js(spec, asWinId, tabId, js);
+            NSDictionary *r = bg_exec_tab_js(spec, pid, asWinId, tabId, js);
             if ([r[@"ok"] boolValue]) {
                 BOOL loaded = bg_wait_for_load(spec, pid, wid, asWinId, tabId, timeout_ms);
-                if (guarding) bg_focus_guard_stop(&guard);
+                if (guarding) {
+                    bg_finalize_guarded_browser_op(prev, pid, appName, wid, asWinId, prevAsWinId, &guard);
+                    bg_focus_guard_stop(&guard);
+                }
                 return buf_store_json(@{
                     @"ok": @YES,
                     @"loaded": @(loaded),
                     @"method": @"apple_events_js",
                 });
             }
-            // If explicitly targeting a non-active tab and JS-AE is disabled, do NOT steal user's active tab!
+
+            // Tier 2 (PID-targeted exact URL via Apple Events — works on ALL profiles even with JS-AE OFF,
+            // works on active & non-active tabs, never mangles URLs via omnibox autocomplete, and avoids omnibox focus popups!).
+            NSString *setSrc = nil;
+            if (tabId.length > 0) {
+                setSrc = spec->is_chromium
+                    ? [NSString stringWithFormat:@"tell application \"%@\" to set URL of tab id %@ of window id %@ to \"%@\"", bg_as_escape(appName), tabId, asWinId, bg_as_escape(url)]
+                    : [NSString stringWithFormat:@"tell application \"%@\" to set URL of tab %@ of window id %@ to \"%@\"", bg_as_escape(appName), tabId, asWinId, bg_as_escape(url)];
+            } else {
+                setSrc = spec->is_chromium
+                    ? [NSString stringWithFormat:@"tell application \"%@\" to set URL of active tab of window id %@ to \"%@\"", bg_as_escape(appName), asWinId, bg_as_escape(url)]
+                    : [NSString stringWithFormat:@"tell application \"%@\" to set URL of current tab of window id %@ to \"%@\"", bg_as_escape(appName), asWinId, bg_as_escape(url)];
+            }
+            NSString *setErr = nil;
+            (void)bg_run_applescript_for_pid(setSrc, pid, &setErr);
+            if (!setErr) {
+                NSString *pushBack = [NSString stringWithFormat:
+                    @"tell application \"%@\" to try\n  set n to count of windows\n  if n > 1 then set index of window id %@ to n\nend try",
+                    bg_as_escape(appName), asWinId];
+                (void)bg_run_applescript_for_pid(pushBack, pid, nil);
+                BOOL loaded = bg_wait_for_load(spec, pid, wid, asWinId, tabId, timeout_ms);
+                if (guarding) {
+                    bg_finalize_guarded_browser_op(prev, pid, appName, wid, asWinId, prevAsWinId, &guard);
+                    bg_focus_guard_stop(&guard);
+                }
+                return buf_store_json(@{
+                    @"ok": @YES,
+                    @"loaded": @(loaded),
+                    @"method": @"apple_events_url",
+                });
+            }
+            // If explicitly targeting a non-active tab and Apple Events failed, do NOT steal the user's active tab!
             if (tabId.length > 0) {
                 NSArray<NSDictionary *> *tabs = bg_as_list_browser_tabs(spec, pid, @{});
                 for (NSDictionary *t in tabs) {
                     if ([t[@"windowId"] isEqualToString:asWinId] && [t[@"tabId"] isEqualToString:tabId] && ![t[@"active"] boolValue]) {
-                        NSString *appName = [NSString stringWithUTF8String:spec->name];
-                        NSString *setSrc = spec->is_chromium
-                            ? [NSString stringWithFormat:@"tell application \"%@\" to set URL of tab id %@ of window id %@ to \"%@\"", bg_as_escape(appName), tabId, asWinId, bg_as_escape(url)]
-                            : [NSString stringWithFormat:@"tell application \"%@\" to set URL of tab %@ of window id %@ to \"%@\"", bg_as_escape(appName), tabId, asWinId, bg_as_escape(url)];
-                        NSString *setErr = nil;
-                        (void)bg_run_applescript(setSrc, &setErr);
-                        if (setErr) {
-                            if (guarding) bg_focus_guard_stop(&guard);
-                            return buf_store_json(@{ @"ok": @NO, @"error": setErr });
-                        }
-                        BOOL loaded = bg_wait_for_load(spec, pid, wid, asWinId, tabId, timeout_ms);
                         if (guarding) bg_focus_guard_stop(&guard);
-                        return buf_store_json(@{ @"ok": @YES, @"loaded": @(loaded), @"method": @"apple_events_url" });
+                        return buf_store_json(@{ @"ok": @NO, @"error": setErr ?: @"Failed to navigate non-active tab" });
                     }
                 }
             }
         }
 
-        // Tier 2 (focus-guarded, works on ALL Chrome profiles even with JS-AE OFF!): Pure AX Omnibox Navigation!
+        // Tier 3 (last-resort fallback when asWinId is unavailable): Pure AX Omnibox Navigation!
         if (wid > 0 && pid > 0) {
             AXUIElementRef axWin = ax_find_window(wid, pid, title);
             if (axWin) {
@@ -3732,14 +3984,13 @@ uint64_t bgcua_sys_browser_navigate(
                     usleep(40000);
                     AXError se = AXUIElementSetAttributeValue(addr, kAXValueAttribute, (__bridge CFStringRef)url);
                     if (se == kAXErrorSuccess) {
+                        // Only click an autocomplete match if it strictly contains the target host+path;
+                        // never blindly click an unrelated "1 of N" row (which can navigate to a wrong/404 page).
                         AXUIElementRef match = NULL;
-                        for (int tries = 0; tries < 14; tries++) {
+                        for (int tries = 0; tries < 10; tries++) {
                             usleep(35000);
                             match = bg_find_omnibox_first_match(axWin, fullHint, YES);
                             if (match) break;
-                        }
-                        if (!match) {
-                            match = bg_find_omnibox_first_match(axWin, hostPort, NO);
                         }
                         BOOL submitted = NO;
                         if (match) {
@@ -3753,16 +4004,14 @@ uint64_t bgcua_sys_browser_navigate(
                         CFRelease(addr);
                         CFRelease(axWin);
 
-                        // Verify navigation actually started (URL matches target host+path within 800ms), else fall through to Tier 3!
                         BOOL started = NO;
                         if (submitted) {
                             NSString *hintLow = [fullHint lowercaseString];
                             for (int c = 0; c < 12; c++) {
                                 usleep(70000);
                                 if (spec && spec->is_chromium && asWinId.length > 0) {
-                                    NSString *appName = [NSString stringWithUTF8String:spec->name];
                                     NSString *uSrc = [NSString stringWithFormat:@"tell application \"%@\" to get URL of active tab of window id %@", bg_as_escape(appName), asWinId];
-                                    NSAppleEventDescriptor *ud = bg_run_applescript(uSrc, nil);
+                                    NSAppleEventDescriptor *ud = bg_run_applescript_for_pid(uSrc, pid, nil);
                                     NSString *curU = [ud.stringValue ?: @"" lowercaseString];
                                     if ([curU containsString:hintLow]) { started = YES; break; }
                                 } else {
@@ -3773,16 +4022,19 @@ uint64_t bgcua_sys_browser_navigate(
                         }
                         if (started) {
                             if (spec && asWinId.length > 0) {
-                                NSString *appName = [NSString stringWithUTF8String:spec->name];
                                 NSString *pushBack = [NSString stringWithFormat:
-                                    @"tell application \"%@\" to try\n  set n to count of windows\n  set index of window id %@ to n\nend try",
+                                    @"tell application \"%@\" to try\n  set n to count of windows\n  if n > 1 then set index of window id %@ to n\nend try",
                                     bg_as_escape(appName), asWinId];
-                                (void)bg_run_applescript(pushBack, nil);
+                                (void)bg_run_applescript_for_pid(pushBack, pid, nil);
                             }
                             BOOL loaded = spec
                                 ? bg_wait_for_load(spec, pid, wid, asWinId, tabId, timeout_ms)
                                 : YES;
-                            if (guarding) bg_focus_guard_stop(&guard);
+                            if (guarding) {
+                                usleep(120000);
+                                bg_finalize_guarded_browser_op(prev, pid, appName, wid, asWinId, prevAsWinId, &guard);
+                                bg_focus_guard_stop(&guard);
+                            }
                             return buf_store_json(@{
                                 @"ok": @YES,
                                 @"loaded": @(loaded),
@@ -3799,30 +4051,10 @@ uint64_t bgcua_sys_browser_navigate(
             }
         }
 
-        // Tier 3 (fallback): Focus-guarded AppleScript set URL
-        if (spec && asWinId.length > 0) {
-            NSString *appName = [NSString stringWithUTF8String:spec->name];
-            NSString *setSrc = spec->is_chromium
-                ? [NSString stringWithFormat:@"tell application \"%@\" to set URL of active tab of window id %@ to \"%@\"", bg_as_escape(appName), asWinId, bg_as_escape(url)]
-                : [NSString stringWithFormat:@"tell application \"%@\" to set URL of current tab of window id %@ to \"%@\"", bg_as_escape(appName), asWinId, bg_as_escape(url)];
-            NSString *setErr = nil;
-            (void)bg_run_applescript(setSrc, &setErr);
-            if (asWinId.length > 0) {
-                NSString *pushBack = [NSString stringWithFormat:
-                    @"tell application \"%@\" to try\n  set n to count of windows\n  set index of window id %@ to n\nend try",
-                    bg_as_escape(appName), asWinId];
-                (void)bg_run_applescript(pushBack, nil);
-            }
-            if (setErr) {
-                if (guarding) bg_focus_guard_stop(&guard);
-                return buf_store_json(@{ @"ok": @NO, @"error": setErr });
-            }
-            BOOL loaded = bg_wait_for_load(spec, pid, wid, asWinId, tabId, timeout_ms);
-            if (guarding) bg_focus_guard_stop(&guard);
-            return buf_store_json(@{ @"ok": @YES, @"loaded": @(loaded), @"method": @"apple_events_url" });
+        if (guarding) {
+            bg_finalize_guarded_browser_op(prev, pid, appName, wid, asWinId, prevAsWinId, &guard);
+            bg_focus_guard_stop(&guard);
         }
-
-        if (guarding) bg_focus_guard_stop(&guard);
         return buf_store_json(@{ @"ok": @NO, @"error": @"Unable to navigate target window" });
     }
 }
@@ -3862,14 +4094,14 @@ uint64_t bgcua_sys_browser_close(
             NSString *src = spec->is_chromium
                 ? [NSString stringWithFormat:@"tell application \"%@\" to close tab id %@ of window id %@", bg_as_escape(appName), tabId, asWinId]
                 : [NSString stringWithFormat:@"tell application \"%@\" to close tab %@ of window id %@", bg_as_escape(appName), tabId, asWinId];
-            (void)bg_run_applescript(src, &closeErr);
+            (void)bg_run_applescript_for_pid(src, pid, &closeErr);
             if (!closeErr) closedMethod = @"apple_events_close_tab";
         } else {
             // Close window via AppleScript
             if (spec && asWinId.length > 0) {
                 NSString *appName = [NSString stringWithUTF8String:spec->name];
                 NSString *src = [NSString stringWithFormat:@"tell application \"%@\" to close window id %@", bg_as_escape(appName), asWinId];
-                (void)bg_run_applescript(src, &closeErr);
+                (void)bg_run_applescript_for_pid(src, pid, &closeErr);
                 if (!closeErr) closedMethod = @"apple_events_close_window";
             }
             // Fallback: Pure AXCloseButton
@@ -3921,7 +4153,7 @@ uint64_t bgcua_sys_tab_read_text(
             @"  const trunc = raw.length > maxC;"
             @"  return JSON.stringify({ok: true, text: trunc ? raw.slice(0, maxC) : raw, truncated: trunc, title: document.title || '', url: location.href});"
             @"})()", max_chars];
-        NSDictionary *res = bg_exec_tab_js(spec, asWinId, tabId, js);
+        NSDictionary *res = bg_exec_tab_js(spec, pid, asWinId, tabId, js);
         if (![res[@"ok"] boolValue]) {
             return buf_store_json(res);
         }
@@ -4040,7 +4272,7 @@ uint64_t bgcua_sys_tab_act(
         if (isMutatingTabOp) {
             bg_ax_guard_begin_target(&scope, pid, wid);
         }
-        NSDictionary *res = bg_exec_tab_js(spec, asWinId, tabId, js);
+        NSDictionary *res = bg_exec_tab_js(spec, pid, asWinId, tabId, js);
         if (isMutatingTabOp) {
             if ([res[@"ok"] boolValue]) {
                 bg_ax_guard_end_adaptive(&scope, 200000, 500000, 150000);
