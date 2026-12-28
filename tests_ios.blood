@@ -1,0 +1,98 @@
+namespace bgcua.ios_tests
+
+test "ios parse_endpoint handles ipv4, ipv6, dns, urls, and defaults" {
+    assert bgcua.ios.parse_endpoint("127.0.0.1") is .Some(a) && a.host == "127.0.0.1" && a.port == 8100u16
+    assert bgcua.ios.parse_endpoint("127.0.0.1:8200") is .Some(b) && b.host == "127.0.0.1" && b.port == 8200u16
+    assert bgcua.ios.parse_endpoint("http://127.0.0.1:8101/status") is .Some(c) && c.host == "127.0.0.1" && c.port == 8101u16
+    assert bgcua.ios.parse_endpoint("[::1]:8100") is .Some(d) && d.host == "::1" && d.port == 8100u16
+    assert bgcua.ios.parse_endpoint("[::1]") is .Some(e) && e.host == "::1" && e.port == 8100u16
+    assert bgcua.ios.parse_endpoint("device.local:9000") is .Some(f) && f.host == "device.local" && f.port == 9000u16
+    assert bgcua.ios.parse_endpoint("") is .None
+    assert bgcua.ios.parse_endpoint("127.0.0.1:99999") is .None
+    assert bgcua.ios.parse_endpoint("[::1]:0") is .None
+}
+
+test "ios http parser handles content-length and chunked transfer encoding" {
+    let cl_resp = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"ready\":true}!")
+    let parsed_cl = bgcua.ios.parse_http_response(cl_resp.view_of())
+    assert parsed_cl.status == 200i32
+    assert !parsed_cl.chunked
+    assert parsed_cl.content_length is .Some(n) && n == 15u64
+    assert parsed_cl.body == "{\"ready\":true}!"
+
+    let ch_resp = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n{\"ok\":\r\n5\r\ntrue}\r\n0\r\n\r\n")
+    let parsed_ch = bgcua.ios.parse_http_response(ch_resp.view_of())
+    assert parsed_ch.status == 200i32
+    assert parsed_ch.chunked
+    assert parsed_ch.body == "{\"ok\":true}"
+}
+
+test "ios devicectl parser extracts localNetwork Wi-Fi tunnel device" {
+    let sample = r#"{"result":{"devices":[{"identifier":"00000000-0000-0000-0000-000000000000","hardwareProperties":{"udid":"TEST-UDID","marketingName":"Test Phone","platform":"iOS"},"deviceProperties":{"name":"TestPhone","osVersionNumber":"18.0","developerModeStatus":"enabled","ddiServicesAvailable":true},"connectionProperties":{"pairingState":"paired","transportType":"localNetwork","tunnelState":"connected","tunnelIPAddress":"fd00::1"}}]}}"#
+    let devs = bgcua.ios.parse_devicectl_devices(sample)
+    assert devs.len() == 1u64
+    let d = devs[0u64]
+    assert d.id == "00000000-0000-0000-0000-000000000000"
+    assert d.udid == "TEST-UDID"
+    assert d.model == "Test Phone"
+    assert d.os_version == "18.0"
+    assert d.transport_type == "localNetwork"
+    assert d.tunnel_state == "connected"
+    assert d.tunnel_ip == "fd00::1"
+    assert d.state == "connected"
+    assert d.ddi_available
+}
+
+test "ios filter_source_elements_json keeps only visible elements with labels" {
+    let src = r#"{"value":{"type":"Application","isVisible":"1","rect":{"x":0,"y":0,"width":390,"height":844},"children":[{"type":"Button","label":"Battery","name":"Battery","value":"","rawIdentifier":"BATTERY","isVisible":"1","rect":{"x":16,"y":200,"width":358,"height":44}},{"type":"StaticText","label":"Hidden","name":"Hidden","isVisible":"0","rect":{"x":16,"y":300,"width":100,"height":20}},{"type":"StaticText","label":"Offscreen","name":"Offscreen","isVisible":"1","rect":{"x":-10,"y":100,"width":50,"height":20}}]}}"#
+    let filtered = bgcua.ios.filter_source_elements_json(src, 50u64)
+    assert filtered.contains("\"label\":\"Battery\"")
+    assert !filtered.contains("Hidden")
+    assert !filtered.contains("Offscreen")
+}
+
+test "rsd uuid roundtrip, remotectl local uuid, and netstat ipv6 truncation repair" {
+    let u = "11223344-5566-7788-99aa-bbccddeeff00"
+    let raw = bgcua.rsd.uuid_str_to_bytes(u)
+    assert raw is .Some(b) && b.len() == 16u64 && bgcua.rsd.uuid_bytes_to_str(b.view_of()) == u
+
+    let dump = "Local device\n\tUUID: 11223344-5566-7788-99AA-BBCCDDEEFF00\n\tMessaging Protocol Version: 7\n"
+    assert bgcua.rsd.parse_remotectl_local_uuid(dump) is .Some(lu) && lu == "11223344-5566-7788-99AA-BBCCDDEEFF00"
+
+    let ns = "tcp6       0      0  fd00:1234:5678::.59862 fd00:1234:5678::.56001 ESTABLISHED        36656         2743  380352  143352          remoted:345    00182\n"
+    assert bgcua.rsd.parse_netstat_rsd_endpoint(ns) is .Some(pair) && pair.0 == "fd00:1234:5678::1" && pair.1 == 56001u16
+}
+
+test "rsd xpc handshake encode and decode roundtrip" {
+    let u = "11223344-5566-7788-99aa-bbccddeeff00"
+    let msg = bgcua.rsd.xpc_build_handshake_msg(u, 1u64)?
+    let decoded = bgcua.rsd.decode_xpc_wrapper_json(msg.view_of())
+    let .Some(j) = decoded else { assert false; return }
+    assert j.contains("\"MessageType\":\"Handshake\"")
+    assert j.contains("\"MessagingProtocolVersion\":7")
+    assert j.contains("\"UUID\":\"11223344-5566-7788-99aa-bbccddeeff00\"")
+    assert j.contains("\"SensitivePropertiesVisible\":true")
+    assert j.contains("\"RemoteXPCVersionFlags\":72057594037927942")
+}
+
+test "springboard widget removal strips only matching widgets and keeps apps intact" {
+    let xml = "<array><array><dict><key>bundleIdentifier</key><string>com.example.widget.ext</string><key>containerBundleIdentifier</key><string>com.example.widget</string><key>elementType</key><string>widget</string></dict><dict><key>bundleIdentifier</key><string>com.example.widget</string><key>displayName</key><string>Example App</string></dict><dict><key>bundleIdentifier</key><string>com.keep.widget.ext</string><key>containerBundleIdentifier</key><string>com.keep.widget</string><key>elementType</key><string>widget</string></dict></array></array>"
+    let (filtered, count) = bgcua.rsd.remove_widget_from_plist(xml, "com.example.widget.ext")
+    assert count == 1u32
+    assert !filtered.contains("com.example.widget.ext")
+    assert filtered.contains("Example App")
+    assert filtered.contains("com.keep.widget.ext")
+}
+
+test "ios parse_endpoint handles unbracketed ipv6 with port" {
+    assert bgcua.ios.parse_endpoint("fd00:1234::1:56029") is .Some(e) && e.host == "fd00:1234::1" && e.port == 56029u16
+    assert bgcua.ios.parse_endpoint("fd00:1234::1") is .Some(f) && f.host == "fd00:1234::1" && f.port == 8100u16
+}
+
+test "rsd build_keepawake_plist emits valid PreventUserIdleSystemSleep assertion" {
+    let xml = bgcua.rsd.build_keepawake_plist(120u64)
+    assert xml.contains("CommandCreateAssertion")
+    assert xml.contains("PreventUserIdleSystemSleep")
+    assert xml.contains("<integer>120</integer>")
+    assert xml.contains("bgcua-keepawake")
+}
