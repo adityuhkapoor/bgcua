@@ -13,6 +13,7 @@ pub struct WindowInfo {
     pub pid: i32,
     pub app: str,
     pub bundle_id: str,
+    pub profile: str,
     pub title: str,
     pub x: f64,
     pub y: f64,
@@ -26,11 +27,12 @@ pub struct WindowSelector {
     pub wid: Option<u32>,
     pub pid: Option<i32>,
     pub app: Option<str>,
+    pub profile: Option<str>,
     pub title_contains: Option<str>,
 }
 
 pub fn WindowSelector.empty() -> WindowSelector {
-    WindowSelector { wid: .None, pid: .None, app: .None, title_contains: .None }
+    WindowSelector { wid: .None, pid: .None, app: .None, profile: .None, title_contains: .None }
 }
 
 @derive(Copy, Eq, Show)
@@ -44,7 +46,13 @@ pub struct ActionRequest {
     pub wid: Option<u32>,
     pub pid: Option<i32>,
     pub app: Option<str>,
+    pub browser: Option<str>,
+    pub profile: Option<str>,
+    pub tab_id: Option<str>,
+    pub mode: Option<str>,
     pub title_contains: Option<str>,
+    pub url_contains: Option<str>,
+    pub allow_foreground: Option<bool>,
     pub scope: Option<str>,
     pub snapshot_id: Option<str>,
     pub id: Option<str>,
@@ -81,7 +89,13 @@ pub fn ActionRequest.new(op: str) -> ActionRequest {
         wid: .None,
         pid: .None,
         app: .None,
+        browser: .None,
+        profile: .None,
+        tab_id: .None,
+        mode: .None,
         title_contains: .None,
+        url_contains: .None,
+        allow_foreground: .None,
         scope: .None,
         snapshot_id: .None,
         id: .None,
@@ -124,6 +138,7 @@ pub struct ActionOutcome {
     pub tree_json: Option<str>,
     pub capture_json: Option<str>,
     pub window: Option<WindowInfo>,
+    pub tab_id: Option<str>,
     pub text: Option<str>,
     pub truncated: Option<bool>,
 }
@@ -139,6 +154,7 @@ pub fn ActionOutcome.fail_msg(op: str, elapsed_ms: f64, msg: str) -> ActionOutco
         tree_json: .None,
         capture_json: .None,
         window: .None,
+        tab_id: .None,
         text: .None,
         truncated: .None,
     }
@@ -155,23 +171,18 @@ pub fn ActionOutcome.ok_simple(op: str, elapsed_ms: f64, method: str) -> ActionO
         tree_json: .None,
         capture_json: .None,
         window: .None,
+        tab_id: .None,
         text: .None,
         truncated: .None,
     }
 }
 
-pub linear struct BridgeState {
-    pub proc_handle: u64,
-    pub last_id: i64,
+pub struct BridgeState {
+    pub seq: i64,
 }
 
 pub fn BridgeState.new() -> BridgeState {
-    BridgeState { proc_handle: 0u64, last_id: 0i64 }
-}
-
-pub fn BridgeState.into_handle(move state: BridgeState) -> u64 {
-    let BridgeState { proc_handle, last_id: _ } = state
-    proc_handle
+    BridgeState { seq: 0i64 }
 }
 
 // ============================================================================
@@ -333,6 +344,10 @@ pub fn push_window_json(mut out: std.bytes.Bytes, w: WindowInfo) {
     push_json_str(mut out, w.app)
     out.push_str(",\"bundleId\":")
     push_json_str(mut out, w.bundle_id)
+    if !w.profile.is_empty() {
+        out.push_str(",\"profile\":")
+        push_json_str(mut out, w.profile)
+    }
     out.push_str(",\"title\":")
     push_json_str(mut out, w.title)
     out.push_str(",\"x\":")
@@ -394,6 +409,10 @@ pub fn push_outcome_json(mut out: std.bytes.Bytes, o: ActionOutcome) {
         out.push_str(",\"window\":")
         push_window_json(mut out, w)
     }
+    if o.tab_id is .Some(tid) {
+        out.push_str(",\"tabId\":")
+        push_json_str(mut out, tid)
+    }
     if o.text is .Some(t) {
         out.push_str(",\"text\":")
         push_json_str(mut out, t)
@@ -437,7 +456,13 @@ pub fn parse_action_request(v: std.json.Value, forced_op: Option<str>) -> Option
     req.wid = ju32(v, "wid")
     req.pid = ji32(v, "pid")
     req.app = jstr(v, "app")
+    req.browser = jstr(v, "browser")
+    req.profile = jstr(v, "profile")
+    req.tab_id = jstr(v, "tabId")
+    req.mode = jstr(v, "mode")
     req.title_contains = jstr(v, "titleContains")
+    req.url_contains = jstr(v, "urlContains")
+    req.allow_foreground = jbool(v, "allowForeground")
     req.scope = jstr(v, "scope")
     req.snapshot_id = jstr(v, "snapshotId")
     req.id = jstr(v, "id")
@@ -478,6 +503,7 @@ pub fn parse_window_info(v: std.json.Value) -> Option<WindowInfo> {
         pid,
         app: jstr(v, "app") ?? "",
         bundle_id: jstr(v, "bundleId") ?? "",
+        profile: jstr(v, "profile") ?? "",
         title: jstr(v, "title") ?? "",
         x: jf64(v, "x") ?? 0.0,
         y: jf64(v, "y") ?? 0.0,

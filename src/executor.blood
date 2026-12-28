@@ -9,10 +9,6 @@ pub fn is_read_only_op(op: str) -> bool {
     op == "tree" || op == "capture" || op == "text" || op == "wait_for" || op == "wait_gone"
 }
 
-pub fn web_role_prefers_cdp(role: str) -> bool {
-    role == "AXMenuItem" || role == "AXRow" || role == "AXOutlineRow" || role == "AXCell"
-}
-
 pub fn is_blocked_cmd_n(key: str, modifiers: Vec<str>) -> bool {
     if bgcua.types.to_ascii_lower(key) != "n" { return false }
     for m in modifiers {
@@ -20,30 +16,6 @@ pub fn is_blocked_cmd_n(key: str, modifiers: Vec<str>) -> bool {
         if low == "cmd" || low == "command" || low == "meta" { return true }
     }
     false
-}
-
-@derive(Copy)
-priv struct ViewportTarget {
-    browser_id: i64,
-    vx: f64,
-    vy: f64,
-}
-
-priv fn viewport_point(
-    mut state: bgcua.types.BridgeState,
-    win: bgcua.types.WindowInfo,
-    gx: f64,
-    gy: f64,
-) -> Option<ViewportTarget> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
-    let .Some(browser_id) = bgcua.browser.resolve_browser_id(mut state, win) else { return .None }
-    let .Some(web) = bgcua.macos.web_area_rect(win) else { return .None }
-    let vx = gx - web.x
-    let vy = gy - web.y
-    if vx >= 0.0 && vx <= web.w && vy >= 0.0 && vy <= web.h {
-        .Some(ViewportTarget { browser_id, vx, vy })
-    } else {
-        .None
-    }
 }
 
 priv fn resolve_target_element(
@@ -92,7 +64,9 @@ priv fn do_ax_select(el_handle: u64, selected: bool) -> (bool, str, i64) needs {
 priv fn landed_outcome(
     op: str,
     win: bgcua.types.WindowInfo,
+    tab_id: Option<str>,
     done: bool,
+    method: str,
     timer: std.time.Timer,
 ) -> bgcua.types.ActionOutcome needs { std.sys.Clock, bgcua.macos.MacSys } {
     let sel = bgcua.types.WindowSelector { wid: .Some(win.wid), ..bgcua.types.WindowSelector.empty() }
@@ -101,14 +75,57 @@ priv fn landed_outcome(
         op: op.clone(),
         ok: true,
         elapsed_ms: elapsed_ms(timer),
-        method: .Some("extension"),
+        method: .Some(method.clone()),
         message: if done { .None } else { .Some("still loading") },
         node_json: .None,
         tree_json: .None,
         capture_json: .None,
         window: .Some(now_win),
+        tab_id: tab_id.clone(),
         text: .None,
         truncated: .None,
+    }
+}
+
+priv fn try_tab_js_act(
+    win: bgcua.types.WindowInfo,
+    tab_id: str,
+    op: str,
+    role: str,
+    text: str,
+    exact: str,
+    nth: i32,
+    val: str,
+    vx: f64,
+    vy: f64,
+    dx: i32,
+    dy: i32,
+    key: str,
+) -> (bool, str, str) needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } {
+    let as_win = bgcua.browser.as_window_id_for(win)
+    let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.tab_act(
+        win.wid, win.pid, win.bundle_id, win.title, as_win, tab_id,
+        op, role, text, exact, nth, val, vx, vy, dx, dy, key,
+    )) else {
+        return (false, "", "No response from tab action")
+    }
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => {
+        return (false, "", "Invalid JSON from tab action")
+    } }
+    let ok = bgcua.types.jbool(parsed, "ok") ?? false
+    let method = bgcua.types.jstr(parsed, "method") ?? "apple_events_js"
+    let err = bgcua.types.jstr(parsed, "error") ?? ""
+    (ok, method, err)
+}
+
+priv fn viewport_coords(win: bgcua.types.WindowInfo, gx: f64, gy: f64) -> Option<(f64, f64)> needs { bgcua.macos.MacSys } {
+    let .Some(web) = bgcua.macos.web_area_rect(win) else { return .None }
+    let vx = gx - web.x
+    let vy = gy - web.y
+    if vx >= 0.0 && vx <= web.w && vy >= 0.0 && vy <= web.h {
+        .Some((vx, vy))
+    } else {
+        .None
     }
 }
 
@@ -116,8 +133,10 @@ pub fn run_single(
     mut state: bgcua.types.BridgeState,
     req: bgcua.types.ActionRequest,
     default_target: Option<bgcua.types.WindowSelector>,
+    default_tab_id: Option<str>,
 ) -> bgcua.types.ActionOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
     let timer = std.time.Timer.start()
+    state.seq = state.seq + 1i64
 
     if req.op == "sleep" {
         let raw_ms = req.ms ?? 250i64
@@ -133,21 +152,29 @@ pub fn run_single(
             tree_json: .None,
             capture_json: .None,
             window: .None,
+            tab_id: .None,
             text: .None,
             truncated: .None,
         }
     }
 
     if req.op == "open" {
+        let target_wid: Option<u32> = match req.wid {
+            .Some(w) => .Some(w),
+            .None => match default_target { .Some(d) => d.wid, .None => .None },
+        }
         return try {
             let r = bgcua.browser.open(
-                mut state,
                 req.url ?? "",
+                req.browser,
+                req.profile,
+                req.mode,
+                target_wid,
                 req.width,
                 req.height,
                 req.timeout_ms ?? 15000i64,
             )?
-            landed_outcome(req.op, r.win, r.loaded, timer)
+            landed_outcome(req.op, r.win, r.tab_id, r.loaded, r.method, timer)
         } catch {
             bgcua.browser.BrowserFailure { message } => {
                 bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), message)
@@ -158,22 +185,134 @@ pub fn run_single(
     let def_wid: Option<u32> = match default_target { .Some(d) => d.wid, .None => .None }
     let def_pid: Option<i32> = match default_target { .Some(d) => d.pid, .None => .None }
     let def_app: Option<str> = match default_target { .Some(d) => d.app.clone(), .None => .None }
+    let def_prof: Option<str> = match default_target { .Some(d) => d.profile.clone(), .None => .None }
     let def_title: Option<str> = match default_target { .Some(d) => d.title_contains.clone(), .None => .None }
+
+    let eff_app: Option<str> = if req.app.is_some() {
+        req.app.clone()
+    } else if req.browser.is_some() {
+        req.browser.clone()
+    } else {
+        def_app
+    }
 
     let sel = bgcua.types.WindowSelector {
         wid: if req.wid.is_some() { req.wid } else { def_wid },
         pid: if req.pid.is_some() { req.pid } else { def_pid },
-        app: if req.app.is_some() { req.app } else { def_app },
-        title_contains: if req.title_contains.is_some() { req.title_contains } else { def_title },
+        app: eff_app,
+        profile: if req.profile.is_some() { req.profile.clone() } else { def_prof },
+        title_contains: if req.title_contains.is_some() { req.title_contains.clone() } else { def_title },
     }
     let .Some(win) = bgcua.windows.resolve(sel) else {
         return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Window not found for selector")
     }
+    let eff_tab_id: Option<str> = match req.tab_id {
+        .Some(t) if !t.is_empty() => .Some(t.clone()),
+        _ => match default_tab_id {
+            .Some(t) if !t.is_empty() => .Some(t.clone()),
+            _ => .None,
+        }
+    }
     let scope = req.scope ?? "content"
+    let allow_fg = req.allow_foreground ?? false
 
     if !is_read_only_op(req.op) {
-        if bgcua.browser.blocked(win) is .Some(why) {
+        if bgcua.browser.blocked(win, eff_tab_id, allow_fg) is .Some(why) {
             return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), why)
+        }
+    }
+
+    // Explicit tabId routing for alternative (non-active) tabs!
+    if eff_tab_id is .Some(tid) {
+        if bgcua.browser.is_browser(win) {
+            match req.op {
+                "text" => {
+                    let mc = std.num.max(1i32, req.max_chars ?? 20000i32)
+                    let as_win = bgcua.browser.as_window_id_for(win)
+                    let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.tab_read_text(
+                        win.wid, win.pid, win.bundle_id, win.title, as_win, tid, mc,
+                    )) else {
+                        return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Failed to read text from tab $tid")
+                    }
+                    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => {
+                        return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Invalid JSON from tab text read")
+                    } }
+                    if bgcua.types.jbool(parsed, "ok") ?? false {
+                        return bgcua.types.ActionOutcome {
+                            op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                            method: .Some("tab_js"), message: .None,
+                            node_json: .None, tree_json: .None, capture_json: .None,
+                            window: .None, tab_id: .Some(tid.clone()),
+                            text: .Some(bgcua.types.jstr(parsed, "text") ?? ""),
+                            truncated: .Some(bgcua.types.jbool(parsed, "truncated") ?? false),
+                        }
+                    }
+                    // If this tab is actually the active tab of the window, gracefully fall through to pure AX below!
+                    let is_js_disabled = bgcua.types.jbool(parsed, "jsDisabled") ?? false
+                    if !is_js_disabled {
+                        let err = bgcua.types.jstr(parsed, "error") ?? "Failed to read tab $tid"
+                        return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err)
+                    }
+                }
+                "wait_for" | "wait_gone" => {
+                    let want_present = req.op == "wait_for"
+                    let timeout = req.timeout_ms ?? 6000i64
+                    let role = req.role ?? ""
+                    let text = req.text ?? ""
+                    let exact = req.exact_text ?? ""
+                    let nth = req.nth ?? 0i32
+                    let (probe_ok, _m, probe_err) = try_tab_js_act(win, tid, "find", role, text, exact, nth, "", 0.0, 0.0, 0i32, 0i32, "")
+                    let js_unavailable = !probe_ok && (probe_err.contains("turned off") || probe_err.contains("Apple Events") || probe_err.contains("Allow JavaScript"))
+                    if !js_unavailable {
+                        while true {
+                            let (found, _fm, _fe) = try_tab_js_act(win, tid, "find", role, text, exact, nth, "", 0.0, 0.0, 0i32, 0i32, "")
+                            if want_present && found {
+                                return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab_js_poll")
+                            }
+                            if !want_present && !found {
+                                return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab_js_poll")
+                            }
+                            if timer.elapsed_ms().to_i64() >= timeout {
+                                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "timeout after ${timeout}ms")
+                            }
+                            std.time.sleep(std.time.millis(100i64))
+                        }
+                    }
+                }
+                "press" | "select" | "fill" | "click_at" | "scroll" | "key" => {
+                    if req.op == "key" {
+                        if req.key is .Some(k) {
+                            if is_blocked_cmd_n(k, req.modifiers) {
+                                return bgcua.types.ActionOutcome.fail_msg(
+                                    req.op, elapsed_ms(timer),
+                                    "cmd+n puts a new window in front of the user and takes their keyboard. Use op=open for a browser window",
+                                )
+                            }
+                        }
+                    }
+                    let vx = req.x ?? 0.0
+                    let vy = req.y ?? 0.0
+                    let (ok, method, err) = try_tab_js_act(
+                        win, tid, req.op,
+                        req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
+                        req.value ?? "", vx, vy, req.delta_x ?? 0i32, req.delta_y ?? -240i32, req.key ?? "",
+                    )
+                    if ok {
+                        return bgcua.types.ActionOutcome {
+                            op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                            method: .Some("tab:$method"), message: .None,
+                            node_json: .None, tree_json: .None, capture_json: .None,
+                            window: .None, tab_id: .Some(tid.clone()), text: .None, truncated: .None,
+                        }
+                    }
+                    // If JS-AE is disabled on this profile, fall through to pure AX on active tab!
+                    let js_unavailable = err.contains("turned off") || err.contains("Apple Events") || err.contains("Allow JavaScript")
+                    if !js_unavailable {
+                        return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err)
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -194,6 +333,7 @@ pub fn run_single(
                     tree_json: .Some(tree_json),
                     capture_json: .None,
                     window: .None,
+                    tab_id: .None,
                     text: .None,
                     truncated: .None,
                 },
@@ -226,6 +366,7 @@ pub fn run_single(
                 tree_json: .None,
                 capture_json: .None,
                 window: .None,
+                tab_id: .None,
                 text: .Some(bgcua.types.jstr(parsed, "text") ?? ""),
                 truncated: .Some(bgcua.types.jbool(parsed, "truncated") ?? false),
             }
@@ -233,8 +374,8 @@ pub fn run_single(
 
         "navigate" => {
             try {
-                let done = bgcua.browser.navigate(mut state, win, req.url ?? "", req.timeout_ms ?? 15000i64)?
-                landed_outcome(req.op, win, done, timer)
+                let nav = bgcua.browser.navigate(win, eff_tab_id, req.url ?? "", req.timeout_ms ?? 15000i64)?
+                landed_outcome(req.op, win, eff_tab_id, nav.loaded, nav.method, timer)
             } catch {
                 bgcua.browser.BrowserFailure { message } => {
                     bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), message)
@@ -244,8 +385,8 @@ pub fn run_single(
 
         "close" => {
             try {
-                bgcua.browser.close(mut state, win)?
-                bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "extension")
+                let method = bgcua.browser.close(win, eff_tab_id)?
+                bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), method)
             } catch {
                 bgcua.browser.BrowserFailure { message } => {
                     bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), message)
@@ -287,6 +428,7 @@ pub fn run_single(
                 tree_json: .None,
                 capture_json: .Some(cap_json),
                 window: .None,
+                tab_id: .None,
                 text: .None,
                 truncated: .None,
             }
@@ -317,6 +459,7 @@ pub fn run_single(
                                 tree_json: .None,
                                 capture_json: .None,
                                 window: .None,
+                                tab_id: .None,
                                 text: .None,
                                 truncated: .None,
                             }
@@ -334,6 +477,7 @@ pub fn run_single(
                                 tree_json: .None,
                                 capture_json: .None,
                                 window: .None,
+                                tab_id: .None,
                                 text: .None,
                                 truncated: .None,
                             }
@@ -355,23 +499,23 @@ pub fn run_single(
             defer bgcua.macos.MacSys.ax_release(hit.handle)
 
             let mode = req.delivery ?? "auto"
-            let role = bgcua.types.role_from_node_json(hit.info_json)
-            let prefer_cdp = (mode == "event") || (mode == "auto" && web_role_prefers_cdp(role))
+            let want_special_click = (req.right ?? false) || (req.double_click ?? false)
 
-            if mode == "ax" || (mode == "auto" && !prefer_cdp) {
+            // Direct AXPress first (trusted click, 0ms focus steal, immune to same-PID occlusion!)
+            if mode == "ax" || (mode == "auto" && !want_special_click) {
                 let (ok, act, err) = do_ax_press(hit.handle)
                 if ok {
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                         method: .Some("ax:$act"), message: .None, node_json: .Some(hit.info_json.clone()),
-                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
                     }
                 }
                 if mode == "ax" {
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                         method: .None, message: .Some("AXPress failed (code $err)"), node_json: .Some(hit.info_json.clone()),
-                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
                     }
                 }
             }
@@ -383,33 +527,32 @@ pub fn run_single(
             if rect_opt is .Some(r) {
                 let cx = r.x + (r.w / 2.0)
                 let cy = r.y + (r.h / 2.0)
-                if viewport_point(mut state, win, cx, cy) is .Some(vp) {
-                    let cdp_ok = try {
-                        let click_opts = bgcua.bridge.ClickOptions { right: req.right ?? false, double_click: req.double_click ?? false }
-                        bgcua.bridge.click(mut state, vp.browser_id, vp.vx, vp.vy, click_opts)?
-                        true
-                    } catch {
-                        bgcua.bridge.BridgeError { .. } => false
-                    }
-                    if cdp_ok {
-                        let ivx = vp.vx.to_i64()
-                        let ivy = vp.vy.to_i64()
-                        return bgcua.types.ActionOutcome {
-                            op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                            method: .Some("cdp_click($ivx,$ivy,win=${vp.browser_id})"), message: .None,
-                            node_json: .Some(hit.info_json.clone()),
-                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                let occluded_same_pid = bgcua.macos.MacSys.is_occluded_by_same_pid(win.wid, win.pid, cx, cy) != 0i32
+                if occluded_same_pid && bgcua.browser.is_browser(win) {
+                    if viewport_coords(win, cx, cy) is .Some((vx, vy)) {
+                        let (js_ok, js_m, _js_e) = try_tab_js_act(win, "", "click_at", "", "", "", 0i32, "", vx, vy, 0i32, 0i32, "")
+                        if js_ok {
+                            return bgcua.types.ActionOutcome {
+                                op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                                method: .Some("tab:$js_m"), message: .None, node_json: .Some(hit.info_json.clone()),
+                                tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
+                            }
                         }
                     }
-                }
-                if prefer_cdp && mode == "auto" {
+                    // Try AXPress rather than risking a mouse event hitting another window of the same browser PID
                     let (ok, act, _err) = do_ax_press(hit.handle)
                     if ok {
                         return bgcua.types.ActionOutcome {
                             op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                             method: .Some("ax:$act"), message: .None, node_json: .Some(hit.info_json.clone()),
-                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                            tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
                         }
+                    }
+                    return bgcua.types.ActionOutcome {
+                        op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
+                        method: .None, message: .Some("Refused raw pointer click on browser window occluded by another window of the same PID"),
+                        node_json: .Some(hit.info_json.clone()),
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
                     }
                 }
                 let el_pid = bgcua.macos.MacSys.ax_element_pid(hit.handle)
@@ -423,25 +566,15 @@ pub fn run_single(
                     op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                     method: .Some("cg_pid_click($icx,$icy,pid=$target_pid)"), message: .None,
                     node_json: .Some(hit.info_json.clone()),
-                    tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                    tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
                 }
             }
 
-            if prefer_cdp && mode == "auto" {
-                let (ok, act, _err) = do_ax_press(hit.handle)
-                if ok {
-                    return bgcua.types.ActionOutcome {
-                        op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                        method: .Some("ax:$act"), message: .None, node_json: .Some(hit.info_json.clone()),
-                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
-                    }
-                }
-            }
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                 method: .None, message: .Some("AXPress failed and element has no rect"),
                 node_json: .Some(hit.info_json.clone()),
-                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
             }
         }
 
@@ -458,15 +591,23 @@ pub fn run_single(
                 if ok {
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                        method: .Some(method), message: .None, node_json: .Some(hit.info_json.clone()),
-                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        method: .Some(method.clone()), message: .None, node_json: .Some(hit.info_json.clone()),
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
                     }
                 }
                 if mode == "ax" {
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                         method: .None, message: .Some("AXSelected failed (code $err)"), node_json: .Some(hit.info_json.clone()),
-                        tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
+                    }
+                }
+                let (pok, pact, _perr) = do_ax_press(hit.handle)
+                if pok {
+                    return bgcua.types.ActionOutcome {
+                        op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                        method: .Some("ax:$pact"), message: .None, node_json: .Some(hit.info_json.clone()),
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
                     }
                 }
             }
@@ -477,42 +618,25 @@ pub fn run_single(
             if rect_opt is .Some(r) {
                 let cx = r.x + (r.w / 2.0)
                 let cy = r.y + (r.h / 2.0)
-                if viewport_point(mut state, win, cx, cy) is .Some(vp) {
-                    let cdp_ok = try {
-                        let click_opts = bgcua.bridge.ClickOptions { right: false, double_click: false }
-                        bgcua.bridge.click(mut state, vp.browser_id, vp.vx, vp.vy, click_opts)?
-                        true
-                    } catch {
-                        bgcua.bridge.BridgeError { .. } => false
+                if bgcua.macos.MacSys.is_occluded_by_same_pid(win.wid, win.pid, cx, cy) == 0i32 {
+                    let el_pid = bgcua.macos.MacSys.ax_element_pid(hit.handle)
+                    let target_pid = if el_pid > 0i32 { el_pid } else { win.pid }
+                    let ok = bgcua.macos.MacSys.click_at(target_pid, win.wid, cx, cy, 0i32, 0i32, 1i32) != 0i32
+                    let icx = cx.to_i64()
+                    let icy = cy.to_i64()
+                    return bgcua.types.ActionOutcome {
+                        op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
+                        method: .Some("cg_pid_click($icx,$icy,pid=$target_pid)"), message: .None,
+                        node_json: .Some(hit.info_json.clone()),
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
                     }
-                    if cdp_ok {
-                        let ivx = vp.vx.to_i64()
-                        let ivy = vp.vy.to_i64()
-                        return bgcua.types.ActionOutcome {
-                            op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                            method: .Some("cdp_click($ivx,$ivy,win=${vp.browser_id})"), message: .None,
-                            node_json: .Some(hit.info_json.clone()),
-                            tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
-                        }
-                    }
-                }
-                let el_pid = bgcua.macos.MacSys.ax_element_pid(hit.handle)
-                let target_pid = if el_pid > 0i32 { el_pid } else { win.pid }
-                let ok = bgcua.macos.MacSys.click_at(target_pid, win.wid, cx, cy, 0i32, 0i32, 1i32) != 0i32
-                let icx = cx.to_i64()
-                let icy = cy.to_i64()
-                return bgcua.types.ActionOutcome {
-                    op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
-                    method: .Some("cg_pid_click($icx,$icy,pid=$target_pid)"), message: .None,
-                    node_json: .Some(hit.info_json.clone()),
-                    tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
                 }
             }
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
-                method: .None, message: .Some("AXSelected failed and element has no rect"),
+                method: .None, message: .Some("AXSelected failed for element"),
                 node_json: .Some(hit.info_json.clone()),
-                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
             }
         }
 
@@ -523,52 +647,48 @@ pub fn run_single(
             }
             defer bgcua.macos.MacSys.ax_release(hit.handle)
 
-            let mode = req.delivery ?? "auto"
-            if mode != "ax" {
-                let rect_opt = match bgcua.macos.element_rect(hit.handle) {
-                    .Some(r) => Option.Some(r),
-                    .None => bgcua.types.parse_rect_from_node_json(hit.info_json),
+            // Direct AXSetValue first: fires trusted input/change events in Blink/WebKit/Cocoa with 0ms focus steal!
+            if bgcua.macos.MacSys.ax_set_value(hit.handle, val) == 0i32 {
+                // Focus AXWebArea + filled element in-window so a subsequent op="key" (e.g. Return) targets it directly!
+                if bgcua.browser.is_browser(win) && scope != "window" {
+                    let _ = bgcua.macos.MacSys.ax_focus_in_web(win.wid, win.pid, win.title, hit.handle)
+                    std.time.sleep(std.time.millis(50i64))
                 }
-                if rect_opt is .Some(r) {
-                    let cx = r.x + (r.w / 2.0)
-                    let cy = r.y + (r.h / 2.0)
-                    if viewport_point(mut state, win, cx, cy) is .Some(vp) {
-                        let cdp_ok = try {
-                            bgcua.bridge.fill(mut state, vp.browser_id, vp.vx, vp.vy, val)?
-                            true
-                        } catch {
-                            bgcua.bridge.BridgeError { .. } => false
-                        }
-                        if cdp_ok {
-                            let ivx = vp.vx.to_i64()
-                            let ivy = vp.vy.to_i64()
-                            return bgcua.types.ActionOutcome {
-                                op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                                method: .Some("cdp_fill($ivx,$ivy,win=${vp.browser_id})"), message: .None,
-                                node_json: .Some(hit.info_json.clone()),
-                                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
-                            }
-                        }
+                return bgcua.types.ActionOutcome {
+                    op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                    method: .Some("ax:AXSetValue"), message: .None, node_json: .Some(hit.info_json.clone()),
+                    tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
+                }
+            }
+
+            // Fallback 1: Browser JS-AE fill (React-compatible native value setter + input/change events)
+            let mode = req.delivery ?? "auto"
+            if mode != "ax" && bgcua.browser.is_browser(win) {
+                let (js_ok, js_m, _js_e) = try_tab_js_act(
+                    win, "", "fill",
+                    req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
+                    val, 0.0, 0.0, 0i32, 0i32, "",
+                )
+                if js_ok {
+                    return bgcua.types.ActionOutcome {
+                        op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                        method: .Some("tab:$js_m"), message: .None, node_json: .Some(hit.info_json.clone()),
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
                     }
                 }
             }
 
-            if bgcua.macos.MacSys.ax_set_value(hit.handle, val) == 0i32 {
-                return bgcua.types.ActionOutcome {
-                    op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                    method: .Some("ax:AXSetValue"), message: .None, node_json: .Some(hit.info_json.clone()),
-                    tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
-                }
-            }
+            // Fallback 2: AXFocus + Cmd+A + Field-51 targeted Unicode typing
             let el_pid = bgcua.macos.MacSys.ax_element_pid(hit.handle)
             let target_pid = if el_pid > 0i32 { el_pid } else { win.pid }
+            let _ = do_ax_press(hit.handle)
             let _ = bgcua.macos.MacSys.ax_focus(hit.handle)
             let _ = bgcua.macos.press_key_named(target_pid, win.wid, "a", ["cmd"])
             let ok = bgcua.macos.MacSys.type_text(target_pid, win.wid, val) != 0i32
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                 method: .Some("cg_pid_type(pid=$target_pid)"), message: .None, node_json: .Some(hit.info_json.clone()),
-                tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
             }
         }
 
@@ -582,22 +702,35 @@ pub fn run_single(
             let gx = win.x + rx
             let gy = win.y + ry
             let mode = req.delivery ?? "auto"
-            if mode != "ax" {
-                if viewport_point(mut state, win, gx, gy) is .Some(vp) {
-                    let cdp_ok = try {
-                        let click_opts = bgcua.bridge.ClickOptions { right: req.right ?? false, double_click: req.double_click ?? false }
-                        bgcua.bridge.click(mut state, vp.browser_id, vp.vx, vp.vy, click_opts)?
-                        true
-                    } catch {
-                        bgcua.bridge.BridgeError { .. } => false
-                    }
-                    if cdp_ok {
-                        let ivx = vp.vx.to_i64()
-                        let ivy = vp.vy.to_i64()
-                        return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "cdp_click($ivx,$ivy,win=${vp.browser_id})")
+            let want_special = (req.right ?? false) || (req.double_click ?? false)
+
+            // For browser windows, hit-test inside wid's OWN AX tree first (0ms focus steal, immune to same-PID occlusion!)
+            if bgcua.browser.is_browser(win) && mode != "event" && !want_special {
+                if bgcua.macos.take_buf(bgcua.macos.MacSys.ax_click_at(win.wid, win.pid, win.title, gx, gy)) is .Some(raw) {
+                    let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => Option.None }
+                    if parsed_opt is .Some(pv) {
+                        if bgcua.types.jbool(pv, "ok") ?? false {
+                            let role = bgcua.types.jstr(pv, "role") ?? "AXElement"
+                            return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "ax_hit($role)")
+                        }
                     }
                 }
             }
+
+            let occluded_same_pid = bgcua.macos.MacSys.is_occluded_by_same_pid(win.wid, win.pid, gx, gy) != 0i32
+            if occluded_same_pid && bgcua.browser.is_browser(win) {
+                if viewport_coords(win, gx, gy) is .Some((vx, vy)) {
+                    let (js_ok, js_m, _js_e) = try_tab_js_act(win, "", "click_at", "", "", "", 0i32, "", vx, vy, 0i32, 0i32, "")
+                    if js_ok {
+                        return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab:$js_m")
+                    }
+                }
+                return bgcua.types.ActionOutcome.fail_msg(
+                    req.op, elapsed_ms(timer),
+                    "Refused raw pointer click_at on browser window occluded by another window of the same PID; target an element via op=press",
+                )
+            }
+
             let target_pid = bgcua.macos.MacSys.ax_pid_at_point(win.pid, gx, gy)
             let right_i: i32 = if (req.right ?? false) { 1i32 } else { 0i32 }
             let dbl_i: i32 = if (req.double_click ?? false) { 1i32 } else { 0i32 }
@@ -607,7 +740,7 @@ pub fn run_single(
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                 method: .Some("cg_pid_click($igx,$igy,pid=$target_pid)"), message: .None,
-                node_json: .None, tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
             }
         }
 
@@ -617,27 +750,25 @@ pub fn run_single(
             let dy = req.delta_y ?? -240i32
             let dx = req.delta_x ?? 0i32
             let mode = req.delivery ?? "auto"
-            if mode != "ax" {
-                if viewport_point(mut state, win, gx, gy) is .Some(vp) {
-                    let cdp_ok = try {
-                        bgcua.bridge.scroll(mut state, vp.browser_id, vp.vx, vp.vy, dx, dy)?
-                        true
-                    } catch {
-                        bgcua.bridge.BridgeError { .. } => false
-                    }
-                    if cdp_ok {
-                        let ivx = vp.vx.to_i64()
-                        let ivy = vp.vy.to_i64()
-                        return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "cdp_scroll($ivx,$ivy,win=${vp.browser_id})")
-                    }
+
+            if bgcua.browser.is_browser(win) && mode != "event" {
+                // Tier 1: Exact pixel JS scroll via Apple Events (0ms focus steal, works when occluded!)
+                let (js_ok, js_m, _js_e) = try_tab_js_act(win, "", "scroll", "", "", "", 0i32, "", 0.0, 0.0, dx, dy, "")
+                if js_ok {
+                    return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab:$js_m")
+                }
+                // Tier 2: Pure AXScrollToVisible (0ms focus steal, works on ALL Chrome profiles even with JS-AE OFF!)
+                if bgcua.macos.MacSys.ax_scroll(win.wid, win.pid, win.title, dy, dx) != 0i32 {
+                    return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "ax:AXScrollToVisible")
                 }
             }
+
             let target_pid = bgcua.macos.MacSys.ax_pid_at_point(win.pid, gx, gy)
             let ok = bgcua.macos.MacSys.scroll_at(target_pid, win.wid, gx, gy, dy, dx) != 0i32
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                 method: .Some("cg_pid_scroll(pid=$target_pid)"), message: .None,
-                node_json: .None, tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
             }
         }
 
@@ -651,25 +782,30 @@ pub fn run_single(
                     "cmd+n puts a new window in front of the user and takes their keyboard. Use op=open for a browser window",
                 )
             }
-            let mode = req.delivery ?? "auto"
-            if mode != "ax" {
-                if bgcua.browser.resolve_browser_id(mut state, win) is .Some(browser_id) {
-                    let cdp_ok = try {
-                        bgcua.bridge.key(mut state, browser_id, k, req.modifiers)?
-                        true
-                    } catch {
-                        bgcua.bridge.BridgeError { .. } => false
-                    }
-                    if cdp_ok {
-                        return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "cdp_key(win=$browser_id)")
-                    }
+            // Background-safe key delivery to wid (saves/restores AXMain when app is backgrounded;
+            // refuses disrupting the user if they are actively typing in another window of the same PID).
+            let res = bgcua.macos.press_key_bg_named(win.pid, win.wid, win.title, k, req.modifiers)
+            if res == 1i32 {
+                return bgcua.types.ActionOutcome {
+                    op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                    method: .Some("cg_wid_key(wid=${win.wid})"), message: .None,
+                    node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
                 }
             }
-            let ok = bgcua.macos.press_key_named(win.pid, win.wid, k, req.modifiers)
+            if res == -2i32 && bgcua.browser.is_browser(win) {
+                let (js_ok, js_m, _js_e) = try_tab_js_act(win, "", "key", "", "", "", 0i32, "", 0.0, 0.0, 0i32, 0i32, k)
+                if js_ok {
+                    return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab:$js_m")
+                }
+                return bgcua.types.ActionOutcome.fail_msg(
+                    req.op, elapsed_ms(timer),
+                    "Refused raw key event to background browser window while user is actively typing in another window of the same browser",
+                )
+            }
             bgcua.types.ActionOutcome {
-                op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
-                method: .Some("cg_pid_key"), message: .None,
-                node_json: .None, tree_json: .None, capture_json: .None, window: .None, text: .None, truncated: .None,
+                op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
+                method: .Some("cg_wid_key(wid=${win.wid})"), message: .Some("Failed to send key $k"),
+                node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None,
             }
         }
 
@@ -681,21 +817,33 @@ pub fn run_batch(
     mut state: bgcua.types.BridgeState,
     steps: Vec<bgcua.types.ActionRequest>,
     default_target: Option<bgcua.types.WindowSelector>,
+    default_tab_id: Option<str>,
     stop_on_error: bool,
 ) -> Vec<bgcua.types.ActionOutcome> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
     let out: Vec<bgcua.types.ActionOutcome> = []
     let cur_default = default_target.clone()
+    let cur_tab = default_tab_id.clone()
     for step in steps {
         let is_open = step.op == "open"
-        let r = run_single(mut state, step, cur_default)
+        let is_tab_open = is_open && match step.mode {
+            .Some(m) => bgcua.types.to_ascii_lower(m) == "tab",
+            .None => false,
+        }
+        let r = run_single(mut state, step, cur_default, cur_tab)
         if is_open {
             if r.window is .Some(w) {
                 cur_default = .Some(bgcua.types.WindowSelector {
                     wid: .Some(w.wid),
                     pid: .None,
                     app: .None,
+                    profile: .None,
                     title_contains: .None,
                 })
+            }
+            if is_tab_open {
+                cur_tab = r.tab_id.clone()
+            } else {
+                cur_tab = .None
             }
         }
         let failed = !r.ok

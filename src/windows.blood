@@ -3,12 +3,17 @@ namespace bgcua.windows
 pub fn filter_windows(
     all: Vec<bgcua.types.WindowInfo>,
     app_filter: Option<str>,
+    profile_filter: Option<str>,
     title_filter: Option<str>,
     pid_filter: Option<i32>,
     include_empty_titles: bool,
 ) -> Vec<bgcua.types.WindowInfo> {
     let app_low: Option<str> = match app_filter {
         .Some(af) if !af.is_empty() => .Some(bgcua.types.to_ascii_lower(af)),
+        _ => .None,
+    }
+    let prof_low: Option<str> = match profile_filter {
+        .Some(pf) if !pf.is_empty() => .Some(bgcua.types.to_ascii_lower(pf)),
         _ => .None,
     }
     let title_low: Option<str> = match title_filter {
@@ -26,6 +31,10 @@ pub fn filter_windows(
             let o_low = bgcua.types.to_ascii_lower(w.app)
             let b_low = bgcua.types.to_ascii_lower(w.bundle_id)
             if !o_low.contains(al) && !b_low.contains(al) { continue }
+        }
+        if prof_low is .Some(pr) {
+            let p_low = bgcua.types.to_ascii_lower(w.profile)
+            if !p_low.contains(pr) { continue }
         }
         if title_low is .Some(tl) {
             let t_low = bgcua.types.to_ascii_lower(w.title)
@@ -64,14 +73,15 @@ pub fn resolve_from_list(all: Vec<bgcua.types.WindowInfo>, sel: bgcua.types.Wind
     }
 
     let has_app = match sel.app { .Some(s) => !s.is_empty(), .None => false }
+    let has_prof = match sel.profile { .Some(s) => !s.is_empty(), .None => false }
     let has_title = match sel.title_contains { .Some(s) => !s.is_empty(), .None => false }
-    if sel.pid.is_none() && !has_app && !has_title {
+    if sel.pid.is_none() && !has_app && !has_prof && !has_title {
         return .None
     }
 
-    let matches = filter_windows(all, sel.app, sel.title_contains, sel.pid, false)
-    if matches.is_empty() && !has_title && (has_app || sel.pid.is_some()) {
-        let fallback = filter_windows(all, sel.app, .None, sel.pid, true)
+    let matches = filter_windows(all, sel.app, sel.profile, sel.title_contains, sel.pid, false)
+    if matches.is_empty() && !has_title && (has_app || has_prof || sel.pid.is_some()) {
+        let fallback = filter_windows(all, sel.app, sel.profile, .None, sel.pid, true)
         return pick_best_window(fallback)
     }
     pick_best_window(matches)
@@ -97,12 +107,13 @@ pub fn list_all_raw() -> Vec<bgcua.types.WindowInfo> needs { bgcua.macos.MacSys 
 
 pub fn list_windows(
     app_filter: Option<str>,
+    profile_filter: Option<str>,
     title_filter: Option<str>,
     pid_filter: Option<i32>,
     include_empty_titles: bool,
 ) -> Vec<bgcua.types.WindowInfo> needs { bgcua.macos.MacSys } {
     let all = list_all_raw()
-    filter_windows(all, app_filter, title_filter, pid_filter, include_empty_titles)
+    filter_windows(all, app_filter, profile_filter, title_filter, pid_filter, include_empty_titles)
 }
 
 pub fn resolve(sel: bgcua.types.WindowSelector) -> Option<bgcua.types.WindowInfo> needs { bgcua.macos.MacSys } {

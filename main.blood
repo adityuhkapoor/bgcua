@@ -9,6 +9,8 @@ priv fn write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
 
 pub fn cli_tool_name(cmd: str) -> Option<str> {
     match cmd {
+        "profiles" => .Some("bgcua_profiles"),
+        "tabs" => .Some("bgcua_tabs"),
         "open" => .Some("bgcua_open"),
         "navigate" => .Some("bgcua_navigate"),
         "text" => .Some("bgcua_text"),
@@ -52,13 +54,11 @@ pub fn main() -> u8 {
     provide { std.sys.Host, bgcua.macos.MacSys } {
         let args = std.os.args()
         if args.is_empty() {
-            std.sys.Stdio.eprintln("bgcua: usage: bgcua <mcp | open | navigate | text | close | windows | tree | capture | act | wait | batch> [json]")
+            std.sys.Stdio.eprintln("bgcua: usage: bgcua <mcp | profiles | tabs | open | navigate | text | close | windows | tree | capture | act | wait | batch> [json]")
             return 1u8
         }
 
         let state = bgcua.types.BridgeState.new()
-        let code = run_cli(args, mut state)
-        bgcua.bridge.shutdown(move state)
-        code
+        run_cli(args, mut state)
     }
 }
