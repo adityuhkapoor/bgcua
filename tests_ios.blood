@@ -89,10 +89,10 @@ test "ios parse_endpoint handles unbracketed ipv6 with port" {
     assert bgcua.ios.parse_endpoint("fd00:1234::1") is .Some(f) && f.host == "fd00:1234::1" && f.port == 8100u16
 }
 
-test "rsd build_keepawake_plist emits valid PreventUserIdleDisplaySleep assertion" {
+test "rsd build_keepawake_plist emits valid PreventUserIdleSystemSleep assertion" {
     let xml = bgcua.rsd.build_keepawake_plist(120u64)
     assert xml.contains("CommandCreateAssertion")
-    assert xml.contains("AMDPowerAssertionTypePreventUserIdleDisplaySleep")
+    assert xml.contains("PreventUserIdleSystemSleep")
     assert xml.contains("<integer>120</integer>")
     assert xml.contains("bgcua-keepawake")
 }

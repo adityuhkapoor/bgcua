@@ -678,6 +678,59 @@ priv fn wda_post_actions(ep: Endpoint, session_id: str, actions_json: str)
     }
 }
 
+pub fn wda_locked(ep: Endpoint) -> bool
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let resp = http_request(ep, "GET", "/wda/locked", "", 5000u64)?
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail IosFailure { message: "WDA /wda/locked failed (HTTP ${resp.status})" }
+    }
+    let v = try { std.json.Value.parse(resp.body)? } catch {
+        std.json.Bad { .. } => { fail IosFailure { message: "Invalid JSON from WDA /wda/locked" } }
+    }
+    bgcua.types.jbool(v, "value") ?? false
+}
+
+pub fn wda_heartbeat_touch(ep: Endpoint, session_id: str)
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let body = "{\"actions\":[{\"type\":\"pointer\",\"id\":\"finger1\",\"parameters\":{\"pointerType\":\"touch\"},\"actions\":[{\"type\":\"pointerMove\",\"duration\":0,\"x\":1,\"y\":1},{\"type\":\"pointerDown\",\"button\":0},{\"type\":\"pause\",\"duration\":1},{\"type\":\"pointerUp\",\"button\":0}]}]}"
+    wda_post_actions(ep, session_id, body)?
+}
+
+pub fn wda_keepawake_loop(ep: Endpoint, interval_secs: u64, total_secs: u64)
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { IosFailure }
+{
+    let interval = if interval_secs == 0u64 { 15u64 } else { interval_secs }
+    let total = if total_secs == 0u64 { 300u64 } else { total_secs }
+    let sid = wda_create_session(ep)?
+    out_line("{\"ok\":true,\"active\":true,\"intervalSeconds\":$interval,\"totalSeconds\":$total,\"mode\":\"wda\"}")
+    let deadline_ns = std.sys.Clock.now() + (total * 1000000000u64)
+    let ticks: u64 = 0u64
+    let was_locked = false
+    while std.sys.Clock.now() < deadline_ns {
+        let _ = try { wda_heartbeat_touch(ep, sid)?; true } catch { IosFailure { .. } => false }
+        ticks = ticks + 1u64
+        let locked = try { wda_locked(ep)? } catch { IosFailure { .. } => false }
+        if locked {
+            was_locked = true
+            out_line("{\"ok\":false,\"locked\":true,\"tick\":$ticks}")
+            break
+        }
+        let remain_ns = if deadline_ns > std.sys.Clock.now() { deadline_ns - std.sys.Clock.now() } else { 0u64 }
+        let wait_ns = interval * 1000000000u64
+        let step_ms: i64 = if remain_ns > wait_ns { (interval * 1000u64).to_i64() } else { (remain_ns / 1000000u64).to_i64() }
+        if step_ms > 0i64 {
+            std.sys.Clock.sleep(std.time.millis(step_ms))
+        }
+    }
+    wda_delete_session(ep, sid)
+    out_line("{\"ok\":true,\"active\":false,\"released\":true,\"ticks\":$ticks,\"locked\":$was_locked,\"mode\":\"wda\"}")
+}
+
 pub fn wda_tap(ep: Endpoint, session_id: str, x: i64, y: i64)
     needs { std.sys.Net, std.sys.Dns }
     fails { IosFailure }
@@ -1200,23 +1253,11 @@ pub fn run_ios_cli(args: Vec<str>) -> u8
         }
         "wda-keepawake" => {
             let .Some(ep) = parse_endpoint(cli_arg(args, 1u64)) else { return fail_line("Invalid WDA endpoint") }
-            let secs = parse_u64_dec(cli_arg(args, 2u64)) ?? 300u64
-            let dur = if secs == 0u64 { 300u64 } else { secs }
-            let sid = try { wda_create_session(ep)? } catch {
+            let interval = parse_u64_dec(cli_arg(args, 2u64)) ?? 15u64
+            let total = parse_u64_dec(cli_arg(args, 3u64)) ?? 300u64
+            let _ = try { wda_keepawake_loop(ep, interval, total)?; true } catch {
                 IosFailure { message } => { return fail_line(message) }
             }
-            out_line("{\"ok\":true,\"active\":true,\"seconds\":$dur,\"mode\":\"wda\"}")
-            let deadline_ns = std.sys.Clock.now() + (dur * 1000000000u64)
-            while std.sys.Clock.now() < deadline_ns {
-                let _ = try { wda_screen_size(ep, sid)?; true } catch { IosFailure { .. } => false }
-                let remain_ns = if deadline_ns > std.sys.Clock.now() { deadline_ns - std.sys.Clock.now() } else { 0u64 }
-                let step_ms: i64 = if remain_ns > 10000000000u64 { 10000i64 } else { (remain_ns / 1000000u64).to_i64() }
-                if step_ms > 0i64 {
-                    std.sys.Clock.sleep(std.time.millis(step_ms))
-                }
-            }
-            wda_delete_session(ep, sid)
-            out_line("{\"ok\":true,\"active\":false,\"released\":true,\"seconds\":$dur,\"mode\":\"wda\"}")
             0u8
         }
         _ => fail_line("Unknown ios subcommand: $sub"),

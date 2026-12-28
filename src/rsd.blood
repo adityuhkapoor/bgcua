@@ -1323,11 +1323,11 @@ pub fn rsd_syslog_stream(host: str, rsd_port: u16, local_uuid: str, seconds: u64
 }
 
 // ============================================================================
-// Pure-Blood assertion_agent keep-awake (PreventUserIdleDisplaySleep)
+// Pure-Blood assertion_agent keep-awake (PreventUserIdleSystemSleep)
 // ============================================================================
 
 pub fn build_keepawake_plist(seconds: u64) -> str {
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>CommandKey</key><string>CommandCreateAssertion</string><key>AssertionTypeKey</key><string>AMDPowerAssertionTypePreventUserIdleDisplaySleep</string><key>AssertionNameKey</key><string>bgcua-keepawake</string><key>AssertionTimeoutKey</key><integer>$seconds</integer><key>AssertionDetailKey</key><string>bgcua-ios active automation</string></dict></plist>"
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>CommandKey</key><string>CommandCreateAssertion</string><key>AssertionTypeKey</key><string>PreventUserIdleSystemSleep</string><key>AssertionNameKey</key><string>bgcua-keepawake</string><key>AssertionTimeoutKey</key><integer>$seconds</integer><key>AssertionDetailKey</key><string>bgcua-ios active automation</string></dict></plist>"
 }
 
 pub fn rsd_keepawake(host: str, rsd_port: u16, local_uuid: str, seconds: u64)
@@ -1362,7 +1362,7 @@ pub fn rsd_keepawake(host: str, rsd_port: u16, local_uuid: str, seconds: u64)
         if reply_xml.contains("<key>Error</key>") {
             fail RsdFailure { message: "assertion_agent error: $reply_xml" }
         }
-        let started = "{\"ok\":true,\"active\":true,\"seconds\":$dur,\"assertion\":\"AMDPowerAssertionTypePreventUserIdleDisplaySleep\"}\n"
+        let started = "{\"ok\":true,\"active\":true,\"seconds\":$dur,\"assertion\":\"PreventUserIdleSystemSleep\"}\n"
         let _ = try { std.sys.Stdio.write_out(sb(started).view_of())?; true } catch { std.sys.IoError { .. } => false }
         let deadline_ns = std.sys.Clock.now() + (dur * 1000000000u64)
         while std.sys.Clock.now() < deadline_ns {
