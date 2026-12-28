@@ -1,0 +1,1076 @@
+namespace bgcua.ios
+
+// Pure-Blood native iOS automation & inspection engine.
+// Combines two zero-Node / zero-Python / zero-Go layers:
+//   1. Apple CoreDevice discovery & inspection via `/usr/bin/xcrun devicectl -j <tmp>`
+//      (works over both USB and Wi-Fi localNetwork CoreDevice tunnels).
+//   2. Direct HTTP/1.1 WebDriverAgent (WDA) client over `std.sys.Net` (IPv4/IPv6/DNS)
+//      with native `std.json` parsing and `std.enc.base64_decode_vec` PNG screenshots.
+
+@derive(Show)
+pub struct IosFailure {
+    pub message: str,
+}
+
+pub struct Endpoint {
+    pub host: str,
+    pub port: u16,
+}
+
+pub struct HttpResponse {
+    pub status: i32,
+    pub content_length: Option<u64>,
+    pub chunked: bool,
+    pub body: str,
+}
+
+pub struct DeviceInfo {
+    pub id: str,
+    pub udid: str,
+    pub name: str,
+    pub model: str,
+    pub platform: str,
+    pub os_version: str,
+    pub state: str,
+    pub pairing_state: str,
+    pub transport_type: str,
+    pub tunnel_state: str,
+    pub tunnel_ip: str,
+    pub developer_mode: str,
+    pub ddi_available: bool,
+}
+
+@derive(Copy)
+pub struct ScreenSize {
+    pub width: i64,
+    pub height: i64,
+    pub scale: f64,
+}
+
+// ============================================================================
+// String & byte helpers
+// ============================================================================
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    let sb = str_bytes(s)
+    let pb = str_bytes(prefix)
+    if pb.len() > sb.len() { return false }
+    let i: u64 = 0u64
+    while i < pb.len() {
+        if ascii_lower_byte(sb[i]) != ascii_lower_byte(pb[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn find_bytes(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    let nlen = needle.len()
+    let hlen = hay.len()
+    if nlen == 0u64 { return .Some(start) }
+    if start + nlen > hlen { return .None }
+    let i = start
+    while i + nlen <= hlen {
+        let ok = true
+        let j: u64 = 0u64
+        while j < nlen {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn slice_to_str(bs: [u8], start: u64, end: u64) -> str {
+    if end <= start || end > bs.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    out.push_bytes(bs[start..end])
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let bs = str_bytes(s)
+    let lo: u64 = 0u64
+    let hi = bs.len()
+    while lo < hi {
+        let c = bs[lo]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { lo = lo + 1u64 } else { break }
+    }
+    while hi > lo {
+        let c = bs[hi - 1u64]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { hi = hi - 1u64 } else { break }
+    }
+    slice_to_str(bs.view_of(), lo, hi)
+}
+
+priv fn parse_u64_dec(s: str) -> Option<u64> {
+    let t = trim_ascii(s)
+    let bs = str_bytes(t)
+    if bs.is_empty() { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let c = bs[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+priv fn parse_u64_hex(s: str) -> Option<u64> {
+    let t = trim_ascii(s)
+    let bs = str_bytes(t)
+    if bs.is_empty() { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let c = bs[i]
+        if c == 59u8 { break }
+        let d: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u64()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u64()
+        } else {
+            return .None
+        }
+        acc = acc * 16u64 + d
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+priv fn parse_u16_port(s: str) -> Option<u16> {
+    let .Some(n) = parse_u64_dec(s) else { return .None }
+    if n == 0u64 || n > 65535u64 { return .None }
+    .Some(n.to_u16())
+}
+
+// Parses "host", "host:port", "[ipv6]", "[ipv6]:port", "http://host:port/..."
+pub fn parse_endpoint(raw: str) -> Option<Endpoint> {
+    let s = trim_ascii(raw)
+    if s.is_empty() { return .None }
+    if starts_with_ci(s, "http://") {
+        let sb = str_bytes(s)
+        s = slice_to_str(sb.view_of(), 7u64, sb.len())
+    }
+    let bs = str_bytes(s)
+    let slash_n = str_bytes("/")
+    if find_bytes(bs.view_of(), slash_n.view_of(), 0u64) is .Some(idx) {
+        s = slice_to_str(bs.view_of(), 0u64, idx)
+        bs = str_bytes(s)
+    }
+    if bs.is_empty() { return .None }
+    if bs[0u64] == 91u8 {
+        let close_n = str_bytes("]")
+        let .Some(close_idx) = find_bytes(bs.view_of(), close_n.view_of(), 1u64) else { return .None }
+        let host = slice_to_str(bs.view_of(), 1u64, close_idx)
+        if host.is_empty() { return .None }
+        if close_idx + 1u64 == bs.len() {
+            return .Some(Endpoint { host, port: 8100u16 })
+        }
+        if bs[close_idx + 1u64] != 58u8 { return .None }
+        let port_s = slice_to_str(bs.view_of(), close_idx + 2u64, bs.len())
+        let .Some(port) = parse_u16_port(port_s) else { return .None }
+        return .Some(Endpoint { host, port })
+    }
+    let colons: u64 = 0u64
+    let last_colon: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == 58u8 {
+            colons = colons + 1u64
+            last_colon = i
+        }
+        i = i + 1u64
+    }
+    if colons == 0u64 || colons > 1u64 {
+        return .Some(Endpoint { host: s, port: 8100u16 })
+    }
+    let host = slice_to_str(bs.view_of(), 0u64, last_colon)
+    let port_s = slice_to_str(bs.view_of(), last_colon + 1u64, bs.len())
+    if host.is_empty() { return .None }
+    let .Some(port) = parse_u16_port(port_s) else { return .None }
+    .Some(Endpoint { host, port })
+}
+
+priv fn format_host_header(ep: Endpoint) -> str {
+    let hb = str_bytes(ep.host)
+    let colon = str_bytes(":")
+    let is_v6 = find_bytes(hb.view_of(), colon.view_of(), 0u64) is .Some(_)
+    if is_v6 {
+        "[${ep.host}]:${ep.port}"
+    } else {
+        "${ep.host}:${ep.port}"
+    }
+}
+
+// ============================================================================
+// Pure HTTP/1.1 parser (supports Content-Length, chunked, Connection: close)
+// ============================================================================
+
+pub fn decode_chunked(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos: u64 = 0u64
+    let crlf = str_bytes("\r\n")
+    while pos < raw.len() {
+        let .Some(line_end) = find_bytes(raw, crlf.view_of(), pos) else { break }
+        let size_s = slice_to_str(raw, pos, line_end)
+        let .Some(chunk_len) = parse_u64_hex(size_s) else { break }
+        if chunk_len == 0u64 { break }
+        let data_start = line_end + 2u64
+        let data_end = data_start + chunk_len
+        if data_end > raw.len() {
+            out.push_bytes(raw[data_start..raw.len()])
+            break
+        }
+        out.push_bytes(raw[data_start..data_end])
+        pos = data_end + 2u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn parse_status_code(status_line: str) -> i32 {
+    let bs = str_bytes(status_line)
+    let sp = str_bytes(" ")
+    let .Some(sp1) = find_bytes(bs.view_of(), sp.view_of(), 0u64) else { return 0i32 }
+    let i = sp1 + 1u64
+    while i < bs.len() && bs[i] == 32u8 { i = i + 1u64 }
+    let j = i
+    while j < bs.len() && bs[j] >= 48u8 && bs[j] <= 57u8 { j = j + 1u64 }
+    if j == i { return 0i32 }
+    match parse_u64_dec(slice_to_str(bs.view_of(), i, j)) {
+        .Some(n) => n.to_i32(),
+        .None => 0i32,
+    }
+}
+
+pub fn parse_http_headers(head_bytes: [u8]) -> (i32, Option<u64>, bool) {
+    let crlf = str_bytes("\r\n")
+    let ch_needle = str_bytes("chunked")
+    let status: i32 = 0i32
+    let content_length: Option<u64> = .None
+    let chunked = false
+    let pos: u64 = 0u64
+    let first = true
+    while pos <= head_bytes.len() {
+        let line_end = match find_bytes(head_bytes, crlf.view_of(), pos) {
+            .Some(idx) => idx,
+            .None => head_bytes.len(),
+        }
+        let line = slice_to_str(head_bytes, pos, line_end)
+        if first {
+            status = parse_status_code(line)
+            first = false
+        } else if starts_with_ci(line, "content-length:") {
+            let lb = str_bytes(line)
+            let val = trim_ascii(slice_to_str(lb.view_of(), 15u64, lb.len()))
+            content_length = parse_u64_dec(val)
+        } else if starts_with_ci(line, "transfer-encoding:") {
+            let lb = str_bytes(line)
+            let val = trim_ascii(slice_to_str(lb.view_of(), 18u64, lb.len()))
+            let low = str_bytes(bgcua.types.to_ascii_lower(val))
+            if find_bytes(low.view_of(), ch_needle.view_of(), 0u64) is .Some(_) {
+                chunked = true
+            }
+        }
+        if line_end >= head_bytes.len() { break }
+        pos = line_end + 2u64
+    }
+    (status, content_length, chunked)
+}
+
+pub fn parse_http_response(raw: [u8]) -> HttpResponse {
+    let sep = str_bytes("\r\n\r\n")
+    let .Some(head_end) = find_bytes(raw, sep.view_of(), 0u64) else {
+        return HttpResponse { status: 0i32, content_length: .None, chunked: false, body: "" }
+    }
+    let (status, content_length, chunked) = parse_http_headers(raw[0u64..head_end])
+    let body_start = head_end + 4u64
+    let body_raw = if body_start < raw.len() { raw[body_start..raw.len()] } else { raw[0u64..0u64] }
+    let body = if chunked {
+        decode_chunked(body_raw)
+    } else if content_length is .Some(cl) && body_raw.len() > cl {
+        slice_to_str(body_raw, 0u64, cl)
+    } else {
+        slice_to_str(body_raw, 0u64, body_raw.len())
+    }
+    HttpResponse { status, content_length, chunked, body }
+}
+
+// ============================================================================
+// Pure-Blood TCP HTTP/1.1 client over std.sys.Net (zero curl / zero Node)
+// ============================================================================
+
+priv fn resolve_addr(ep: Endpoint) -> std.sys.SocketAddr
+    needs { std.sys.Dns }
+    fails { IosFailure }
+{
+    let direct: Option<std.sys.IpAddr> = try {
+        Option.Some(std.sys.IpAddr.parse(ep.host)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if direct is .Some(ip) {
+        return std.sys.SocketAddr.from_ip(ip, ep.port)
+    }
+    let resolved = try {
+        std.sys.Dns.resolve(ep.host)?
+    } catch {
+        _ => {
+            fail IosFailure { message: "DNS resolution failed for ${ep.host}" }
+        }
+    }
+    let addrs = try {
+        std.sys.SocketAddr.from_dns(resolved, ep.port)?
+    } catch {
+        std.Malformed { .. } => {
+            fail IosFailure { message: "No valid IP address for ${ep.host}" }
+        }
+    }
+    if addrs.is_empty() {
+        fail IosFailure { message: "No addresses resolved for ${ep.host}" }
+    }
+    addrs[0u64]
+}
+
+priv fn build_http_request(ep: Endpoint, method: str, path: str, body: str) -> str {
+    let host_hdr = format_host_header(ep)
+    let body_len = str_bytes(body).len()
+    if body_len > 0u64 {
+        "$method $path HTTP/1.1\r\nHost: $host_hdr\r\nContent-Type: application/json\r\nContent-Length: $body_len\r\nConnection: close\r\n\r\n$body"
+    } else if method == "POST" || method == "PUT" {
+        "$method $path HTTP/1.1\r\nHost: $host_hdr\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    } else {
+        "$method $path HTTP/1.1\r\nHost: $host_hdr\r\nConnection: close\r\n\r\n"
+    }
+}
+
+pub fn http_request(
+    ep: Endpoint,
+    method: str,
+    path: str,
+    body: str,
+    timeout_ms: u64,
+) -> HttpResponse
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let addr = resolve_addr(ep)?
+    let secs = (timeout_ms / 1000u64).to_i64()
+    let nsecs = ((timeout_ms % 1000u64) * 1000000u64).to_i64()
+    let ts = std.os.Timespec { sec: secs, nsec: nsecs }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(ts))?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail IosFailure { message: "Failed to connect to ${format_host_header(ep)}" }
+        }
+    }
+    let req = build_http_request(ep, method, path, body)
+    let req_bytes = str_bytes(req)
+    let send_ok = try {
+        std.sys.Net.send(fd, req_bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !send_ok {
+        std.sys.Net.close_quiet(move fd)
+        fail IosFailure { message: "Failed to send HTTP request to ${format_host_header(ep)}" }
+    }
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let max_total: u64 = 33554432u64
+    let head_sep = str_bytes("\r\n\r\n")
+    let expected_total: Option<u64> = .None
+    while buf.len() < max_total {
+        let got = try {
+            std.sys.Net.recv_upto(fd, mut buf, 65536u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got == 0u64 { break }
+        if expected_total is .None {
+            if find_bytes(buf.view_of(), head_sep.view_of(), 0u64) is .Some(hend) {
+                let (_, cl_opt, is_chunked) = parse_http_headers(buf.view_of()[0u64..hend])
+                if !is_chunked && cl_opt is .Some(cl) {
+                    expected_total = .Some(hend + 4u64 + cl)
+                }
+            }
+        }
+        if expected_total is .Some(total) && buf.len() >= total {
+            break
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    parse_http_response(buf.view_of())
+}
+
+// ============================================================================
+// WebDriverAgent (WDA) HTTP API (zero Node / zero mobilecli)
+// ============================================================================
+
+pub fn wda_status(ep: Endpoint) -> str
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let resp = http_request(ep, "GET", "/status", "", 3000u64)?
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail IosFailure { message: "WDA /status returned HTTP ${resp.status}" }
+    }
+    resp.body
+}
+
+pub fn wda_create_session(ep: Endpoint) -> str
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let payload = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"iOS\"}}}"
+    let resp = http_request(ep, "POST", "/session", payload, 15000u64)?
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail IosFailure { message: "WDA /session failed (HTTP ${resp.status}): ${resp.body}" }
+    }
+    let v = try {
+        std.json.Value.parse(resp.body)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail IosFailure { message: "Invalid JSON from WDA /session" }
+        }
+    }
+    if bgcua.types.jstr(v, "sessionId") is .Some(sid) && !sid.is_empty() {
+        return sid
+    }
+    match v.get_view("value") {
+        .Some(vv) => match bgcua.types.jstr(vv, "sessionId") {
+            .Some(sid) if !sid.is_empty() => sid,
+            _ => { fail IosFailure { message: "WDA /session response missing sessionId" } }
+        },
+        .None => { fail IosFailure { message: "WDA /session response missing value" } }
+    }
+}
+
+pub fn wda_delete_session(ep: Endpoint, session_id: str)
+    needs { std.sys.Net, std.sys.Dns }
+{
+    let _ = try {
+        let _ = http_request(ep, "DELETE", "/session/$session_id", "", 5000u64)?
+        true
+    } catch {
+        IosFailure { .. } => false
+    }
+}
+
+pub fn wda_screen_size(ep: Endpoint, session_id: str) -> ScreenSize
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let resp = http_request(ep, "GET", "/session/$session_id/wda/screen", "", 10000u64)?
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail IosFailure { message: "WDA screen failed (HTTP ${resp.status})" }
+    }
+    let v = try { std.json.Value.parse(resp.body)? } catch {
+        std.json.Bad { .. } => { fail IosFailure { message: "Invalid JSON from WDA screen" } }
+    }
+    let .Some(val) = v.get_view("value") else {
+        fail IosFailure { message: "Missing value in WDA screen response" }
+    }
+    let .Some(sz) = val.get_view("screenSize") else {
+        fail IosFailure { message: "Missing screenSize in WDA screen response" }
+    }
+    let w = bgcua.types.ji64(sz, "width") ?? 0i64
+    let h = bgcua.types.ji64(sz, "height") ?? 0i64
+    let scale = bgcua.types.jf64(val, "scale") ?? 1.0
+    ScreenSize { width: w, height: h, scale }
+}
+
+pub fn wda_source_json(ep: Endpoint) -> str
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let resp = http_request(ep, "GET", "/source?format=json", "", 20000u64)?
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail IosFailure { message: "WDA /source failed (HTTP ${resp.status})" }
+    }
+    resp.body
+}
+
+priv fn is_ui_element_type(t: str) -> bool {
+    match t {
+        "TextField" | "SecureTextField" | "Button" | "Switch" | "Icon"
+        | "SearchField" | "StaticText" | "Image" | "Cell" | "Link"
+        | "Slider" | "SegmentedControl" | "Tab" | "Alert" => true,
+        _ => false,
+    }
+}
+
+priv fn collect_elements_node(node: std.json.Value, mut out: Vec<str>, max_elems: u64) {
+    if out.len() >= max_elems { return }
+    let t = bgcua.types.jstr(node, "type") ?? ""
+    let vis_s = bgcua.types.jstr(node, "isVisible") ?? ""
+    let vis_ok = vis_s == "1" || (bgcua.types.jbool(node, "isVisible") ?? false)
+    if is_ui_element_type(t) && vis_ok {
+        let label = bgcua.types.jstr(node, "label") ?? ""
+        let name = bgcua.types.jstr(node, "name") ?? ""
+        let value = bgcua.types.jstr(node, "value") ?? ""
+        let ident = bgcua.types.jstr(node, "rawIdentifier") ?? ""
+        if !label.is_empty() || !name.is_empty() || !ident.is_empty() || !value.is_empty() {
+            if node.get_view("rect") is .Some(rv) {
+                let x = bgcua.types.jf64(rv, "x") ?? -1.0
+                let y = bgcua.types.jf64(rv, "y") ?? -1.0
+                let w = bgcua.types.jf64(rv, "width") ?? 0.0
+                let h = bgcua.types.jf64(rv, "height") ?? 0.0
+                if x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0 {
+                    let row = "{\"type\":${std.json.encode(t)},\"label\":${std.json.encode(label)},\"name\":${std.json.encode(name)},\"value\":${std.json.encode(value)},\"identifier\":${std.json.encode(ident)},\"rect\":{\"x\":$x,\"y\":$y,\"width\":$w,\"height\":$h}}"
+                    out.push(move row)
+                }
+            }
+        }
+    }
+    if node.get_view("children") is .Some(ch) && ch.is_array() {
+        let n = ch.len()
+        let i: u64 = 0u64
+        while i < n && out.len() < max_elems {
+            if ch.at_view(i) is .Some(child) {
+                collect_elements_node(child, mut out, max_elems)
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+pub fn filter_source_elements_json(source_json: str, max_elems: u64) -> str {
+    let v = try { std.json.Value.parse(source_json)? } catch {
+        std.json.Bad { .. } => { return "[]" }
+    }
+    let rows: Vec<str> = []
+    match v.get_view("value") {
+        .Some(rv) => collect_elements_node(rv, mut rows, max_elems),
+        .None => collect_elements_node(v, mut rows, max_elems),
+    }
+    let out = std.bytes.Bytes.with_capacity(rows.len() * 96u64 + 4u64)
+    out.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(rows[i])
+        i = i + 1u64
+    }
+    out.push_byte(93u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+pub fn wda_screenshot_png(ep: Endpoint, out_path: str) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Fs }
+    fails { IosFailure }
+{
+    let resp = http_request(ep, "GET", "/screenshot", "", 20000u64)?
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail IosFailure { message: "WDA /screenshot failed (HTTP ${resp.status})" }
+    }
+    let v = try { std.json.Value.parse(resp.body)? } catch {
+        std.json.Bad { .. } => { fail IosFailure { message: "Invalid JSON from WDA /screenshot" } }
+    }
+    let .Some(b64) = bgcua.types.jstr(v, "value") else {
+        fail IosFailure { message: "Missing base64 image in WDA /screenshot" }
+    }
+    let b64_bytes = str_bytes(b64)
+    let png = try {
+        std.enc.base64_decode_vec(b64_bytes.view_of(), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => { fail IosFailure { message: "Invalid base64 in WDA /screenshot" } }
+    }
+    let n = png.len()
+    try {
+        std.sys.Fs.write(out_path, png)?
+    } catch {
+        std.sys.IoError { .. } => { fail IosFailure { message: "Failed to write PNG to $out_path" } }
+    }
+    n
+}
+
+pub fn wda_active_app(ep: Endpoint) -> str
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let resp = http_request(ep, "GET", "/wda/activeAppInfo", "", 10000u64)?
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail IosFailure { message: "WDA /wda/activeAppInfo failed (HTTP ${resp.status})" }
+    }
+    resp.body
+}
+
+pub fn wda_battery_info(ep: Endpoint, session_id: str) -> str
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let resp = http_request(ep, "GET", "/session/$session_id/wda/batteryInfo", "", 10000u64)?
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail IosFailure { message: "WDA batteryInfo failed (HTTP ${resp.status})" }
+    }
+    resp.body
+}
+
+pub fn wda_device_info(ep: Endpoint, session_id: str) -> str
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let resp = http_request(ep, "GET", "/session/$session_id/wda/device/info", "", 10000u64)?
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail IosFailure { message: "WDA device/info failed (HTTP ${resp.status})" }
+    }
+    resp.body
+}
+
+priv fn wda_post_actions(ep: Endpoint, session_id: str, actions_json: str)
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let resp = http_request(ep, "POST", "/session/$session_id/actions", actions_json, 15000u64)?
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail IosFailure { message: "WDA /actions failed (HTTP ${resp.status}): ${resp.body}" }
+    }
+    let _ = try {
+        let _ = http_request(ep, "DELETE", "/session/$session_id/actions", "", 5000u64)?
+        true
+    } catch {
+        IosFailure { .. } => false
+    }
+}
+
+pub fn wda_tap(ep: Endpoint, session_id: str, x: i64, y: i64)
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let body = "{\"actions\":[{\"type\":\"pointer\",\"id\":\"finger1\",\"parameters\":{\"pointerType\":\"touch\"},\"actions\":[{\"type\":\"pointerMove\",\"duration\":0,\"x\":$x,\"y\":$y},{\"type\":\"pointerDown\",\"button\":0},{\"type\":\"pause\",\"duration\":100},{\"type\":\"pointerUp\",\"button\":0}]}]}"
+    wda_post_actions(ep, session_id, body)?
+}
+
+pub fn wda_long_press(ep: Endpoint, session_id: str, x: i64, y: i64, duration_ms: i64)
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let body = "{\"actions\":[{\"type\":\"pointer\",\"id\":\"finger1\",\"parameters\":{\"pointerType\":\"touch\"},\"actions\":[{\"type\":\"pointerMove\",\"duration\":0,\"x\":$x,\"y\":$y},{\"type\":\"pointerDown\",\"button\":0},{\"type\":\"pause\",\"duration\":$duration_ms},{\"type\":\"pointerUp\",\"button\":0}]}]}"
+    wda_post_actions(ep, session_id, body)?
+}
+
+pub fn wda_swipe(ep: Endpoint, session_id: str, x0: i64, y0: i64, x1: i64, y1: i64, duration_ms: i64)
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let body = "{\"actions\":[{\"type\":\"pointer\",\"id\":\"finger1\",\"parameters\":{\"pointerType\":\"touch\"},\"actions\":[{\"type\":\"pointerMove\",\"duration\":0,\"x\":$x0,\"y\":$y0},{\"type\":\"pointerDown\",\"button\":0},{\"type\":\"pointerMove\",\"duration\":$duration_ms,\"x\":$x1,\"y\":$y1},{\"type\":\"pointerUp\",\"button\":0}]}]}"
+    wda_post_actions(ep, session_id, body)?
+}
+
+pub fn wda_swipe_dir(ep: Endpoint, session_id: str, direction: str)
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let sz = wda_screen_size(ep, session_id)?
+    let cx = sz.width / 2i64
+    let cy = sz.height / 2i64
+    let dv = (sz.height * 6i64) / 10i64
+    let dh = (sz.width * 6i64) / 10i64
+    let dir = bgcua.types.to_ascii_lower(direction)
+    match dir {
+        "up" => wda_swipe(ep, session_id, cx, cy + dv / 2i64, cx, cy - dv / 2i64, 500i64)?,
+        "down" => wda_swipe(ep, session_id, cx, cy - dv / 2i64, cx, cy + dv / 2i64, 500i64)?,
+        "left" => wda_swipe(ep, session_id, cx + dh / 2i64, cy, cx - dh / 2i64, cy, 500i64)?,
+        "right" => wda_swipe(ep, session_id, cx - dh / 2i64, cy, cx + dh / 2i64, cy, 500i64)?,
+        _ => { fail IosFailure { message: "Unsupported swipe direction: $direction" } }
+    }
+}
+
+pub fn wda_press_button(ep: Endpoint, session_id: str, button: str)
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let name = match bgcua.types.to_ascii_lower(button) {
+        "home" => "home",
+        "volumeup" | "volume_up" => "volumeUp",
+        "volumedown" | "volume_down" => "volumeDown",
+        _ => { fail IosFailure { message: "Unsupported button: $button" } }
+    }
+    let body = "{\"name\":${std.json.encode(name)}}"
+    let resp = http_request(ep, "POST", "/session/$session_id/wda/pressButton", body, 10000u64)?
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail IosFailure { message: "WDA pressButton failed (HTTP ${resp.status})" }
+    }
+}
+
+pub fn wda_send_keys(ep: Endpoint, session_id: str, text: str)
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let body = "{\"value\":[${std.json.encode(text)}]}"
+    let resp = http_request(ep, "POST", "/session/$session_id/wda/keys", body, 10000u64)?
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail IosFailure { message: "WDA keys failed (HTTP ${resp.status})" }
+    }
+}
+
+pub fn wda_open_url(ep: Endpoint, session_id: str, url: str)
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let body = "{\"url\":${std.json.encode(url)}}"
+    let resp = http_request(ep, "POST", "/session/$session_id/url", body, 10000u64)?
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail IosFailure { message: "WDA url failed (HTTP ${resp.status})" }
+    }
+}
+
+pub fn wda_launch_app(ep: Endpoint, session_id: str, bundle_id: str)
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let body = "{\"bundleId\":${std.json.encode(bundle_id)}}"
+    let resp = http_request(ep, "POST", "/session/$session_id/wda/apps/launch", body, 15000u64)?
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail IosFailure { message: "WDA launch app failed (HTTP ${resp.status})" }
+    }
+}
+
+pub fn wda_terminate_app(ep: Endpoint, session_id: str, bundle_id: str)
+    needs { std.sys.Net, std.sys.Dns }
+    fails { IosFailure }
+{
+    let body = "{\"bundleId\":${std.json.encode(bundle_id)}}"
+    let resp = http_request(ep, "POST", "/session/$session_id/wda/apps/terminate", body, 10000u64)?
+    if resp.status < 200i32 || resp.status >= 300i32 {
+        fail IosFailure { message: "WDA terminate app failed (HTTP ${resp.status})" }
+    }
+}
+
+// ============================================================================
+// CoreDevice discovery & inspection (xcrun devicectl JSON over USB + Wi-Fi)
+// ============================================================================
+
+priv fn run_devicectl_json(sub_args: Vec<str>, timeout_ms: u64) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { IosFailure }
+{
+    let pid = std.sys.Process.pid()
+    let now_ns = std.sys.Clock.now()
+    let tmp = "/tmp/bgcua_devicectl_${pid}_${now_ns}.json"
+    let args: Vec<str> = ["devicectl"]
+    for a in sub_args {
+        args.push(a.clone())
+    }
+    args.push("-q")
+    args.push("-j")
+    args.push(tmp.clone())
+    let cmd = std.sys.Command {
+        program: "/usr/bin/xcrun",
+        args,
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: timeout_ms * 1000000u64,
+        raw_win_args: .None,
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+            fail IosFailure { message: "xcrun devicectl invocation failed or timed out" }
+        }
+    }
+    let text_res: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(tmp)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+    }
+    let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    let .Some(json_text) = text_res else {
+        fail IosFailure { message: "devicectl did not produce JSON output: ${out.stderr}" }
+    }
+    json_text
+}
+
+pub fn parse_devicectl_devices(json_text: str) -> Vec<DeviceInfo> {
+    let out: Vec<DeviceInfo> = []
+    let v = try { std.json.Value.parse(json_text)? } catch {
+        std.json.Bad { .. } => { return out }
+    }
+    let .Some(res) = v.get_view("result") else { return out }
+    let .Some(devs) = res.get_view("devices") else { return out }
+    if !devs.is_array() { return out }
+    let n = devs.len()
+    let i: u64 = 0u64
+    while i < n {
+        if devs.at_view(i) is .Some(d) {
+            let id = bgcua.types.jstr(d, "identifier") ?? ""
+            let hp = d.get_view("hardwareProperties")
+            let dp = d.get_view("deviceProperties")
+            let cp = d.get_view("connectionProperties")
+            let udid = match hp { .Some(x) => bgcua.types.jstr(x, "udid") ?? "", .None => "" }
+            let model = match hp { .Some(x) => bgcua.types.jstr(x, "marketingName") ?? (bgcua.types.jstr(x, "productType") ?? ""), .None => "" }
+            let platform = match hp { .Some(x) => bgcua.types.jstr(x, "platform") ?? "", .None => "" }
+            let name = match dp { .Some(x) => bgcua.types.jstr(x, "name") ?? "", .None => "" }
+            let os_version = match dp { .Some(x) => bgcua.types.jstr(x, "osVersionNumber") ?? "", .None => "" }
+            let dev_mode = match dp { .Some(x) => bgcua.types.jstr(x, "developerModeStatus") ?? "", .None => "" }
+            let ddi = match dp { .Some(x) => bgcua.types.jbool(x, "ddiServicesAvailable") ?? false, .None => false }
+            let pairing = match cp { .Some(x) => bgcua.types.jstr(x, "pairingState") ?? "", .None => "" }
+            let transport = match cp { .Some(x) => bgcua.types.jstr(x, "transportType") ?? "", .None => "" }
+            let tunnel_state = match cp { .Some(x) => bgcua.types.jstr(x, "tunnelState") ?? "", .None => "" }
+            let tunnel_ip = match cp { .Some(x) => bgcua.types.jstr(x, "tunnelIPAddress") ?? "", .None => "" }
+            let state: str = if tunnel_state == "connected" {
+                "connected"
+            } else if pairing == "paired" {
+                "paired"
+            } else {
+                tunnel_state.clone()
+            }
+            out.push(DeviceInfo {
+                id, udid, name, model, platform, os_version, state,
+                pairing_state: pairing, transport_type: transport,
+                tunnel_state, tunnel_ip, developer_mode: dev_mode, ddi_available: ddi,
+            })
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn encode_device_info(d: DeviceInfo) -> str {
+    "{\"id\":${std.json.encode(d.id)},\"udid\":${std.json.encode(d.udid)},\"name\":${std.json.encode(d.name)},\"model\":${std.json.encode(d.model)},\"platform\":${std.json.encode(d.platform)},\"osVersion\":${std.json.encode(d.os_version)},\"state\":${std.json.encode(d.state)},\"pairingState\":${std.json.encode(d.pairing_state)},\"transportType\":${std.json.encode(d.transport_type)},\"tunnelState\":${std.json.encode(d.tunnel_state)},\"tunnelIPAddress\":${std.json.encode(d.tunnel_ip)},\"developerMode\":${std.json.encode(d.developer_mode)},\"ddiAvailable\":${d.ddi_available}}"
+}
+
+pub fn list_devices_json() -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { IosFailure }
+{
+    let raw = run_devicectl_json(["list", "devices"], 15000u64)?
+    let devs = parse_devicectl_devices(raw)
+    let out = std.bytes.Bytes.with_capacity(devs.len() * 256u64 + 32u64)
+    out.push_str("{\"devices\":[")
+    let i: u64 = 0u64
+    while i < devs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(encode_device_info(devs[i]))
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"devices\":[]}" }
+}
+
+pub fn device_info_raw(subcmd: str, device_id: str) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { IosFailure }
+{
+    run_devicectl_json(["device", "info", subcmd.clone(), "--device", device_id.clone()], 25000u64)?
+}
+
+pub fn coredevice_launch_app(device_id: str, bundle_id: str) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { IosFailure }
+{
+    run_devicectl_json(["device", "process", "launch", "--device", device_id.clone(), bundle_id.clone()], 20000u64)?
+}
+
+// ============================================================================
+// CLI entrypoint (zero Node / zero Python / zero curl)
+// ============================================================================
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(10u8)
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn fail_line(msg: str) -> u8 needs { std.sys.Stdio } {
+    out_line("{\"ok\":false,\"error\":${std.json.encode(msg)}}")
+    1u8
+}
+
+priv fn cli_arg(args: Vec<str>, idx: u64) -> str {
+    if args.len() > idx { args[idx].clone() } else { "" }
+}
+
+priv fn with_wda_session_result(
+    ep_str: str,
+    op_name: str,
+    a1: str,
+    a2: str,
+    a3: str,
+    a4: str,
+    a5: str,
+) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Dns }
+{
+    let .Some(ep) = parse_endpoint(ep_str) else {
+        return fail_line("Invalid WDA endpoint: $ep_str")
+    }
+    let sid = try { wda_create_session(ep)? } catch {
+        IosFailure { message } => { return fail_line(message) }
+    }
+    let res: Option<str> = try {
+        match op_name {
+            "screen" => {
+                let sz = wda_screen_size(ep, sid)?
+                Option.Some("{\"ok\":true,\"width\":${sz.width},\"height\":${sz.height},\"scale\":${sz.scale}}")
+            }
+            "battery" => Option.Some(wda_battery_info(ep, sid)?),
+            "device-info" => Option.Some(wda_device_info(ep, sid)?),
+            "tap" => {
+                let .Some(x) = parse_u64_dec(a1) else { fail IosFailure { message: "Invalid x: $a1" } }
+                let .Some(y) = parse_u64_dec(a2) else { fail IosFailure { message: "Invalid y: $a2" } }
+                wda_tap(ep, sid, x.to_i64(), y.to_i64())?
+                Option.Some("{\"ok\":true}")
+            }
+            "long-press" => {
+                let .Some(x) = parse_u64_dec(a1) else { fail IosFailure { message: "Invalid x: $a1" } }
+                let .Some(y) = parse_u64_dec(a2) else { fail IosFailure { message: "Invalid y: $a2" } }
+                let dur = parse_u64_dec(a3) ?? 800u64
+                wda_long_press(ep, sid, x.to_i64(), y.to_i64(), dur.to_i64())?
+                Option.Some("{\"ok\":true}")
+            }
+            "swipe" => {
+                let .Some(x0) = parse_u64_dec(a1) else { fail IosFailure { message: "Invalid x0: $a1" } }
+                let .Some(y0) = parse_u64_dec(a2) else { fail IosFailure { message: "Invalid y0: $a2" } }
+                let .Some(x1) = parse_u64_dec(a3) else { fail IosFailure { message: "Invalid x1: $a3" } }
+                let .Some(y1) = parse_u64_dec(a4) else { fail IosFailure { message: "Invalid y1: $a4" } }
+                let dur = parse_u64_dec(a5) ?? 500u64
+                wda_swipe(ep, sid, x0.to_i64(), y0.to_i64(), x1.to_i64(), y1.to_i64(), dur.to_i64())?
+                Option.Some("{\"ok\":true}")
+            }
+            "swipe-dir" => {
+                wda_swipe_dir(ep, sid, a1)?
+                Option.Some("{\"ok\":true}")
+            }
+            "button" => {
+                wda_press_button(ep, sid, a1)?
+                Option.Some("{\"ok\":true}")
+            }
+            "keys" => {
+                wda_send_keys(ep, sid, a1)?
+                Option.Some("{\"ok\":true}")
+            }
+            "url" => {
+                wda_open_url(ep, sid, a1)?
+                Option.Some("{\"ok\":true}")
+            }
+            "launch" => {
+                wda_launch_app(ep, sid, a1)?
+                Option.Some("{\"ok\":true}")
+            }
+            "terminate" => {
+                wda_terminate_app(ep, sid, a1)?
+                Option.Some("{\"ok\":true}")
+            }
+            _ => Option.None,
+        }
+    } catch {
+        IosFailure { message } => {
+            wda_delete_session(ep, sid)
+            return fail_line(message)
+        }
+    }
+    wda_delete_session(ep, sid)
+    match res {
+        .Some(s) => { out_line(s); 0u8 }
+        .None => fail_line("Unknown WDA op: $op_name")
+    }
+}
+
+pub fn run_ios_cli(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Dns }
+{
+    if args.is_empty() {
+        out_line("{\"ok\":false,\"error\":\"usage: bgcua ios <devices|details|lock|displays|apps|procs|launch|wda-status|wda-source|wda-elements|wda-screenshot|wda-active|wda-screen|wda-battery|wda-device|wda-tap|wda-long-press|wda-swipe|wda-swipe-dir|wda-button|wda-keys|wda-url|wda-launch|wda-terminate> ...\"}")
+        return 1u8
+    }
+    let sub = cli_arg(args, 0u64)
+    match sub {
+        "devices" => {
+            let s = try { list_devices_json()? } catch { IosFailure { message } => { return fail_line(message) } }
+            out_line(s)
+            0u8
+        }
+        "details" | "lock" | "displays" | "apps" | "procs" => {
+            let dev = cli_arg(args, 1u64)
+            if dev.is_empty() { return fail_line("Missing device id") }
+            let dc = match sub {
+                "lock" => "lockState",
+                "procs" => "processes",
+                _ => sub,
+            }
+            let s = try { device_info_raw(dc, dev)? } catch { IosFailure { message } => { return fail_line(message) } }
+            out_line(s)
+            0u8
+        }
+        "launch" => {
+            let dev = cli_arg(args, 1u64)
+            let bid = cli_arg(args, 2u64)
+            if dev.is_empty() || bid.is_empty() { return fail_line("Usage: launch <device> <bundleId>") }
+            let s = try { coredevice_launch_app(dev, bid)? } catch { IosFailure { message } => { return fail_line(message) } }
+            out_line(s)
+            0u8
+        }
+        "wda-status" => {
+            let .Some(ep) = parse_endpoint(cli_arg(args, 1u64)) else { return fail_line("Invalid WDA endpoint") }
+            let s = try { wda_status(ep)? } catch { IosFailure { message } => { return fail_line(message) } }
+            out_line(s)
+            0u8
+        }
+        "wda-source" => {
+            let .Some(ep) = parse_endpoint(cli_arg(args, 1u64)) else { return fail_line("Invalid WDA endpoint") }
+            let s = try { wda_source_json(ep)? } catch { IosFailure { message } => { return fail_line(message) } }
+            out_line(s)
+            0u8
+        }
+        "wda-elements" => {
+            let .Some(ep) = parse_endpoint(cli_arg(args, 1u64)) else { return fail_line("Invalid WDA endpoint") }
+            let max_n = parse_u64_dec(cli_arg(args, 2u64)) ?? 500u64
+            let s = try { wda_source_json(ep)? } catch { IosFailure { message } => { return fail_line(message) } }
+            out_line(filter_source_elements_json(s, max_n))
+            0u8
+        }
+        "wda-screenshot" => {
+            let .Some(ep) = parse_endpoint(cli_arg(args, 1u64)) else { return fail_line("Invalid WDA endpoint") }
+            let path = cli_arg(args, 2u64)
+            if path.is_empty() { return fail_line("Usage: wda-screenshot <endpoint> <out.png>") }
+            let n = try { wda_screenshot_png(ep, path)? } catch { IosFailure { message } => { return fail_line(message) } }
+            out_line("{\"ok\":true,\"path\":${std.json.encode(path)},\"bytes\":$n}")
+            0u8
+        }
+        "wda-active" => {
+            let .Some(ep) = parse_endpoint(cli_arg(args, 1u64)) else { return fail_line("Invalid WDA endpoint") }
+            let s = try { wda_active_app(ep)? } catch { IosFailure { message } => { return fail_line(message) } }
+            out_line(s)
+            0u8
+        }
+        "wda-screen" => with_wda_session_result(cli_arg(args, 1u64), "screen", "", "", "", "", ""),
+        "wda-battery" => with_wda_session_result(cli_arg(args, 1u64), "battery", "", "", "", "", ""),
+        "wda-device" => with_wda_session_result(cli_arg(args, 1u64), "device-info", "", "", "", "", ""),
+        "wda-tap" => with_wda_session_result(cli_arg(args, 1u64), "tap", cli_arg(args, 2u64), cli_arg(args, 3u64), "", "", ""),
+        "wda-long-press" => with_wda_session_result(cli_arg(args, 1u64), "long-press", cli_arg(args, 2u64), cli_arg(args, 3u64), cli_arg(args, 4u64), "", ""),
+        "wda-swipe" => with_wda_session_result(cli_arg(args, 1u64), "swipe", cli_arg(args, 2u64), cli_arg(args, 3u64), cli_arg(args, 4u64), cli_arg(args, 5u64), cli_arg(args, 6u64)),
+        "wda-swipe-dir" => with_wda_session_result(cli_arg(args, 1u64), "swipe-dir", cli_arg(args, 2u64), "", "", "", ""),
+        "wda-button" => with_wda_session_result(cli_arg(args, 1u64), "button", cli_arg(args, 2u64), "", "", "", ""),
+        "wda-keys" => with_wda_session_result(cli_arg(args, 1u64), "keys", cli_arg(args, 2u64), "", "", "", ""),
+        "wda-url" => with_wda_session_result(cli_arg(args, 1u64), "url", cli_arg(args, 2u64), "", "", "", ""),
+        "wda-launch" => with_wda_session_result(cli_arg(args, 1u64), "launch", cli_arg(args, 2u64), "", "", "", ""),
+        "wda-terminate" => with_wda_session_result(cli_arg(args, 1u64), "terminate", cli_arg(args, 2u64), "", "", "", ""),
+        _ => fail_line("Unknown ios subcommand: $sub"),
+    }
+}

@@ -1,0 +1,52 @@
+namespace bgcua.ios_tests
+
+test "ios parse_endpoint handles ipv4, ipv6, dns, urls, and defaults" {
+    assert bgcua.ios.parse_endpoint("127.0.0.1") is .Some(a) && a.host == "127.0.0.1" && a.port == 8100u16
+    assert bgcua.ios.parse_endpoint("127.0.0.1:8200") is .Some(b) && b.host == "127.0.0.1" && b.port == 8200u16
+    assert bgcua.ios.parse_endpoint("http://127.0.0.1:8101/status") is .Some(c) && c.host == "127.0.0.1" && c.port == 8101u16
+    assert bgcua.ios.parse_endpoint("[::1]:8100") is .Some(d) && d.host == "::1" && d.port == 8100u16
+    assert bgcua.ios.parse_endpoint("[::1]") is .Some(e) && e.host == "::1" && e.port == 8100u16
+    assert bgcua.ios.parse_endpoint("device.local:9000") is .Some(f) && f.host == "device.local" && f.port == 9000u16
+    assert bgcua.ios.parse_endpoint("") is .None
+    assert bgcua.ios.parse_endpoint("127.0.0.1:99999") is .None
+    assert bgcua.ios.parse_endpoint("[::1]:0") is .None
+}
+
+test "ios http parser handles content-length and chunked transfer encoding" {
+    let cl_resp = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"ready\":true}!")
+    let parsed_cl = bgcua.ios.parse_http_response(cl_resp.view_of())
+    assert parsed_cl.status == 200i32
+    assert !parsed_cl.chunked
+    assert parsed_cl.content_length is .Some(n) && n == 15u64
+    assert parsed_cl.body == "{\"ready\":true}!"
+
+    let ch_resp = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n{\"ok\":\r\n5\r\ntrue}\r\n0\r\n\r\n")
+    let parsed_ch = bgcua.ios.parse_http_response(ch_resp.view_of())
+    assert parsed_ch.status == 200i32
+    assert parsed_ch.chunked
+    assert parsed_ch.body == "{\"ok\":true}"
+}
+
+test "ios devicectl parser extracts localNetwork Wi-Fi tunnel device" {
+    let sample = r#"{"result":{"devices":[{"identifier":"00000000-0000-0000-0000-000000000000","hardwareProperties":{"udid":"TEST-UDID","marketingName":"Test Phone","platform":"iOS"},"deviceProperties":{"name":"TestPhone","osVersionNumber":"18.0","developerModeStatus":"enabled","ddiServicesAvailable":true},"connectionProperties":{"pairingState":"paired","transportType":"localNetwork","tunnelState":"connected","tunnelIPAddress":"fd00::1"}}]}}"#
+    let devs = bgcua.ios.parse_devicectl_devices(sample)
+    assert devs.len() == 1u64
+    let d = devs[0u64]
+    assert d.id == "00000000-0000-0000-0000-000000000000"
+    assert d.udid == "TEST-UDID"
+    assert d.model == "Test Phone"
+    assert d.os_version == "18.0"
+    assert d.transport_type == "localNetwork"
+    assert d.tunnel_state == "connected"
+    assert d.tunnel_ip == "fd00::1"
+    assert d.state == "connected"
+    assert d.ddi_available
+}
+
+test "ios filter_source_elements_json keeps only visible elements with labels" {
+    let src = r#"{"value":{"type":"Application","isVisible":"1","rect":{"x":0,"y":0,"width":390,"height":844},"children":[{"type":"Button","label":"Battery","name":"Battery","value":"","rawIdentifier":"BATTERY","isVisible":"1","rect":{"x":16,"y":200,"width":358,"height":44}},{"type":"StaticText","label":"Hidden","name":"Hidden","isVisible":"0","rect":{"x":16,"y":300,"width":100,"height":20}},{"type":"StaticText","label":"Offscreen","name":"Offscreen","isVisible":"1","rect":{"x":-10,"y":100,"width":50,"height":20}}]}}"#
+    let filtered = bgcua.ios.filter_source_elements_json(src, 50u64)
+    assert filtered.contains("\"label\":\"Battery\"")
+    assert !filtered.contains("Hidden")
+    assert !filtered.contains("Offscreen")
+}

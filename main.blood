@@ -26,12 +26,21 @@ pub fn cli_tool_name(cmd: str) -> Option<str> {
 }
 
 priv fn run_cli(args: Vec<str>, mut state: bgcua.types.BridgeState) -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, bgcua.macos.MacSys }
 {
     let cmd = args[0u64]
     if cmd == "mcp" {
         bgcua.mcp.run_stdio_server(mut state)
         return 0u8
+    }
+    if cmd == "ios" {
+        let rest: Vec<str> = []
+        let i: u64 = 1u64
+        while i < args.len() {
+            rest.push(args[i].clone())
+            i = i + 1u64
+        }
+        return bgcua.ios.run_ios_cli(rest)
     }
 
     let .Some(tool_name) = cli_tool_name(cmd) else {
