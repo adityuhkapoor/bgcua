@@ -41,8 +41,38 @@ typedef struct {
     int valid;
 } BgFocusSnap;
 
+typedef struct {
+    BgFocusSnap prev;
+    _Atomic int32_t browserPid;
+    _Atomic uint32_t avoidWid;
+    _Atomic int32_t stopFlag;
+    _Atomic int32_t interventions;
+    char bundleIdBuf[128];
+    AXUIElementRef prevAx;
+    uint32_t *beforeWidsArr;
+    size_t beforeWidsCount;
+    pthread_t thread;
+    int started;
+} BgFocusGuard;
+
+static _Atomic int32_t g_last_fg_guard_interventions = 0;
+
 static BgFocusSnap bg_focus_snapshot(void);
 static void bg_focus_restore(BgFocusSnap snap, pid_t browserPid, NSString *browserName, NSString *prevAsWinId);
+static void bg_focus_restore_fast(const BgFocusSnap *snap, AXUIElementRef prevAx, int sameApp);
+static void bg_inspect_window_order(
+    pid_t bPid, uint32_t prevWid, uint32_t avoidWid,
+    uint32_t *outTopBrowserWid, int *outAvoidAbovePrev
+);
+static void bg_focus_guard_start(
+    BgFocusGuard *g,
+    BgFocusSnap prev,
+    pid_t browserPid,
+    NSString *bundleId,
+    NSSet<NSNumber *> *beforeWids,
+    uint32_t avoidWid
+);
+static void bg_focus_guard_stop(BgFocusGuard *g);
 
 static NSDictionary<NSNumber *, NSString *> *bg_chromium_wid_profiles(NSDictionary<NSNumber *, NSArray<NSString *> *> *appMeta);
 
@@ -1136,10 +1166,85 @@ uint64_t bgcua_sys_ax_find_live(
     }
 }
 
+typedef struct {
+    BgFocusGuard guard;
+    BgFocusSnap prev;
+    int32_t targetPid;
+    uint32_t targetWid;
+    int guarding;
+} BgAxGuardScope;
+
+static void bg_ax_element_target(AXUIElementRef el, int32_t *out_pid, uint32_t *out_wid) {
+    pid_t p = 0;
+    CGWindowID w = 0;
+    if (el) {
+        (void)AXUIElementGetPid(el, &p);
+        if (_AXUIElementGetWindow(el, &w) != kAXErrorSuccess || w == 0) {
+            AXUIElementRef winEl = ax_copy_element(el, kAXWindowAttribute);
+            if (winEl) {
+                (void)_AXUIElementGetWindow(winEl, &w);
+                CFRelease(winEl);
+            }
+        }
+    }
+    if (out_pid) *out_pid = (int32_t)p;
+    if (out_wid) *out_wid = (uint32_t)w;
+}
+
+static void bg_ax_guard_begin_target(BgAxGuardScope *s, int32_t target_pid, uint32_t target_wid) {
+    memset(s, 0, sizeof(*s));
+    s->targetPid = target_pid;
+    s->targetWid = target_wid;
+    s->prev = bg_focus_snapshot();
+    if (!s->prev.valid || target_pid <= 0) return;
+    int differentApp = (s->prev.pid != target_pid);
+    int sameAppDiffWin = (s->prev.pid == target_pid && target_wid > 0 && s->prev.wid > 0 && s->prev.wid != target_wid);
+    if (differentApp || sameAppDiffWin) {
+        bg_focus_guard_start(&s->guard, s->prev, target_pid, nil, nil, target_wid);
+        s->guarding = 1;
+    }
+}
+
+static void bg_ax_guard_begin(BgAxGuardScope *s, AXUIElementRef el) {
+    int32_t target_pid = 0;
+    uint32_t target_wid = 0;
+    bg_ax_element_target(el, &target_pid, &target_wid);
+    bg_ax_guard_begin_target(s, target_pid, target_wid);
+}
+
+static void bg_ax_guard_end(BgAxGuardScope *s, useconds_t settle_us) {
+    if (!s || !s->guarding) return;
+    if (settle_us > 0) usleep(settle_us);
+    BgFocusSnap cur = bg_focus_snapshot();
+    int needRestore = 0;
+    int sameApp = (s->prev.pid == s->targetPid);
+    if (!sameApp && cur.valid && cur.pid == s->targetPid) {
+        needRestore = 1;
+    } else if (s->targetWid > 0 && s->prev.wid > 0 && s->prev.wid != s->targetWid) {
+        uint32_t topB = 0;
+        int avoidAbove = 0;
+        bg_inspect_window_order(s->targetPid, s->prev.wid, s->targetWid, &topB, &avoidAbove);
+        if (avoidAbove || (sameApp && topB == s->targetWid) || (cur.valid && cur.pid == s->targetPid && cur.wid == s->targetWid)) {
+            needRestore = 1;
+        }
+    }
+    if (needRestore) {
+        AXUIElementRef prevAx = (s->prev.wid > 0) ? ax_find_window(s->prev.wid, s->prev.pid, @"") : NULL;
+        if (prevAx) AXUIElementSetMessagingTimeout(prevAx, 0.05f);
+        bg_focus_restore_fast(&s->prev, prevAx, sameApp);
+        if (prevAx) CFRelease(prevAx);
+        atomic_fetch_add_explicit(&s->guard.interventions, 1, memory_order_relaxed);
+    }
+    bg_focus_guard_stop(&s->guard);
+    s->guarding = 0;
+}
+
 uint64_t bgcua_sys_ax_press(uint64_t el_handle) {
     @autoreleasepool {
         AXUIElementRef el = ax_get_handle(el_handle);
         if (!el) return buf_store_json(@{ @"ok": @NO, @"error": @(-25200) });
+        BgAxGuardScope scope;
+        bg_ax_guard_begin(&scope, el);
         NSArray<NSString *> *actions = ax_copy_actions(el);
         NSArray<NSString *> *preferred = @[
             (NSString *)kAXPressAction,
@@ -1151,11 +1256,13 @@ uint64_t bgcua_sys_ax_press(uint64_t el_handle) {
             if ([actions containsObject:act]) {
                 AXError err = AXUIElementPerformAction(el, (__bridge CFStringRef)act);
                 if (err == kAXErrorSuccess) {
+                    bg_ax_guard_end(&scope, 15000);
                     return buf_store_json(@{ @"ok": @YES, @"actionUsed": act, @"error": @0 });
                 }
             }
         }
         AXError err = AXUIElementPerformAction(el, kAXPressAction);
+        bg_ax_guard_end(&scope, 15000);
         if (err == kAXErrorSuccess) {
             return buf_store_json(@{ @"ok": @YES, @"actionUsed": (NSString *)kAXPressAction, @"error": @0 });
         }
@@ -1167,6 +1274,9 @@ uint64_t bgcua_sys_ax_select(uint64_t el_handle, int32_t selected) {
     @autoreleasepool {
         AXUIElementRef startEl = ax_get_handle(el_handle);
         if (!startEl) return buf_store_json(@{ @"ok": @NO, @"error": @(-25200) });
+
+        BgAxGuardScope scope;
+        bg_ax_guard_begin(&scope, startEl);
 
         AXUIElementRef cur = startEl;
         CFRetain(cur);
@@ -1180,6 +1290,7 @@ uint64_t bgcua_sys_ax_select(uint64_t el_handle, int32_t selected) {
                 if (err == kAXErrorSuccess) {
                     NSString *role = ax_copy_string(cur, kAXRoleAttribute) ?: @"AXElement";
                     CFRelease(cur);
+                    bg_ax_guard_end(&scope, 8000);
                     NSString *method = [NSString stringWithFormat:@"ax:AXSelected(%@,hop=%d)", role, hop];
                     return buf_store_json(@{ @"ok": @YES, @"method": method, @"error": @0 });
                 }
@@ -1197,6 +1308,7 @@ uint64_t bgcua_sys_ax_select(uint64_t el_handle, int32_t selected) {
                         if (err == kAXErrorSuccess) {
                             CFRelease(parent);
                             CFRelease(cur);
+                            bg_ax_guard_end(&scope, 8000);
                             NSString *method = [NSString stringWithFormat:@"ax:AXSelectedRows(%@,hop=%d)", role, hop];
                             return buf_store_json(@{ @"ok": @YES, @"method": method, @"error": @0 });
                         }
@@ -1211,6 +1323,7 @@ uint64_t bgcua_sys_ax_select(uint64_t el_handle, int32_t selected) {
             cur = nextParent;
         }
         if (cur) CFRelease(cur);
+        bg_ax_guard_end(&scope, 8000);
         return buf_store_json(@{ @"ok": @NO, @"error": @((int)lastErr) });
     }
 }
@@ -1224,23 +1337,33 @@ int32_t bgcua_sys_ax_set_value(uint64_t el_handle, const uint8_t *val_ptr, size_
         if (check != kAXErrorSuccess || !settable) {
             return (check == kAXErrorSuccess) ? -25205 : (int32_t)check;
         }
+        BgAxGuardScope scope;
+        bg_ax_guard_begin(&scope, el);
         NSString *val = nsstr_from_slice(val_ptr, val_len);
         AXError err = AXUIElementSetAttributeValue(el, kAXValueAttribute, (__bridge CFStringRef)val);
+        bg_ax_guard_end(&scope, 8000);
         return (int32_t)err;
     }
 }
 
 int32_t bgcua_sys_ax_focus(uint64_t el_handle) {
-    AXUIElementRef el = ax_get_handle(el_handle);
-    if (!el) return 0;
-    return AXUIElementSetAttributeValue(el, kAXFocusedAttribute, kCFBooleanTrue) == kAXErrorSuccess ? 1 : 0;
+    @autoreleasepool {
+        AXUIElementRef el = ax_get_handle(el_handle);
+        if (!el) return 0;
+        BgAxGuardScope scope;
+        bg_ax_guard_begin(&scope, el);
+        AXError err = AXUIElementSetAttributeValue(el, kAXFocusedAttribute, kCFBooleanTrue);
+        bg_ax_guard_end(&scope, 8000);
+        return err == kAXErrorSuccess ? 1 : 0;
+    }
 }
 
 int32_t bgcua_sys_ax_focus_in_web(uint32_t wid, int32_t pid, const uint8_t *title_ptr, size_t title_len, uint64_t el_handle) {
     @autoreleasepool {
         AXUIElementRef el = ax_get_handle(el_handle);
         if (!el) return 0;
-        BgFocusSnap prev = bg_focus_snapshot();
+        BgAxGuardScope scope;
+        bg_ax_guard_begin_target(&scope, pid, wid);
         NSString *title = nsstr_from_slice(title_ptr, title_len);
         AXUIElementRef axWin = ax_find_window(wid, pid, title);
         if (axWin) {
@@ -1253,12 +1376,7 @@ int32_t bgcua_sys_ax_focus_in_web(uint32_t wid, int32_t pid, const uint8_t *titl
         }
         AXError e1 = AXUIElementSetAttributeValue(el, kAXFocusedAttribute, kCFBooleanTrue);
         (void)AXUIElementPerformAction(el, kAXPressAction);
-        if (prev.valid && prev.pid != pid) {
-            BgFocusSnap cur = bg_focus_snapshot();
-            if (cur.valid && cur.pid == pid) {
-                bg_focus_restore(prev, pid, @"", nil);
-            }
-        }
+        bg_ax_guard_end(&scope, 12000);
         return (e1 == kAXErrorSuccess) ? 1 : 0;
     }
 }
@@ -1570,7 +1688,8 @@ static void bg_post_event(CGEventRef ev, int32_t pid, uint32_t wid, bool is_poin
 
 int32_t bgcua_sys_click_at(int32_t pid, uint32_t wid, double x, double y, int32_t right, int32_t double_click, int32_t primer) {
     @autoreleasepool {
-        BgFocusSnap prev = bg_focus_snapshot();
+        BgAxGuardScope scope;
+        bg_ax_guard_begin_target(&scope, pid, wid);
         CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
         CGPoint pt = CGPointMake(x, y);
         CGMouseButton btn = right ? kCGMouseButtonRight : kCGMouseButtonLeft;
@@ -1624,13 +1743,7 @@ int32_t bgcua_sys_click_at(int32_t pid, uint32_t wid, double x, double y, int32_
             if (c < clicks) usleep(35000);
         }
         if (src) CFRelease(src);
-        if (prev.valid && prev.pid != pid) {
-            usleep(10000);
-            BgFocusSnap cur = bg_focus_snapshot();
-            if (cur.valid && cur.pid == pid) {
-                bg_focus_restore(prev, pid, @"", nil);
-            }
-        }
+        bg_ax_guard_end(&scope, 10000);
         return ok;
     }
 }
@@ -1651,6 +1764,8 @@ int32_t bgcua_sys_scroll_at(int32_t pid, uint32_t wid, double x, double y, int32
 
 int32_t bgcua_sys_type_text(int32_t pid, uint32_t wid, const uint8_t *text_ptr, size_t text_len) {
     @autoreleasepool {
+        BgAxGuardScope scope;
+        bg_ax_guard_begin_target(&scope, pid, wid);
         NSString *text = nsstr_from_slice(text_ptr, text_len);
         CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
         int32_t ok = 1;
@@ -1675,6 +1790,7 @@ int32_t bgcua_sys_type_text(int32_t pid, uint32_t wid, const uint8_t *text_ptr, 
             CFRelease(up);
         }
         if (src) CFRelease(src);
+        bg_ax_guard_end(&scope, 8000);
         return ok;
     }
 }
@@ -2216,19 +2332,6 @@ static void bg_focus_restore(BgFocusSnap snap, pid_t browserPid, NSString *brows
     if (prevAx) CFRelease(prevAx);
 }
 
-typedef struct {
-    BgFocusSnap prev;
-    _Atomic int32_t browserPid;
-    _Atomic uint32_t avoidWid;
-    _Atomic int32_t stopFlag;
-    char bundleIdBuf[128];
-    AXUIElementRef prevAx;
-    uint32_t *beforeWidsArr;
-    size_t beforeWidsCount;
-    pthread_t thread;
-    int started;
-} BgFocusGuard;
-
 static int bg_wid_in_array(uint32_t wid, const uint32_t *arr, size_t n) {
     for (size_t i = 0; i < n; i++) {
         if (arr[i] == wid) return 1;
@@ -2249,6 +2352,7 @@ static void bg_inspect_window_order(
     if (!raw) return;
     int seenPrev = 0;
     int seenAvoid = 0;
+    int avoidBeforePrev = 0;
     uint32_t topB = 0;
     for (NSDictionary *entry in (__bridge_transfer NSArray *)raw) {
         if ([entry[(id)kCGWindowLayer] integerValue] != 0) continue;
@@ -2264,11 +2368,12 @@ static void bg_inspect_window_order(
         if (w == prevWid && prevWid > 0) seenPrev = 1;
         if (w == avoidWid && avoidWid > 0) {
             seenAvoid = 1;
-            if (!seenPrev && outAvoidAbovePrev) *outAvoidAbovePrev = 1;
+            if (!seenPrev) avoidBeforePrev = 1;
         }
         if (topB != 0 && (prevWid == 0 || seenPrev) && (avoidWid == 0 || seenAvoid)) break;
     }
     if (outTopBrowserWid) *outTopBrowserWid = topB;
+    if (outAvoidAbovePrev) *outAvoidAbovePrev = (seenPrev && avoidBeforePrev) ? 1 : 0;
 }
 
 static void *bg_focus_guard_thread(void *ctx) {
@@ -2299,6 +2404,7 @@ static void *bg_focus_guard_thread(void *ctx) {
                     if (bPid > 0 && curPid == bPid) {
                         otherAppTicks = 0;
                         bg_focus_restore_fast(&g->prev, g->prevAx, 0);
+                        atomic_fetch_add_explicit(&g->interventions, 1, memory_order_relaxed);
                     } else if (curPid > 0 && curPid != g->prev.pid && curPid != bPid && curPid != selfPid) {
                         // User deliberately switched to a third app; adopt it so we never fight human input
                         if (++otherAppTicks >= 6) {
@@ -2320,6 +2426,7 @@ static void *bg_focus_guard_thread(void *ctx) {
                             bg_inspect_window_order(bPid, g->prev.wid, avoid, NULL, &avoidAbove);
                             if (avoidAbove) {
                                 bg_focus_restore_fast(&g->prev, g->prevAx, 0);
+                                atomic_fetch_add_explicit(&g->interventions, 1, memory_order_relaxed);
                             }
                         }
                     }
@@ -2338,15 +2445,18 @@ static void *bg_focus_guard_thread(void *ctx) {
                             }
                             otherAppTicks = 0;
                         }
-                    } else if (curPid == bPid && (tick % 3 == 0)) {
+                    } else if (curPid == bPid && (tick % 2 == 0)) {
                         otherAppTicks = 0;
                         uint32_t topB = 0;
-                        bg_inspect_window_order(bPid, g->prev.wid, avoid, &topB, NULL);
-                        if (topB != 0 && topB != g->prev.wid) {
-                            int isTargetIntruder = (avoid > 0 && topB == avoid) ||
+                        int avoidAbove = 0;
+                        bg_inspect_window_order(bPid, g->prev.wid, avoid, &topB, &avoidAbove);
+                        if (avoidAbove || (topB != 0 && topB != g->prev.wid)) {
+                            int isTargetIntruder = avoidAbove ||
+                                (avoid > 0 && topB == avoid) ||
                                 (g->beforeWidsCount > 0 && !bg_wid_in_array(topB, g->beforeWidsArr, g->beforeWidsCount));
                             if (isTargetIntruder) {
                                 bg_focus_restore_fast(&g->prev, g->prevAx, 1);
+                                atomic_fetch_add_explicit(&g->interventions, 1, memory_order_relaxed);
                             }
                         }
                     }
@@ -2372,6 +2482,7 @@ static void bg_focus_guard_start(
     atomic_init(&g->browserPid, (int32_t)browserPid);
     atomic_init(&g->avoidWid, avoidWid);
     atomic_init(&g->stopFlag, 0);
+    atomic_init(&g->interventions, 0);
     if (bundleId.length > 0) {
         strlcpy(g->bundleIdBuf, [bundleId UTF8String], sizeof(g->bundleIdBuf));
     }
@@ -2415,6 +2526,10 @@ static void bg_focus_guard_stop(BgFocusGuard *g) {
         pthread_join(g->thread, NULL);
         g->started = 0;
     }
+    int32_t count = atomic_load_explicit(&g->interventions, memory_order_relaxed);
+    if (count > 0) {
+        atomic_fetch_add_explicit(&g_last_fg_guard_interventions, count, memory_order_relaxed);
+    }
     if (g->prevAx) {
         CFRelease(g->prevAx);
         g->prevAx = NULL;
@@ -2423,6 +2538,66 @@ static void bg_focus_guard_stop(BgFocusGuard *g) {
         free(g->beforeWidsArr);
         g->beforeWidsArr = NULL;
         g->beforeWidsCount = 0;
+    }
+}
+
+void bgcua_sys_fg_guard_reset(void) {
+    atomic_store_explicit(&g_last_fg_guard_interventions, 0, memory_order_relaxed);
+}
+
+int32_t bgcua_sys_fg_guard_interventions(void) {
+    return atomic_load_explicit(&g_last_fg_guard_interventions, memory_order_relaxed);
+}
+
+// Deterministic post-op foreground / z-order leak detector.
+// Returns bitmask: 1 = app_foregrounded, 2 = same_pid_window_raised, 4 = window_raised_above_front.
+int32_t bgcua_sys_fg_check(
+    int32_t before_pid, uint32_t before_wid,
+    int32_t target_pid, uint32_t target_wid,
+    int32_t *out_after_pid, uint32_t *out_after_wid, int32_t *out_target_above
+) {
+    @autoreleasepool {
+        BgFocusSnap after = bg_focus_snapshot();
+        int32_t afterPid = after.valid ? after.pid : 0;
+        uint32_t afterWid = after.valid ? after.wid : 0;
+        uint32_t topTargetWid = 0;
+        int targetAbove = 0;
+        if (target_pid > 0 && target_wid > 0 && before_wid > 0 && before_wid != target_wid) {
+            bg_inspect_window_order(target_pid, before_wid, target_wid, &topTargetWid, &targetAbove);
+        }
+        if (out_after_pid) *out_after_pid = afterPid;
+        if (out_after_wid) *out_after_wid = afterWid;
+        if (out_target_above) *out_target_above = targetAbove ? 1 : 0;
+
+        int32_t mask = 0;
+        if (before_pid > 0 && target_pid > 0 && before_pid != target_pid && afterPid == target_pid) {
+            mask |= 1;
+        }
+        if (before_pid > 0 && before_pid == target_pid && before_wid > 0 && target_wid > 0 && before_wid != target_wid) {
+            if ((afterPid == target_pid && afterWid == target_wid) || topTargetWid == target_wid || targetAbove) {
+                mask |= 2;
+            }
+        }
+        if (before_wid > 0 && target_wid > 0 && before_wid != target_wid && targetAbove) {
+            mask |= 4;
+        }
+        return mask;
+    }
+}
+
+int32_t bgcua_sys_fg_restore(int32_t before_pid, uint32_t before_wid, int32_t target_pid) {
+    @autoreleasepool {
+        if (before_pid <= 0) return 0;
+        BgFocusSnap snap;
+        memset(&snap, 0, sizeof(snap));
+        snap.pid = before_pid;
+        snap.wid = before_wid;
+        snap.valid = 1;
+        AXUIElementRef prevAx = (before_wid > 0) ? ax_find_window(before_wid, before_pid, @"") : NULL;
+        if (prevAx) AXUIElementSetMessagingTimeout(prevAx, 0.1f);
+        bg_focus_restore_fast(&snap, prevAx, (before_pid == target_pid) ? 1 : 0);
+        if (prevAx) CFRelease(prevAx);
+        return 1;
     }
 }
 
@@ -3280,8 +3455,41 @@ uint64_t bgcua_sys_browser_navigate(
             bg_focus_guard_start(&guard, prev, pid, bundleId, nil, wid);
         }
 
-        // Tier 1 (0ms focus steal, works on active AND non-active tabs!): JS via Apple Events
+        // Tier 1 (0ms focus steal, works on active AND non-active tabs!):
+        // Browser-internal schemes (chrome://, brave://, edge://, vivaldi://, arc://, about:) cannot be navigated
+        // via window.location.assign (SecurityError); use Apple Events URL property directly under BgFocusGuard!
         if (spec && asWinId.length > 0) {
+            NSString *urlLow = [url lowercaseString];
+            BOOL isInternalScheme = [urlLow hasPrefix:@"chrome://"] ||
+                [urlLow hasPrefix:@"brave://"] ||
+                [urlLow hasPrefix:@"edge://"] ||
+                [urlLow hasPrefix:@"vivaldi://"] ||
+                [urlLow hasPrefix:@"arc://"] ||
+                [urlLow hasPrefix:@"about:"];
+            if (isInternalScheme) {
+                NSString *appName = [NSString stringWithUTF8String:spec->name];
+                NSString *setSrc = nil;
+                if (tabId.length > 0) {
+                    setSrc = spec->is_chromium
+                        ? [NSString stringWithFormat:@"tell application \"%@\" to set URL of tab id %@ of window id %@ to \"%@\"", bg_as_escape(appName), tabId, asWinId, bg_as_escape(url)]
+                        : [NSString stringWithFormat:@"tell application \"%@\" to set URL of tab %@ of window id %@ to \"%@\"", bg_as_escape(appName), tabId, asWinId, bg_as_escape(url)];
+                } else {
+                    setSrc = spec->is_chromium
+                        ? [NSString stringWithFormat:@"tell application \"%@\" to set URL of active tab of window id %@ to \"%@\"", bg_as_escape(appName), asWinId, bg_as_escape(url)]
+                        : [NSString stringWithFormat:@"tell application \"%@\" to set URL of current tab of window id %@ to \"%@\"", bg_as_escape(appName), asWinId, bg_as_escape(url)];
+                }
+                NSString *setErr = nil;
+                (void)bg_run_applescript(setSrc, &setErr);
+                if (!setErr) {
+                    BOOL loaded = bg_wait_for_load(spec, pid, wid, asWinId, tabId, timeout_ms);
+                    if (guarding) bg_focus_guard_stop(&guard);
+                    return buf_store_json(@{
+                        @"ok": @YES,
+                        @"loaded": @(loaded),
+                        @"method": @"apple_events_internal_url",
+                    });
+                }
+            }
             NSString *js = [NSString stringWithFormat:@"window.location.assign(%@); 'ok'", bg_js_literal(url)];
             NSDictionary *r = bg_exec_tab_js(spec, asWinId, tabId, js);
             if ([r[@"ok"] boolValue]) {
@@ -3657,11 +3865,9 @@ int32_t bgcua_sys_press_key_bg(
             return -2;
         }
 
-        BgFocusGuard guard;
-        int guarding = (front.valid && front.pid != pid);
-        if (guarding) {
-            bg_focus_guard_start(&guard, front, pid, nil, nil, wid);
-        }
+        BgAxGuardScope scope;
+        bg_ax_guard_begin_target(&scope, pid, wid);
+        int guarding = scope.guarding && (front.valid && front.pid != pid);
 
         NSString *title = nsstr_from_slice(title_ptr, title_len);
         AXUIElementRef targetWin = NULL;
@@ -3694,9 +3900,7 @@ int32_t bgcua_sys_press_key_bg(
                 (void)AXUIElementSetAttributeValue(prevMainWin, kAXMainAttribute, kCFBooleanTrue);
             }
         }
-        if (guarding) {
-            bg_focus_guard_stop(&guard);
-        }
+        bg_ax_guard_end(&scope, 8000);
         if (prevMainWin) CFRelease(prevMainWin);
         if (targetWin) CFRelease(targetWin);
         return ok;

@@ -66,11 +66,21 @@ test "macos keycodes and modifiers" {
 test "browser url check, browser detection, and dock placement" {
     let ok_https = try { bgcua.browser.check_url("https://example.com")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
     let ok_http = try { bgcua.browser.check_url("http://127.0.0.1:8080/")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
+    let ok_chrome = try { bgcua.browser.check_url("chrome://extensions")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
+    let ok_brave = try { bgcua.browser.check_url("brave://settings")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
+    let ok_about = try { bgcua.browser.check_url("about:blank")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
     let bad_file = try { bgcua.browser.check_url("file:///etc/passwd")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
+    let bad_js = try { bgcua.browser.check_url("javascript:alert(1)")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
+    let bad_data = try { bgcua.browser.check_url("data:text/html,hi")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
     let bad_empty = try { bgcua.browser.check_url("")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
     assert ok_https
     assert ok_http
+    assert ok_chrome
+    assert ok_brave
+    assert ok_about
     assert !bad_file
+    assert !bad_js
+    assert !bad_data
     assert !bad_empty
 
     let wins = sample_windows()
@@ -101,6 +111,58 @@ test "executor safety guards and read-only ops" {
     assert bgcua.executor.is_read_only_op("wait_for")
     assert !bgcua.executor.is_read_only_op("press")
     assert !bgcua.executor.is_read_only_op("close")
+}
+
+test "deterministic foreground leak classifier and loud outcome encoding" {
+    // 1. Cross-app focus steal: user in PID 100 (wid 10), background op targets PID 200 (wid 20) -> PID 200 takes front
+    let cross = bgcua.executor.classify_foreground_leak(100i32, 10u32, 200i32, 20u32, 200i32, 20u32, true)
+    assert cross is .Some(k) && k == "app_foregrounded"
+
+    // 2. Same-PID browser window jump: user in Chrome wid 10, bg op targets Chrome wid 20 -> wid 20 raised
+    let same_pid_front = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 20u32, 100i32, 20u32, false)
+    assert same_pid_front is .Some(k) && k == "same_pid_window_raised"
+
+    let same_pid_z = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 20u32, true)
+    assert same_pid_z is .Some(k) && k == "same_pid_window_raised"
+
+    // 3. Cross-PID window raised above user's front window even if app didn't become frontmost
+    let raised = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, true)
+    assert raised is .Some(k) && k == "window_raised_above_front"
+
+    // 4. Clean background op: user stayed in PID 100 wid 10 and target wid 20 stayed behind
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, false).is_none()
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 20u32, false).is_none()
+
+    // 5. Deliberate user switch to a third app (PID 300) without target rising: zero false positive
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 300i32, 30u32, 200i32, 20u32, false).is_none()
+
+    // 6. Targeting the window the user is already in: not a leak
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 10u32, false).is_none()
+
+    // 7. Loud outcome JSON serialization carries foregroundLeak, errorCode, and leak object
+    let o = bgcua.types.ActionOutcome {
+        op: "press",
+        ok: false,
+        elapsed_ms: 12.5,
+        method: .Some("ax:AXPress"),
+        message: .Some("FOREGROUND_LEAK_DETECTED (same_pid_window_raised)"),
+        node_json: .None,
+        tree_json: .None,
+        capture_json: .None,
+        window: .None,
+        tab_id: .None,
+        text: .None,
+        truncated: .None,
+        foreground_leak: .Some(true),
+        error_code: .Some("FOREGROUND_LEAK_DETECTED"),
+        leak_json: .Some("{\"kind\":\"same_pid_window_raised\",\"action\":\"FILE_BGCUA_PR\"}"),
+    }
+    let encoded = bgcua.types.encode_outcome_json(o)
+    let parsed = std.json.Value.parse(encoded)?
+    assert (bgcua.types.jbool(parsed, "ok") ?? true) == false
+    assert (bgcua.types.jbool(parsed, "foregroundLeak") ?? false) == true
+    assert (bgcua.types.jstr(parsed, "errorCode") ?? "") == "FOREGROUND_LEAK_DETECTED"
+    assert encoded.contains("\"action\":\"FILE_BGCUA_PR\"")
 }
 
 test "mcp json-rpc initialize, ping, tools/list (12 tools), and unknown method" {
