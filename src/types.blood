@@ -141,6 +141,9 @@ pub struct ActionOutcome {
     pub tab_id: Option<str>,
     pub text: Option<str>,
     pub truncated: Option<bool>,
+    pub foreground_leak: Option<bool>,
+    pub error_code: Option<str>,
+    pub leak_json: Option<str>,
 }
 
 pub fn ActionOutcome.fail_msg(op: str, elapsed_ms: f64, msg: str) -> ActionOutcome {
@@ -157,6 +160,9 @@ pub fn ActionOutcome.fail_msg(op: str, elapsed_ms: f64, msg: str) -> ActionOutco
         tab_id: .None,
         text: .None,
         truncated: .None,
+        foreground_leak: .None,
+        error_code: .None,
+        leak_json: .None,
     }
 }
 
@@ -174,6 +180,9 @@ pub fn ActionOutcome.ok_simple(op: str, elapsed_ms: f64, method: str) -> ActionO
         tab_id: .None,
         text: .None,
         truncated: .None,
+        foreground_leak: .None,
+        error_code: .None,
+        leak_json: .None,
     }
 }
 
@@ -420,6 +429,18 @@ pub fn push_outcome_json(mut out: std.bytes.Bytes, o: ActionOutcome) {
     if o.truncated is .Some(tr) {
         out.push_str(",\"truncated\":")
         push_json_bool(mut out, tr)
+    }
+    if o.foreground_leak is .Some(fl) {
+        out.push_str(",\"foregroundLeak\":")
+        push_json_bool(mut out, fl)
+    }
+    if o.error_code is .Some(ec) {
+        out.push_str(",\"errorCode\":")
+        push_json_str(mut out, ec)
+    }
+    if o.leak_json is .Some(lj) {
+        out.push_str(",\"leak\":")
+        out.push_str(lj)
     }
     out.push_byte('}')
 }

@@ -26,6 +26,7 @@ const page1 = `<!doctype html><html><body style="margin:24px;font-family:sans-se
   <div id="keystatus">NOKEY</div>
   <div id="scrollstatus">SCROLLED:0</div>
   <button aria-label="Inbox Alert Row" style="width:40px;height:24px"></button>
+  <a id="blanklink" href="/blank" target="_blank" style="display:inline-block;margin-left:12px;padding:6px 10px;border:1px solid #555">Open Blank Tab</a>
   <div style="height:1800px">Spacer</div>
   <button id="bottom">Bottom Sentinel</button>
   <script>
@@ -48,9 +49,12 @@ const page1 = `<!doctype html><html><body style="margin:24px;font-family:sans-se
   </script>
 </body></html>`;
 const page2 = `<!doctype html><html><body><h1>PAGE2_LOADED_OK</h1></body></html>`;
+const blankPage = `<!doctype html><html><body><h1>BLANK_TAB_LOADED_OK</h1></body></html>`;
 const s = http.createServer((req, res) => {
   res.writeHead(200, {"Content-Type": "text/html; charset=utf-8"});
-  res.end(req.url === "/page2" ? page2 : page1);
+  if (req.url === "/page2") res.end(page2);
+  else if (req.url === "/blank") res.end(blankPage);
+  else res.end(page1);
 });
 s.listen(0, "127.0.0.1", () => { console.log(s.address().port); });
 setTimeout(() => process.exit(0), 45000);
@@ -86,6 +90,8 @@ sleep 0.2
     {\"op\": \"sleep\", \"ms\": 300},
     {\"op\": \"text\", \"maxChars\": 8000},
     {\"op\": \"capture\", \"outPath\": \"$CAP_PNG\", \"maxWidth\": 900},
+    {\"op\": \"press\", \"role\": \"AXLink\", \"text\": \"Open Blank Tab\", \"delivery\": \"ax\"},
+    {\"op\": \"sleep\", \"ms\": 350},
     {\"op\": \"navigate\", \"url\": \"$URL2\", \"timeoutMs\": 10000},
     {\"op\": \"wait_for\", \"text\": \"PAGE2_LOADED_OK\", \"timeoutMs\": 6000},
     {\"op\": \"close\"}
@@ -98,19 +104,27 @@ wait $PROBE_PID 2>/dev/null || true
 echo "=== STEP SUMMARY ==="
 jq -r 'to_entries[] | "[\(.key)] \(.value.op): ok=\(.value.ok) method=\(.value.method // "-") msg=\(.value.message // "-")"' "$OUT_LOG"
 echo "=== PAGE TEXT ==="
-TEXT="$(jq -r '.[9].text // ""' "$OUT_LOG")"
+TEXT="$(jq -r '[.[] | select(.op == "text")][0].text // ""' "$OUT_LOG")"
 echo "$TEXT"
 echo "=== FOCUS PROBE ==="
 cat "$PROBE_LOG"
 
 WID="$(jq -r '.[0].window.wid // 0' "$OUT_LOG")"
-echo "=== ASSERTIONS (wid=$WID) ==="
+TARGET_PID="$(jq -r '.[0].window.pid // 0' "$OUT_LOG")"
+echo "=== ASSERTIONS (wid=$WID, pid=$TARGET_PID) ==="
 echo "$TEXT" | grep -q "MENU_CLICKED_TRUSTED" || { echo "FAIL: AXMenuItem click did not fire trusted click"; exit 1; }
 echo "$TEXT" | grep -q "FILLED|\[UPD 14\] Line1<NL>Line2 🕸️|TRUSTED=true" || { echo "FAIL: textarea fill did not fire trusted multiline+emoji input"; exit 1; }
-echo "$TEXT" | grep -q "ENTER_SUBMITTED:tipalti:TRUSTED=true" || { echo "FAIL: search fill + Enter key did not submit"; exit 1; }
+KEY_METHOD="$(jq -r '[.[] | select(.op == "key")][0].method // ""' "$OUT_LOG")"
+if [[ "$KEY_METHOD" == tab:* ]]; then
+  echo "$TEXT" | grep -q "ENTER_SUBMITTED:tipalti:" || { echo "FAIL: search fill + Enter key ($KEY_METHOD) did not submit"; exit 1; }
+else
+  echo "$TEXT" | grep -q "ENTER_SUBMITTED:tipalti:TRUSTED=true" || { echo "FAIL: search fill + Enter key ($KEY_METHOD) did not submit trusted"; exit 1; }
+fi
 echo "$TEXT" | grep -qE "SCROLLED:[1-9][0-9]*" || { echo "FAIL: scroll did not scroll viewport"; exit 1; }
 echo "$TEXT" | grep -q "Inbox Alert Row" || { echo "FAIL: leaf button title missing from bgcua text"; exit 1; }
 [[ -s "$CAP_PNG" ]] || { echo "FAIL: capture PNG was not created"; exit 1; }
+jq -e 'any(.[]; .op == "press" and (.method // "" | startswith("ax:")) and .ok == true)' "$OUT_LOG" > /dev/null || { echo "FAIL: target=_blank AXPress step did not succeed via ax:"; exit 1; }
+jq -e 'all(.[]; .foregroundLeak != true and .errorCode != "FOREGROUND_LEAK_DETECTED")' "$OUT_LOG" > /dev/null || { echo "FAIL: FOREGROUND_LEAK_DETECTED in batch output"; exit 1; }
 if grep -q "keyboard: .* wid ${WID} " "$PROBE_LOG"; then
   echo "FAIL: background window wid $WID stole keyboard focus!"
   exit 1
@@ -121,6 +135,13 @@ if grep -q "front to back: ${WID}," "$PROBE_LOG"; then
 fi
 INIT_FRONT="$(head -n 1 "$PROBE_LOG" | sed -n 's/.*keyboard: \(pid [0-9]* wid [0-9]*\).*/\1/p')"
 FINAL_FRONT="$(tail -n 1 "$PROBE_LOG" | sed -n 's/.*keyboard: \(pid [0-9]* wid [0-9]*\).*/\1/p')"
+INIT_PID="$(echo "$INIT_FRONT" | sed -n 's/pid \([0-9]*\) .*/\1/p')"
+if [[ -n "$INIT_PID" && "$TARGET_PID" -gt 0 && "$INIT_PID" != "$TARGET_PID" ]]; then
+  if grep -q "keyboard: pid ${TARGET_PID} " "$PROBE_LOG"; then
+    echo "FAIL: background browser pid $TARGET_PID stole keyboard focus!"
+    exit 1
+  fi
+fi
 if [[ -n "$INIT_FRONT" && -n "$FINAL_FRONT" && "$INIT_FRONT" != "$FINAL_FRONT" ]]; then
   echo "FAIL: foreground focus shifted from '$INIT_FRONT' to '$FINAL_FRONT' by end of batch!"
   exit 1

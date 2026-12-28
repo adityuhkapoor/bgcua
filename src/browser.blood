@@ -160,8 +160,16 @@ pub fn blocked(
 
 pub fn check_url(url: str) fails { BrowserFailure } {
     let low = bgcua.types.to_ascii_lower(url)
-    if !low.starts_with("http://") && !low.starts_with("https://") {
-        fail BrowserFailure { message: "url must be a full http(s) address" }
+    let ok = low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("chrome://")
+        || low.starts_with("brave://")
+        || low.starts_with("edge://")
+        || low.starts_with("vivaldi://")
+        || low.starts_with("arc://")
+        || low.starts_with("about:")
+    if !ok {
+        fail BrowserFailure { message: "url must be an http(s) or browser-internal (chrome://, about:) address" }
     }
 }
 

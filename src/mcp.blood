@@ -36,7 +36,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
       "type": "object",
       "required": ["url"],
       "properties": {
-        "url": {"type": "string", "description": "Full http(s) address"},
+        "url": {"type": "string", "description": "Full http(s) or browser-internal (chrome://, brave://, edge://, vivaldi://, arc://, about:) address"},
         "browser": {"type": "string", "description": "Browser name or bundle ID (e.g. 'Google Chrome', 'Brave', 'Edge', 'Safari'; defaults to running browser)"},
         "profile": {"type": "string", "description": "Profile directory ('Default', 'Profile 1'), display name ('Order', 'Adi'), or email address"},
         "mode": {"type": "string", "enum": ["window", "tab"], "description": "window (default, opens Dock-tucked background window) or tab (opens non-active background tab in wid)"},
