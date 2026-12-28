@@ -1181,6 +1181,44 @@ pub fn run_ios_cli(args: Vec<str>) -> u8
             }
             0u8
         }
+        "rsd-keepawake" => {
+            let secs = parse_u64_dec(cli_arg(args, 1u64)) ?? 300u64
+            let target = cli_arg(args, 2u64)
+            let (host, port, local_uuid) = if target.is_empty() {
+                let ep = try { bgcua.rsd.discover_rsd_endpoint()? } catch {
+                    bgcua.rsd.RsdFailure { message } => { return fail_line(message) }
+                }
+                (ep.host, ep.port, ep.local_uuid)
+            } else {
+                let .Some(ep) = parse_endpoint(target) else { return fail_line("Invalid RSD endpoint: $target") }
+                (ep.host, ep.port, "")
+            }
+            let _ = try { bgcua.rsd.rsd_keepawake(host, port, local_uuid, secs)?; true } catch {
+                bgcua.rsd.RsdFailure { message } => { return fail_line(message) }
+            }
+            0u8
+        }
+        "wda-keepawake" => {
+            let .Some(ep) = parse_endpoint(cli_arg(args, 1u64)) else { return fail_line("Invalid WDA endpoint") }
+            let secs = parse_u64_dec(cli_arg(args, 2u64)) ?? 300u64
+            let dur = if secs == 0u64 { 300u64 } else { secs }
+            let sid = try { wda_create_session(ep)? } catch {
+                IosFailure { message } => { return fail_line(message) }
+            }
+            out_line("{\"ok\":true,\"active\":true,\"seconds\":$dur,\"mode\":\"wda\"}")
+            let deadline_ns = std.sys.Clock.now() + (dur * 1000000000u64)
+            while std.sys.Clock.now() < deadline_ns {
+                let _ = try { wda_screen_size(ep, sid)?; true } catch { IosFailure { .. } => false }
+                let remain_ns = if deadline_ns > std.sys.Clock.now() { deadline_ns - std.sys.Clock.now() } else { 0u64 }
+                let step_ms: i64 = if remain_ns > 10000000000u64 { 10000i64 } else { (remain_ns / 1000000u64).to_i64() }
+                if step_ms > 0i64 {
+                    std.sys.Clock.sleep(std.time.millis(step_ms))
+                }
+            }
+            wda_delete_session(ep, sid)
+            out_line("{\"ok\":true,\"active\":false,\"released\":true,\"seconds\":$dur,\"mode\":\"wda\"}")
+            0u8
+        }
         _ => fail_line("Unknown ios subcommand: $sub"),
     }
 }

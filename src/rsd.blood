@@ -1321,3 +1321,61 @@ pub fn rsd_syslog_stream(host: str, rsd_port: u16, local_uuid: str, seconds: u64
     }
     std.sys.Net.close_quiet(move fd)
 }
+
+// ============================================================================
+// Pure-Blood assertion_agent keep-awake (PreventUserIdleDisplaySleep)
+// ============================================================================
+
+pub fn build_keepawake_plist(seconds: u64) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>CommandKey</key><string>CommandCreateAssertion</string><key>AssertionTypeKey</key><string>AMDPowerAssertionTypePreventUserIdleDisplaySleep</string><key>AssertionNameKey</key><string>bgcua-keepawake</string><key>AssertionTimeoutKey</key><integer>$seconds</integer><key>AssertionDetailKey</key><string>bgcua-ios active automation</string></dict></plist>"
+}
+
+pub fn rsd_keepawake(host: str, rsd_port: u16, local_uuid: str, seconds: u64)
+    needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { RsdFailure }
+{
+    let dur = if seconds == 0u64 { 300u64 } else { seconds }
+    let aa_port = resolve_rsd_service_port(host, rsd_port, local_uuid, "com.apple.mobile.assertion_agent.shim.remote")?
+    let ip = try { std.sys.IpAddr.parse(host)? } catch {
+        std.Malformed { .. } => { fail RsdFailure { message: "Invalid IP address: $host" } }
+    }
+    let addr = std.sys.SocketAddr.from_ip(ip, aa_port)
+    let conn_ts = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    let fd = try { std.sys.Net.connect(addr, .Some(conn_ts))? } catch {
+        std.sys.IoError { .. } => { fail RsdFailure { message: "Failed connecting to assertion_agent" } }
+    }
+    let _ = try {
+        let rx = std.bytes.Bytes.with_capacity(65536u64)
+        let checkin = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Label</key><string>bgcua-ios</string><key>ProtocolVersion</key><string>2</string><key>Request</key><string>RSDCheckin</string></dict></plist>"
+        plist_send(fd, checkin)?
+        let (ack1, off1) = plist_recv_buf(fd, mut rx, 0u64)?
+        if !ack1.contains("RSDCheckin") {
+            fail RsdFailure { message: "Unexpected RSDCheckin reply for assertion_agent" }
+        }
+        let (ack2, off2) = plist_recv_buf(fd, mut rx, off1)?
+        if ack2.contains("<key>Error</key>") {
+            fail RsdFailure { message: "RSD StartService error for assertion_agent" }
+        }
+        plist_send(fd, build_keepawake_plist(dur))?
+        let (raw_reply, _) = plist_recv_bytes_buf(fd, mut rx, off2)?
+        let reply_xml = plist_bytes_to_xml(raw_reply)?
+        if reply_xml.contains("<key>Error</key>") {
+            fail RsdFailure { message: "assertion_agent error: $reply_xml" }
+        }
+        let started = "{\"ok\":true,\"active\":true,\"seconds\":$dur,\"assertion\":\"AMDPowerAssertionTypePreventUserIdleDisplaySleep\"}\n"
+        let _ = try { std.sys.Stdio.write_out(sb(started).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let deadline_ns = std.sys.Clock.now() + (dur * 1000000000u64)
+        while std.sys.Clock.now() < deadline_ns {
+            std.sys.Clock.sleep(std.time.millis(250i64))
+        }
+        let released = "{\"ok\":true,\"active\":false,\"released\":true,\"seconds\":$dur}\n"
+        let _ = try { std.sys.Stdio.write_out(sb(released).view_of())?; true } catch { std.sys.IoError { .. } => false }
+        true
+    } catch {
+        RsdFailure { message } => {
+            std.sys.Net.close_quiet(move fd)
+            fail RsdFailure { message }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
