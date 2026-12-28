@@ -447,6 +447,13 @@ priv fn bridge_mode() -> str needs { std.sys.Env } {
     bgcua.types.to_ascii_lower(std.sys.Env.var("BGCUA_BRIDGE") ?? "auto")
 }
 
+/// True when the first-party Native Messaging MV3 extension bridge is active
+/// (non-browsermcp mode and its local Unix domain socket is present).
+pub fn native_bridge_active() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if bridge_mode() == "browsermcp" { return false }
+    try { std.sys.Fs.exists(native_socket_path())? } catch { std.sys.IoError { .. } => false }
+}
+
 /// Attempts a call over bgcua's first-party Native Messaging Unix socket.
 /// Returns `.Some(value)` on success, `.None` if the native host is not connected
 /// (allowing `auto` mode to fall back), or fails with `BridgeError` if the extension

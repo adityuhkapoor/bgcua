@@ -51,8 +51,9 @@ priv fn viewport_point(
 }
 
 /// Returns the Chromium browser window id when a bridged browser window is occluded
-/// (macOS dropped AXWebArea or emptied its children) so content reads, screenshots,
-/// and actions can seamlessly fall back to CDP without stealing focus.
+/// (macOS dropped AXWebArea or emptied its children) OR when bgcua's zero-debugger
+/// native MV3 extension is active (avoiding Chrome's stale background AX cache on
+/// unfocused windows after SPA navigations).
 pub fn occluded_browser_id(
     mut state: bgcua.types.BridgeState,
     win: bgcua.types.WindowInfo,
@@ -60,7 +61,7 @@ pub fn occluded_browser_id(
 ) -> Option<i64> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
     if scope != "content" { return .None }
     if !bgcua.browser.is_chromium(win) { return .None }
-    if bgcua.macos.web_area_populated(win) { return .None }
+    if !bgcua.bridge.native_bridge_active() && bgcua.macos.web_area_populated(win) { return .None }
     bgcua.browser.resolve_browser_id(mut state, win)
 }
 
