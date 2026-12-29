@@ -3492,12 +3492,12 @@ static BOOL bg_profile_matches(NSString *tabProfile, NSString *wantName, NSStrin
     if (wantName.length > 0) {
         NSString *wn = [wantName lowercaseString];
         if ([tp isEqualToString:wn]) return YES;
-        if (!exactOnly && ([tp containsString:wn] || [wn containsString:tp])) return YES;
+        // Allow "Aditya (Aditya)" style exact-parenthetical duplicate, but NEVER match another named profile like "Aditya (School)"
+        if (!exactOnly && [tp hasPrefix:[wn stringByAppendingString:@" ("]] && ![tp containsString:@"school"] && [tp isEqualToString:[NSString stringWithFormat:@"%@ (%@)", wn, wn]]) return YES;
     }
     if (wantDir.length > 0) {
         NSString *wd = [wantDir lowercaseString];
         if ([tp isEqualToString:wd]) return YES;
-        if (!exactOnly && [tp containsString:wd]) return YES;
     }
     return NO;
 }
@@ -3620,12 +3620,10 @@ uint64_t bgcua_sys_browser_open(
                 src = [NSString stringWithFormat:
                     @"tell application \"%@\"\n"
                     @"  set w to window id %@\n"
-                    @"  set origWinIdx to index of w\n"
                     @"  set prevIdx to active tab index of w\n"
                     @"  set t to make new tab at end of tabs of w with properties {URL:\"%@\"}\n"
                     @"  set tid to (id of t as text)\n"
                     @"  set active tab index of w to prevIdx\n"
-                    @"  try\n    set index of w to origWinIdx\n  end try\n"
                     @"  return tid\n"
                     @"end tell",
                     bg_as_escape(appName), asWinId, bg_as_escape(url)];
@@ -3633,12 +3631,10 @@ uint64_t bgcua_sys_browser_open(
                 src = [NSString stringWithFormat:
                     @"tell application \"%@\"\n"
                     @"  set w to window id %@\n"
-                    @"  set origWinIdx to index of w\n"
                     @"  set prevTab to current tab of w\n"
                     @"  set t to make new tab at end of tabs of w with properties {URL:\"%@\"}\n"
                     @"  set tid to (index of t as text)\n"
                     @"  set current tab of w to prevTab\n"
-                    @"  try\n    set index of w to origWinIdx\n  end try\n"
                     @"  return tid\n"
                     @"end tell",
                     bg_as_escape(appName), asWinId, bg_as_escape(url)];
