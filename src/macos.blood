@@ -293,6 +293,16 @@ pub fn key_code_for(name: str) -> Option<u16> {
         "x" => .Some(7u16),
         "y" => .Some(16u16),
         "z" => .Some(6u16),
+        "0" => .Some(29u16),
+        "1" => .Some(18u16),
+        "2" => .Some(19u16),
+        "3" => .Some(20u16),
+        "4" => .Some(21u16),
+        "5" => .Some(23u16),
+        "6" => .Some(22u16),
+        "7" => .Some(26u16),
+        "8" => .Some(28u16),
+        "9" => .Some(25u16),
         _ => .None,
     }
 }
