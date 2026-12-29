@@ -176,6 +176,79 @@ pub shareable extern service MacSys {
         delta_y: i32,
         key: [u8],
     ) -> u64 = "bgcua_sys_tab_act";
+
+    // Native macOS Touch ID (LocalAuthentication) & Keychain (Security.framework)
+    fn biometric_available() -> i32 = "bgcua_sys_biometric_available";
+    fn biometric_prompt(reason: [u8]) -> i32 = "bgcua_sys_biometric_prompt";
+    fn keychain_set(service: [u8], account: [u8], secret: [u8]) -> i32 = "bgcua_sys_keychain_set";
+    fn keychain_get(service: [u8], account: [u8]) -> u64 = "bgcua_sys_keychain_get";
+    fn keychain_delete(service: [u8], account: [u8]) -> i32 = "bgcua_sys_keychain_delete";
+
+    // Zero-leak native tab payment field read/fill
+    fn tab_vcard_read(
+        wid: u32,
+        pid: i32,
+        bundle: [u8],
+        title: [u8],
+        as_win: [u8],
+        tab_id: [u8],
+        pan_sel: [u8],
+        cvv_sel: [u8],
+        exp_sel: [u8],
+        name_sel: [u8],
+    ) -> u64 = "bgcua_sys_tab_vcard_read";
+    fn tab_vcard_fill(
+        wid: u32,
+        pid: i32,
+        bundle: [u8],
+        title: [u8],
+        as_win: [u8],
+        tab_id: [u8],
+        pan: [u8],
+        exp_mm: [u8],
+        exp_yyyy: [u8],
+        cvv: [u8],
+        name: [u8],
+    ) -> u64 = "bgcua_sys_tab_vcard_fill";
+}
+
+pub const BIO_UNAVAILABLE: i32 = 0i32
+pub const BIO_PASSCODE: i32 = 1i32
+pub const BIO_BIOMETRICS: i32 = 2i32
+
+pub const BIO_APPROVED: i32 = 1i32
+pub const BIO_DENIED: i32 = 0i32
+pub const BIO_ERROR: i32 = -1i32
+
+pub fn take_buf_bytes(handle: u64) -> Option<Vec<u8>> needs { MacSys } {
+    if handle == 0u64 { return .None }
+    defer MacSys.buf_free(handle)
+    let len = MacSys.buf_len(handle)
+    let b = std.bytes.Bytes.zeroed(len)
+    if len > 0u64 {
+        MacSys.buf_copy(handle, mut b.slice_mut(0u64, len))
+    }
+    .Some(b.into_vec())
+}
+
+pub fn biometric_available() -> i32 needs { MacSys } {
+    MacSys.biometric_available()
+}
+
+pub fn biometric_prompt(reason: str) -> i32 needs { MacSys } {
+    MacSys.biometric_prompt(reason)
+}
+
+pub fn keychain_set(service: str, account: str, secret: [u8]) -> bool needs { MacSys } {
+    MacSys.keychain_set(service, account, secret) == 1i32
+}
+
+pub fn keychain_get(service: str, account: str) -> Option<Vec<u8>> needs { MacSys } {
+    take_buf_bytes(MacSys.keychain_get(service, account))
+}
+
+pub fn keychain_delete(service: str, account: str) -> bool needs { MacSys } {
+    MacSys.keychain_delete(service, account) == 1i32
 }
 
 pub fn take_buf(handle: u64) -> Option<str> needs { MacSys } {

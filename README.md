@@ -12,8 +12,10 @@ Zero-dependency, zero-extension macOS CLI and MCP server for parallel background
 | `src/front.blood` | Front app & window lookup | Queries SkyLight `_SLPSGetFrontProcess` via `MacSys` — works for Electron apps and without a run loop. |
 | `src/browser.blood` | Native multi-browser, multi-profile & tab lifecycle | Discovers all profiles via Chromium `Local State` + Safari; enumerates all active & alternative tabs via read-only Apple Events; opens background windows (or non-active tabs with `mode: "tab"`) in any real profile tucked behind the Dock with SkyLight focus-guard restoration; tracks owned windows/tabs in `~/Library/Caches/bgcua/`. |
 | `src/executor.blood` | Deterministic `100 ms` AX polling & `batch` engine | Routes `press` / `select` / `fill` / `click_at` / `scroll` / `key` through direct `AXUIElement` (`AXPress`, `AXSetValue`, `AXSelected`, `AXScrollToVisible`, AX hit-testing), SkyLight `CGEventField 51/58` window-targeted events (works on occluded same-PID Chrome windows without clicking the user's foreground window), and direct alternative-tab DOM execution when `tabId` is specified. |
-| `src/mcp.blood` & `main.blood` | Stdio JSON-RPC 2.0 MCP server + CLI entrypoint | Exposes 12 MCP tools over newline-delimited JSON-RPC (`bgcua mcp`) and identical CLI subcommands. |
-| `src/macos.blood` & `c/macos_bridge.m` | Typed `extern service MacSys` + ARC Objective-C bridge | Native macOS shim (`CoreGraphics`, `AppKit`, `ApplicationServices` batched `AXUIElement` + 12-snapshot handle cache, `SkyLight` `SLEventPostToPid` with `CGEventField 51/58`, `_SLPSGetFrontProcess` / `_SLPSSetFrontProcessWithOptions`, `ScreenCaptureKit` + `screencapture` fallback, `ImageIO`, and in-process `NSAppleScript`). Zero `std.Unsafe` in Blood. |
+| `src/redact.blood` | Always-on secret & payment card redaction | Luhn-10 PAN scanner (`[REDACTED_PAN_••••<last4>]`), labeled CVV/CVC/security-code masking (`[REDACTED_CVV]`), SSN masking, `Bearer` / `api-key` redaction, and AX node value scrubbing — enforced on all `tree` and `text` outputs by default. |
+| `src/vcard_vault.blood` | Zero-leak AES-256-GCM virtual card vault bridge | Interoperable with `blood-browser-lab`'s AES-256-GCM vault (`BVSB`/`BCSP`, AAD `vcard:<card_id>\|<merchant_lock>`, 32-byte master key in macOS Keychain `blood-browser.vault`), enforcing Touch ID approval, 1-day default TTL (`86400s`), `oneTime`, `spendLimitCents`, `merchantLock`, multi-card support, and redacted audit ledger. |
+| `src/mcp.blood` & `main.blood` | Stdio JSON-RPC 2.0 MCP server + CLI entrypoint | Exposes 14 MCP tools over newline-delimited JSON-RPC (`bgcua mcp`) and identical CLI subcommands. |
+| `src/macos.blood` & `c/macos_bridge.m` | Typed `extern service MacSys` + ARC Objective-C bridge | Native macOS shim (`CoreGraphics`, `AppKit`, `ApplicationServices` batched `AXUIElement` + 12-snapshot handle cache, `SkyLight` `SLEventPostToPid` with `CGEventField 51/58`, `_SLPSGetFrontProcess` / `_SLPSSetFrontProcessWithOptions`, `ScreenCaptureKit` + `screencapture` fallback, `ImageIO`, `LocalAuthentication` Touch ID, `Security` Keychain, and in-process `NSAppleScript`). Zero `std.Unsafe` in Blood. |
 
 ## Requirements
 
@@ -67,7 +69,7 @@ If your MCP host does not inherit `~/.local/bin` in `PATH`, pass the absolute pa
 Every MCP tool maps 1:1 to a CLI subcommand accepting a single JSON argument:
 
 ```sh
-bgcua <mcp | profiles | tabs | open | navigate | text | close | windows | tree | capture | act | wait | batch> [json]
+bgcua <mcp | profiles | tabs | open | navigate | text | close | windows | tree | capture | act | wait | batch | vcard_seal | vcard_fill> [json]
 ```
 
 ### Window & Tab Selector Parameters
@@ -166,6 +168,26 @@ Poll the live AX tree (or alternative tab when `tabId` is given) every `100 ms` 
 
 #### 12. `bgcua_batch` / `bgcua batch`
 Execute an ordered array of steps (`open`, `navigate`, `text`, `close`, `press`, `select`, `fill`, `click_at`, `key`, `scroll`, `wait_for`, `wait_gone`, `tree`, `capture`, `sleep`) in a single call.
+
+#### 13. `bgcua_vcard_seal` / `bgcua vcard_seal`
+Seal a virtual payment card into the AES-256-GCM encrypted vault (`blood-browser.vault` 32-byte master key in macOS Keychain) after macOS Touch ID approval. Validates Luhn-10, encrypts PAN/CVV bound to `vcard:<card_id>|<merchant_lock>` AAD, persists only sealed ciphertext on disk, and returns strictly redacted metadata (`cardId`, `last4`, `expMonth`, `expYear`, `expiresUnix`, `oneTime`, `spendLimitCents`, `merchantLock`) with zero PAN/CVV in output.
+
+- Supports reading payment input fields directly in native memory from a user-owned browser tab (`wid`/`app`/`titleContains` + optional `panSelector`/`cvvSelector`/`expSelector`/`nameSelector`) OR sealing structured test inputs (`pan`, `cvv`, `expMonth`, `expYear`, `cardholderName`).
+- Policy defaults: `ttlSeconds: 86400` (1 day), `oneTime: true`, `spendLimitCents: 5000`, optional `merchantLock` (exact host or `*.domain.com`).
+
+#### 14. `bgcua_vcard_fill` / `bgcua vcard_fill`
+Fill checkout fields (`cc-number`, `cc-exp`, `cc-csc`, `cc-name`) on a target browser tab strictly in native memory after macOS Touch ID approval. Verifies `status == active`, `now < expiresUnix`, `spentCents + amountCents <= spendLimitCents`, and `merchantLock` against the target tab's live URL origin, immediately transitions `oneTime` cards to `consumed`, wipes decrypted memory, and returns a strictly redacted receipt (`last4` only, zero PAN/CVV).
+
+- Required: `cardId` + target browser window selector (`wid`/`app`/`titleContains`, optional `tabId`). Optional: `profile`, `amountCents`.
+
+### Automatic Secret & Payment Redaction
+
+All `bgcua_tree` and `bgcua_text` outputs pass through `src/redact.blood` unconditionally (always ON, no opt-out):
+
+- 13–19 digit Luhn-10 payment card sequences (contiguous, space-separated, or hyphen-separated) -> `[REDACTED_PAN_••••<last4>]`
+- Labeled CVV / CVC / CSC / security-code values and AX CVV/`AXSecureTextField` node values -> `[REDACTED_CVV]` / `[REDACTED_SECRET]`
+- Valid US SSN patterns -> `[REDACTED_SSN]`
+- `Bearer <token>` and `api-key` / `x-api-key` / `api_key` values -> `[REDACTED_TOKEN]` / `[REDACTED_API_KEY]`
 
 ## License
 

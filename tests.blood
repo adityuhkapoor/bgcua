@@ -175,7 +175,7 @@ test "deterministic foreground leak classifier and loud outcome encoding" {
     assert encoded.contains("\"action\":\"FILE_BGCUA_PR\"")
 }
 
-test "mcp json-rpc initialize, ping, tools/list (12 tools), and unknown method" {
+test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" {
     provide { std.sys.Host, bgcua.macos.MacSys } {
         let state = bgcua.types.BridgeState.new()
         let init_resp = bgcua.mcp.handle_rpc_line(
@@ -198,6 +198,8 @@ test "mcp json-rpc initialize, ping, tools/list (12 tools), and unknown method" 
         let list_str = list ?? ""
         assert list_str.contains("bgcua_profiles")
         assert list_str.contains("bgcua_tabs")
+        assert list_str.contains("bgcua_vcard_seal")
+        assert list_str.contains("bgcua_vcard_fill")
         assert !list_str.contains("BrowserMCP")
         let parsed = std.json.Value.parse(list_str)?
         let tools_len = match parsed.get_view("result") {
@@ -207,7 +209,9 @@ test "mcp json-rpc initialize, ping, tools/list (12 tools), and unknown method" 
             },
             .None => 0u64,
         }
-        assert tools_len == 12u64
+        assert tools_len == 14u64
+        assert bgcua.cli_tool_name("vcard_seal") is .Some(n1) && n1 == "bgcua_vcard_seal"
+        assert bgcua.cli_tool_name("vcard_fill") is .Some(n2) && n2 == "bgcua_vcard_fill"
     }
 }
 
@@ -222,5 +226,358 @@ test "sleep batch and json roundtrip" {
         let json = bgcua.types.encode_outcomes_json(out)
         let parsed = std.json.Value.parse(json)?
         assert parsed.is_array() && parsed.len() == 1u64
+    }
+}
+
+test "redact luhn-10 pan, cvv, ssn, bearer, api-key in text and ax tree json" {
+    // Luhn-10 validator checks
+    assert bgcua.redact.luhn_check("4242424242424242")
+    assert bgcua.redact.luhn_check("4111 1111 1111 1111")
+    assert bgcua.redact.luhn_check("4111-1111-1111-1111")
+    assert bgcua.redact.luhn_check("378282246310005")
+    assert !bgcua.redact.luhn_check("4242424242424243")
+    assert !bgcua.redact.luhn_check("1234567890123456")
+    assert bgcua.redact.is_valid_pan("4242-4242-4242-4242")
+    assert !bgcua.redact.is_valid_pan("79927398713") // only 11 digits (< 13)
+
+    // Plain text redaction (bgcua_text path)
+    let raw_text = "Card 4111 1111 1111 1111 / 4242-4242-4242-4242 ref=1234567890123456 cvv: 123 Security Code: 8429 ssn=123-45-6789 badssn=000-12-3456 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig X-API-Key: sk_live_secret_9876543210 api-key token_abcdefgh1234"
+    let red = bgcua.redact.redact_sensitive_text(raw_text)
+    assert red.contains("[REDACTED_PAN_••••1111]")
+    assert red.contains("[REDACTED_PAN_••••4242]")
+    assert !red.contains("4111 1111")
+    assert !red.contains("4242-4242")
+    assert red.contains("ref=1234567890123456") // non-Luhn preserved
+    assert red.contains("cvv: [REDACTED_CVV]")
+    assert red.contains("Security Code: [REDACTED_CVV]")
+    assert !red.contains("123 ")
+    assert !red.contains("8429")
+    assert red.contains("ssn=[REDACTED_SSN]")
+    assert !red.contains("123-45-6789")
+    assert red.contains("badssn=000-12-3456")
+    assert red.contains("Authorization: Bearer [REDACTED_TOKEN]")
+    assert !red.contains("eyJhbGciOiJIUzI1NiJ9")
+    assert red.contains("X-API-Key: [REDACTED_API_KEY]")
+    assert red.contains("api-key [REDACTED_API_KEY]")
+    assert !red.contains("sk_live_secret_9876543210")
+    assert !red.contains("token_abcdefgh1234")
+    // Idempotence
+    assert bgcua.redact.redact_sensitive_text(red) == red
+
+    // AX tree JSON redaction (bgcua_tree path) preserves valid JSON and scrubs PAN/CVV/Bearer/SecureField
+    let raw_tree = "{\"snapshotId\":\"s1\",\"nodes\":[{\"id\":\"e1\",\"role\":\"AXTextField\",\"title\":\"Card Number\",\"value\":\"4111 1111 1111 1111\"},{\"id\":\"e2\",\"role\":\"AXTextField\",\"title\":\"CVV\",\"value\":\"842\"},{\"id\":\"e3\",\"role\":\"AXSecureTextField\",\"title\":\"Password\",\"value\":\"hunter2\"},{\"id\":\"e4\",\"role\":\"AXStaticText\",\"value\":\"Authorization: Bearer super_secret_jwt_12345\"},{\"id\":\"e5\",\"role\":\"AXButton\",\"title\":\"Pay $49.99\"}]}"
+    let red_tree = bgcua.redact.redact_tree_json(raw_tree)
+    assert !red_tree.contains("4111 1111")
+    assert !red_tree.contains("\"842\"")
+    assert !red_tree.contains("hunter2")
+    assert !red_tree.contains("super_secret_jwt_12345")
+    assert red_tree.contains("[REDACTED_PAN_••••1111]")
+    assert red_tree.contains("[REDACTED_CVV]")
+    assert red_tree.contains("[REDACTED_SECRET]")
+    assert red_tree.contains("Bearer [REDACTED_TOKEN]")
+    assert red_tree.contains("Pay $49.99")
+    // Must remain valid JSON!
+    let parsed_tree = std.json.Value.parse(red_tree)?
+    assert (bgcua.types.jstr(parsed_tree, "snapshotId") ?? "") == "s1"
+}
+
+test "vcard vault aes-256-gcm seal open wrong-aad wrong-key tamper and wipe" {
+    provide { std.sys.Random.Live } {
+        let vk = try { bgcua.vcard_vault.VaultKey.generate()? } catch { _ => { assert false; return } }
+        let vk_other = try { bgcua.vcard_vault.VaultKey.generate()? } catch { _ => { assert false; return } }
+
+        let secret = bgcua.vcard_vault.CardSecretPayload {
+            pan: "4242424242424242",
+            cvv: "937",
+            exp_month: 8u8,
+            exp_year: 2029u16,
+            cardholder_name: "Ada Lovelace",
+        }
+        let b1 = try { bgcua.vcard_vault.seal_card_secret(vk, "vc_1", "shop.example.com", secret)? } catch { _ => { assert false; return } }
+        let b2 = try { bgcua.vcard_vault.seal_card_secret(vk, "vc_1", "shop.example.com", secret)? } catch { _ => { assert false; return } }
+
+        // Fresh 12-byte CSPRNG nonce every seal
+        let same_nonce = true
+        let i: u64 = 0u64
+        while i < bgcua.vcard_vault.NONCE_LEN {
+            if b1.nonce[i] != b2.nonce[i] { same_nonce = false }
+            i = i + 1u64
+        }
+        assert !same_nonce
+
+        // Hex encode/decode + roundtrip open
+        let hex = bgcua.vcard_vault.SealedBlob.to_hex(b1)
+        let decoded_blob = try { bgcua.vcard_vault.SealedBlob.from_hex(hex)? } catch { _ => { assert false; return } }
+        let opened = try { bgcua.vcard_vault.open_card_secret(vk, "vc_1", "shop.example.com", decoded_blob)? } catch { _ => { assert false; return } }
+        assert opened.pan == "4242424242424242"
+        assert opened.cvv == "937"
+        assert opened.exp_month == 8u8
+        assert opened.exp_year == 2029u16
+        assert opened.cardholder_name == "Ada Lovelace"
+
+        // Wrong merchant AAD rejected
+        let bad_aad_ok = try {
+            let _ = bgcua.vcard_vault.open_card_secret(vk, "vc_1", "evil.example.com", bgcua.vcard_vault.SealedBlob.clone_blob(b1))?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.OpenFailed(_) => false,
+            _ => true,
+        }
+        assert !bad_aad_ok
+
+        // Wrong card_id AAD rejected
+        let bad_id_ok = try {
+            let _ = bgcua.vcard_vault.open_card_secret(vk, "vc_2", "shop.example.com", bgcua.vcard_vault.SealedBlob.clone_blob(b1))?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.OpenFailed(_) => false,
+            _ => true,
+        }
+        assert !bad_id_ok
+
+        // Wrong key rejected
+        let bad_key_ok = try {
+            let _ = bgcua.vcard_vault.open_card_secret(vk_other, "vc_1", "shop.example.com", bgcua.vcard_vault.SealedBlob.clone_blob(b1))?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.OpenFailed(_) => false,
+            _ => true,
+        }
+        assert !bad_key_ok
+
+        // 1-bit ciphertext tamper rejected
+        let tampered = bgcua.vcard_vault.SealedBlob.clone_blob(b1)
+        tampered.ciphertext[0u64] = tampered.ciphertext[0u64] ^ 0x01u8
+        let tamper_ok = try {
+            let _ = bgcua.vcard_vault.open_card_secret(vk, "vc_1", "shop.example.com", tampered)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.OpenFailed(_) => false,
+            _ => true,
+        }
+        assert !tamper_ok
+
+        // Key and secret wipe
+        bgcua.vcard_vault.VaultKey.wipe(mut vk)
+        let k: u64 = 0u64
+        while k < bgcua.vcard_vault.KEY_LEN {
+            assert vk.key[k] == 0u8
+            k = k + 1u64
+        }
+        bgcua.vcard_vault.CardSecretPayload.wipe(mut opened)
+        assert opened.pan == "" && opened.cvv == ""
+    }
+}
+
+test "vcard vault zero plaintext on disk, biometric gate, merchant lock, spend limit, single-use, ttl expiry, and multi-card" {
+    provide { std.sys.Host, bgcua.macos.MacSys } {
+        let vault_path = "/tmp/bgcua_test_vcard_vault_disk.json"
+        let _ = try { std.sys.Fs.remove(vault_path)?; true } catch { _ => false }
+        defer { let _ = try { std.sys.Fs.remove(vault_path)?; true } catch { _ => false } }
+
+        let vk = try { bgcua.vcard_vault.VaultKey.generate()? } catch { _ => { assert false; return } }
+        let vs = bgcua.vcard_vault.VaultState.new("Test Profile")
+        let now: u64 = 1750000000u64
+
+        let pan1 = "4111111111111111"
+        let cvv1 = "842"
+        let sec1 = bgcua.vcard_vault.CardSecretPayload {
+            pan: pan1.clone(),
+            cvv: cvv1.clone(),
+            exp_month: 5u8,
+            exp_year: 2027u16,
+            cardholder_name: "Grace Hopper",
+        }
+        let pol1 = bgcua.vcard_vault.CardPolicy {
+            spend_limit_cents: 5000u64,
+            currency: "USD",
+            ttl_seconds: bgcua.vcard_vault.DEFAULT_ONE_DAY_TTL_SECS,
+            one_time: true,
+            max_uses: 1u32,
+            merchant_lock: "shop.example.com",
+            memo: "test card ${pan1} cvv: ${cvv1}",
+        }
+
+        // 1. Biometric denial blocks sealing
+        let denied_seal = try {
+            let _ = bgcua.vcard_vault.seal_card_in_vault(mut vs, vk, bgcua.vcard_vault.BiometricGate.TestMockDenied, sec1, pol1, now)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.BiometricDenied(_) => false,
+            _ => true,
+        }
+        assert !denied_seal
+        assert vs.cards.is_empty()
+
+        // 2. Invalid Luhn PAN rejected
+        let bad_sec = bgcua.vcard_vault.CardSecretPayload {
+            pan: "4111111111111112",
+            cvv: "842",
+            exp_month: 5u8,
+            exp_year: 2027u16,
+            cardholder_name: "Grace Hopper",
+        }
+        let bad_luhn = try {
+            let _ = bgcua.vcard_vault.seal_card_in_vault(mut vs, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, bad_sec, pol1, now)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.InvalidCard(_) => false,
+            _ => true,
+        }
+        assert !bad_luhn
+
+        // 3. Approved seal succeeds with 1-day TTL, one_time=true, and zero PAN/CVV in receipt!
+        let rec1 = try {
+            bgcua.vcard_vault.seal_card_in_vault(mut vs, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, sec1, pol1, now)?
+        } catch { _ => { assert false; return } }
+        assert rec1.last4 == "1111"
+        assert rec1.brand == "visa"
+        assert rec1.expires_unix == now + 86400u64
+        assert rec1.one_time
+        let seal_receipt = bgcua.vcard_vault.VirtualCardRecord.to_seal_receipt_json(rec1)
+        assert !seal_receipt.contains("41111111")
+        assert !seal_receipt.contains("842")
+        assert !seal_receipt.contains("Grace Hopper")
+        assert seal_receipt.contains("\"last4\":\"1111\"")
+
+        // 4. Multi-card sealing (2nd & 3rd cards with distinct expirations & policies)
+        let sec2 = bgcua.vcard_vault.CardSecretPayload {
+            pan: "4242424242424242",
+            cvv: "937",
+            exp_month: 11u8,
+            exp_year: 2028u16,
+            cardholder_name: "Ada Lovelace",
+        }
+        let pol2 = bgcua.vcard_vault.CardPolicy.default_one_day(2500u64, "*.trusted.example")
+        let rec2 = try {
+            bgcua.vcard_vault.seal_card_in_vault(mut vs, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, sec2, pol2, now)?
+        } catch { _ => { assert false; return } }
+        assert rec2.exp_month == 11u8 && rec2.exp_year == 2028u16
+
+        let sec3 = bgcua.vcard_vault.CardSecretPayload {
+            pan: "378282246310005",
+            cvv: "1234",
+            exp_month: 3u8,
+            exp_year: 2030u16,
+            cardholder_name: "Alan Turing",
+        }
+        let pol3 = bgcua.vcard_vault.CardPolicy {
+            spend_limit_cents: 10000u64,
+            currency: "USD",
+            ttl_seconds: 86400u64,
+            one_time: false,
+            max_uses: 2u32,
+            merchant_lock: "",
+            memo: "multi-use card",
+        }
+        let rec3 = try {
+            bgcua.vcard_vault.seal_card_in_vault(mut vs, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, sec3, pol3, now)?
+        } catch { _ => { assert false; return } }
+        assert rec3.brand == "amex" && rec3.exp_month == 3u8 && rec3.exp_year == 2030u16
+
+        // 5. Save vault to disk and assert ZERO plaintext PAN, CVV, or cardholder name on disk!
+        try { bgcua.vcard_vault.VaultState.save_file(vs, vault_path)? } catch { _ => { assert false; return } }
+        let disk_raw = try { std.sys.Fs.read_text(vault_path)? } catch { _ => { assert false; return } }
+        assert !disk_raw.contains("41111111")
+        assert !disk_raw.contains("42424242")
+        assert !disk_raw.contains("37828224")
+        assert !disk_raw.contains("842")
+        assert !disk_raw.contains("937")
+        assert !disk_raw.contains("1234")
+        assert !disk_raw.contains("Grace Hopper")
+        assert !disk_raw.contains("Ada Lovelace")
+        assert !disk_raw.contains("Alan Turing")
+        assert disk_raw.contains("[REDACTED_PAN_••••1111]")
+        assert disk_raw.contains("[REDACTED_CVV]")
+
+        // 6. Reload vault from disk
+        let vs2 = try { bgcua.vcard_vault.VaultState.load_file(vault_path, "Test Profile")? } catch { _ => { assert false; return } }
+        assert vs2.cards.len() == 3u64
+
+        // 7. Biometric denial blocks fill WITHOUT consuming card
+        let denied_fill = try {
+            let _ = bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockDenied, rec1.card_id, "shop.example.com", 1000u64, now + 5u64)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.BiometricDenied(_) => false,
+            _ => true,
+        }
+        assert !denied_fill
+
+        // 8. Merchant-lock rejection WITHOUT consuming card
+        let mm_ok = try {
+            let _ = bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, rec1.card_id, "evil.example.com", 1000u64, now + 10u64)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.MerchantMismatch { .. } => false,
+            _ => true,
+        }
+        assert !mm_ok
+
+        // 9. Over-limit spend rejection WITHOUT consuming card
+        let sl_ok = try {
+            let _ = bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, rec1.card_id, "shop.example.com", 5001u64, now + 10u64)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.SpendLimitExceeded(_) => false,
+            _ => true,
+        }
+        assert !sl_ok
+
+        // 10. Valid fill succeeds (case-insensitive + port-stripped origin match), commits -> Consumed!
+        let origin = bgcua.vcard_vault.extract_origin_host("https://SHOP.EXAMPLE.COM:443/checkout?item=1")
+        assert origin == "shop.example.com"
+        let dec1 = try {
+            bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, rec1.card_id, origin, 4999u64, now + 15u64)?
+        } catch { _ => { assert false; return } }
+        assert dec1.pan == pan1 && dec1.cvv == cvv1
+        let committed1 = try {
+            bgcua.vcard_vault.commit_card_fill(mut vs2, rec1.card_id, origin, 4999u64, now + 15u64, "tab_js_vcard_fill")?
+        } catch { _ => { assert false; return } }
+        assert committed1.status == bgcua.vcard_vault.CardStatus.Consumed
+        assert committed1.spent_cents == 4999u64
+        assert committed1.use_count == 1u32
+        let fill_receipt = bgcua.vcard_vault.format_fill_receipt_json(committed1, origin, 4999u64, ["cc-number", "cc-exp", "cc-csc", "cc-name"], "tab_js_vcard_fill")
+        assert !fill_receipt.contains("41111111")
+        assert !fill_receipt.contains("842")
+        assert fill_receipt.contains("\"last4\":\"1111\"")
+        assert fill_receipt.contains("\"status\":\"consumed\"")
+
+        // 11. Single-use 2nd-fill MUST be rejected with CardConsumed!
+        let second_fill_ok = try {
+            let _ = bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, rec1.card_id, origin, 1u64, now + 20u64)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.CardConsumed(_) => false,
+            _ => true,
+        }
+        assert !second_fill_ok
+
+        // 12. TTL expiry rejection on card 2 (exact 86400s boundary transitions to Expired)
+        assert bgcua.vcard_vault.merchant_matches("*.trusted.example", "pay.trusted.example")
+        assert !bgcua.vcard_vault.merchant_matches("*.trusted.example", "evil.example")
+        let ttl_ok = try {
+            let _ = bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, rec2.card_id, "pay.trusted.example", 100u64, now + 86400u64)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.CardExpired(_) => false,
+            _ => true,
+        }
+        assert !ttl_ok
+        let .Some(c2_after) = bgcua.vcard_vault.VaultState.get_card(vs2, rec2.card_id) else { assert false; return }
+        assert c2_after.status == bgcua.vcard_vault.CardStatus.Expired
+
+        // 13. Multi-use card 3 allows 2 fills up to spend limit then auto-consumes
+        let _ = try { bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, rec3.card_id, "a.test", 3000u64, now + 1u64)? } catch { _ => { assert false; return } }
+        let c3_mid = try { bgcua.vcard_vault.commit_card_fill(mut vs2, rec3.card_id, "a.test", 3000u64, now + 1u64, "ax_vcard_fill")? } catch { _ => { assert false; return } }
+        assert c3_mid.status == bgcua.vcard_vault.CardStatus.Active
+        let _ = try { bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, rec3.card_id, "b.test", 4000u64, now + 2u64)? } catch { _ => { assert false; return } }
+        let c3_done = try { bgcua.vcard_vault.commit_card_fill(mut vs2, rec3.card_id, "b.test", 4000u64, now + 2u64, "ax_vcard_fill")? } catch { _ => { assert false; return } }
+        assert c3_done.status == bgcua.vcard_vault.CardStatus.Consumed
+        assert c3_done.spent_cents == 7000u64
+
+        // 14. Biometric availability probe does not prompt UI and returns valid status code (0, 1, or 2)
+        let bio_av = bgcua.macos.biometric_available()
+        assert bio_av >= 0i32 && bio_av <= 2i32
     }
 }

@@ -1,0 +1,1769 @@
+namespace bgcua.vcard_vault
+
+// ============================================================================
+// Zero-Leak Encrypted Virtual Card Vault Bridge (Pure Blood + macOS Keychain)
+//
+// Interoperable with blood-browser-lab's AES-256-GCM vault & vcard scheme:
+//   - SealedBlob: "BVSB" + v1u16 LE + 12B CSPRNG nonce + u32 LE ct_len + ct||tag
+//   - CardSecretPayload: "BCSP" + v1u8 + exp_month + exp_year + lengths + UTF-8 fields
+//   - AAD: "vcard:${card_id}|${merchant_lock}"
+//   - Master Key: 32-byte AES-256 key stored in macOS Keychain
+//       service = "blood-browser.vault", account = "profile:<name>"
+//       (with clean in-memory VaultKey option for unit tests)
+//   - CardPolicy: 1-day default TTL (86400s), one_time=true, spend_limit_cents,
+//       merchant_lock (origin host match), multi-card support, redacted audit log.
+//
+// SECURITY INVARIANT:
+//   - ZERO std.Unsafe
+//   - ZERO plaintext PAN or CVV ever written to disk, stdout, JSON, or logs!
+//   - Live MCP/CLI seal & fill ALWAYS require macOS Touch ID approval.
+// ============================================================================
+
+pub const KEYCHAIN_SERVICE: str = "blood-browser.vault"
+pub const DEFAULT_ONE_DAY_TTL_SECS: u64 = 86400u64
+
+pub const BLOB_MAGIC_0: u8 = 0x42u8 // 'B'
+pub const BLOB_MAGIC_1: u8 = 0x56u8 // 'V'
+pub const BLOB_MAGIC_2: u8 = 0x53u8 // 'S'
+pub const BLOB_MAGIC_3: u8 = 0x42u8 // 'B'
+pub const BLOB_VERSION: u16 = 1u16
+pub const NONCE_LEN: u64 = 12u64
+pub const GCM_TAG_LEN: u64 = 16u64
+pub const KEY_LEN: u64 = 32u64
+
+pub const SECRET_MAGIC_0: u8 = 0x42u8 // 'B'
+pub const SECRET_MAGIC_1: u8 = 0x43u8 // 'C'
+pub const SECRET_MAGIC_2: u8 = 0x53u8 // 'S'
+pub const SECRET_MAGIC_3: u8 = 0x50u8 // 'P'
+pub const SECRET_VERSION: u8 = 1u8
+
+@derive(Eq, Show)
+pub enum VaultError {
+    RandomFailed,
+    InvalidKeyLength,
+    KeychainFailed(str),
+    BiometricDenied(str),
+    SealFailed(str),
+    OpenFailed(str),
+    CorruptBlob(str),
+    Serialization(str),
+    StoreFailed(str),
+    InvalidCard(str),
+    InvalidPolicy(str),
+    CardNotFound(str),
+    CardConsumed(str),
+    CardExpired(str),
+    CardRevoked(str),
+    UseLimitExceeded(str),
+    SpendLimitExceeded(str),
+    MerchantMismatch { expected: str, actual: str },
+    FillFailed(str),
+}
+
+pub fn vault_error_message(e: VaultError) -> str {
+    match e {
+        .RandomFailed => "random: os csprng failed",
+        .InvalidKeyLength => "key: expected 32 bytes for AES-256-GCM",
+        .KeychainFailed(msg) => "keychain: ${msg}",
+        .BiometricDenied(msg) => "biometric_denied: ${msg}",
+        .SealFailed(msg) => "seal: ${msg}",
+        .OpenFailed(msg) => "open: ${msg}",
+        .CorruptBlob(msg) => "corrupt_blob: ${msg}",
+        .Serialization(msg) => "serialization: ${msg}",
+        .StoreFailed(msg) => "store: ${msg}",
+        .InvalidCard(msg) => "invalid_card: ${msg}",
+        .InvalidPolicy(msg) => "invalid_policy: ${msg}",
+        .CardNotFound(id) => "card_not_found: ${id}",
+        .CardConsumed(id) => "card_consumed: ${id}",
+        .CardExpired(id) => "card_expired: ${id}",
+        .CardRevoked(id) => "card_revoked: ${id}",
+        .UseLimitExceeded(id) => "use_limit_exceeded: ${id}",
+        .SpendLimitExceeded(id) => "spend_limit_exceeded: ${id}",
+        .MerchantMismatch { expected, actual } => "merchant_mismatch: expected=${expected} actual=${actual}",
+        .FillFailed(msg) => "fill_failed: ${msg}",
+    }
+}
+
+// Biometric gate abstraction:
+//   - Live MCP/CLI handlers ALWAYS pass `BiometricGate.LiveTouchId` (never bypassable).
+//   - Unit tests can inject `TestMockApproved` or `TestMockDenied` without triggering UI.
+@derive(Copy, Eq, Show)
+pub enum BiometricGate {
+    LiveTouchId,
+    TestMockApproved,
+    TestMockDenied,
+}
+
+pub fn check_biometric(gate: BiometricGate, reason: str) needs { bgcua.macos.MacSys } fails { VaultError } {
+    match gate {
+        .TestMockApproved => {}
+        .TestMockDenied => fail VaultError.BiometricDenied("mock biometric denied"),
+        .LiveTouchId => {
+            let st = bgcua.macos.biometric_prompt(reason)
+            if st == bgcua.macos.BIO_APPROVED {
+                return
+            }
+            if st == bgcua.macos.BIO_DENIED {
+                fail VaultError.BiometricDenied("Touch ID authentication denied or cancelled by user")
+            }
+            fail VaultError.BiometricDenied("Touch ID authentication unavailable or failed")
+        }
+    }
+}
+
+// ============================================================================
+// Byte, String & Host Helpers
+// ============================================================================
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn read_u16_le(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | (data[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1u64].to_u32() << 8u32)
+        | (data[at + 2u64].to_u32() << 16u32)
+        | (data[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn clone_vec_u8(xs: Vec<u8>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn copy_slice_to_vec(xs: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(end - start)
+    let i = start
+    while i < end {
+        out.push(xs[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn decode_utf8_strict(xs: [u8]) -> str fails { VaultError } {
+    let b = std.bytes.Bytes.with_capacity(xs.len())
+    b.push_bytes(xs)
+    try {
+        b.into_str()?
+    } catch {
+        std.Malformed { .. } => fail VaultError.Serialization("invalid utf-8"),
+    }
+}
+
+pub fn pad2_u8(v: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    let tens = (v / 10u8) % 10u8
+    let ones = v % 10u8
+    b.push_byte(48u8 + tens)
+    b.push_byte(48u8 + ones)
+    try { b.into_str()? } catch { std.Malformed { .. } => "00" }
+}
+
+pub fn sanitize_profile_name(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return "default" }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 95u8
+        if ok { out.push_byte(b) } else { out.push_byte(95u8) }
+        i = i + 1u64
+    }
+    let s = try { out.into_str()? } catch { std.Malformed { .. } => "default" }
+    if s.is_empty() { "default" } else { s }
+}
+
+pub fn keychain_account_for_profile(profile: str) -> str {
+    "profile:${sanitize_profile_name(profile)}"
+}
+
+pub fn normalize_host(raw: str) -> str {
+    let n = raw.len()
+    let start: u64 = 0u64
+    let end = n
+    while start < end && (raw.byte(start) == 32u8 || raw.byte(start) == 9u8) {
+        start = start + 1u64
+    }
+    while end > start && (raw.byte(end - 1u64) == 32u8 || raw.byte(end - 1u64) == 9u8 || raw.byte(end - 1u64) == 46u8) {
+        end = end - 1u64
+    }
+    let port_end = end
+    let has_colon = false
+    let colon_pos = end
+    let k = start
+    while k < end {
+        if raw.byte(k) == 58u8 {
+            has_colon = true
+            colon_pos = k
+        }
+        k = k + 1u64
+    }
+    if has_colon && colon_pos > start {
+        let all_digits = true
+        let p = colon_pos + 1u64
+        if p == end { all_digits = false }
+        while p < end {
+            if !is_ascii_digit(raw.byte(p)) {
+                all_digits = false
+                break
+            }
+            p = p + 1u64
+        }
+        if all_digits {
+            port_end = colon_pos
+        }
+    }
+    while port_end > start && raw.byte(port_end - 1u64) == 46u8 {
+        port_end = port_end - 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(port_end - start)
+    let i = start
+    while i < port_end {
+        out.push_byte(ascii_lower_byte(raw.byte(i)))
+        i = i + 1u64
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+// Extracts normalized origin host from an http(s) URL (e.g. "https://Shop.Example.com:443/checkout" -> "shop.example.com").
+pub fn extract_origin_host(url: str) -> str {
+    let s = url.trim()
+    if s.is_empty() { return "" }
+    let n = s.len()
+    let start: u64 = 0u64
+    // Skip scheme:// if present
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if s.byte(i) == 58u8 && s.byte(i + 1u64) == 47u8 && s.byte(i + 2u64) == 47u8 {
+            start = i + 3u64
+            break
+        }
+        i = i + 1u64
+    }
+    let end = start
+    while end < n {
+        let c = s.byte(end)
+        if c == 47u8 || c == 63u8 || c == 35u8 { // '/', '?', '#'
+            break
+        }
+        end = end + 1u64
+    }
+    // Strip optional userinfo@
+    let at_pos = start
+    let k = start
+    while k < end {
+        if s.byte(k) == 64u8 { // '@'
+            at_pos = k + 1u64
+        }
+        k = k + 1u64
+    }
+    let host_buf = std.bytes.Bytes.with_capacity(end - at_pos)
+    let j = at_pos
+    while j < end {
+        host_buf.push_byte(s.byte(j))
+        j = j + 1u64
+    }
+    let raw_host = try { host_buf.into_str()? } catch { std.Malformed { .. } => "" }
+    normalize_host(raw_host)
+}
+
+priv fn str_starts_with_bytes(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn str_ends_with_bytes(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    let i: u64 = 0u64
+    while i < suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn merchant_matches(lock: str, origin_host: str) -> bool {
+    let norm_lock = normalize_host(lock)
+    if norm_lock.is_empty() { return true }
+    let norm_host = normalize_host(origin_host)
+    if norm_host.is_empty() { return false }
+    if norm_lock == norm_host { return true }
+    if str_starts_with_bytes(norm_lock, "*.") && norm_lock.len() > 2u64 {
+        let suffix = std.bytes.Bytes.with_capacity(norm_lock.len() - 1u64)
+        let i: u64 = 1u64
+        while i < norm_lock.len() {
+            suffix.push_byte(norm_lock.byte(i))
+            i = i + 1u64
+        }
+        let sfx = try { suffix.into_str()? } catch { std.Malformed { .. } => return false }
+        if norm_host.len() > sfx.len() && str_ends_with_bytes(norm_host, sfx) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn detect_card_brand(pan: str) -> str {
+    let d = bgcua.redact.extract_digits(pan)
+    if d.is_empty() { return "unknown" }
+    let d0 = d.byte(0u64)
+    if d0 == 52u8 { return "visa" }
+    if d.len() >= 2u64 {
+        let p2 = (d0 - 48u8).to_u32() * 10u32 + (d.byte(1u64) - 48u8).to_u32()
+        if p2 >= 51u32 && p2 <= 55u32 { return "mastercard" }
+        if p2 == 34u32 || p2 == 37u32 { return "amex" }
+        if p2 == 65u32 { return "discover" }
+    }
+    if d.len() >= 4u64 {
+        let p4 = (d.byte(0u64) - 48u8).to_u32() * 1000u32
+            + (d.byte(1u64) - 48u8).to_u32() * 100u32
+            + (d.byte(2u64) - 48u8).to_u32() * 10u32
+            + (d.byte(3u64) - 48u8).to_u32()
+        if p4 >= 2221u32 && p4 <= 2720u32 { return "mastercard" }
+        if p4 == 6011u32 { return "discover" }
+    }
+    "unknown"
+}
+
+// Parses "MM/YY" or "MM/YYYY" (or "MM-YY") into (month, year).
+pub fn parse_exp_str(exp: str) -> Option<(u8, u16)> {
+    let s = exp.trim()
+    if s.is_empty() { return .None }
+    let digits = bgcua.redact.extract_digits(s)
+    if digits.len() != 4u64 && digits.len() != 6u64 { return .None }
+    let m = (digits.byte(0u64) - 48u8) * 10u8 + (digits.byte(1u64) - 48u8)
+    if m < 1u8 || m > 12u8 { return .None }
+    let y: u16 = if digits.len() == 4u64 {
+        2000u16 + (digits.byte(2u64) - 48u8).to_u16() * 10u16 + (digits.byte(3u64) - 48u8).to_u16()
+    } else {
+        (digits.byte(2u64) - 48u8).to_u16() * 1000u16
+            + (digits.byte(3u64) - 48u8).to_u16() * 100u16
+            + (digits.byte(4u64) - 48u8).to_u16() * 10u16
+            + (digits.byte(5u64) - 48u8).to_u16()
+    }
+    if y < 2024u16 || y > 2100u16 { return .None }
+    .Some((m, y))
+}
+
+priv fn is_valid_cvv(cvv: str) -> bool {
+    let t = cvv.trim()
+    if t.len() < 3u64 || t.len() > 4u64 { return false }
+    let i: u64 = 0u64
+    while i < t.len() {
+        if !is_ascii_digit(t.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+// ============================================================================
+// SealedBlob & VaultKey (AES-256-GCM, 100% Blood-Browser-Lab Compatible)
+// ============================================================================
+
+pub struct SealedBlob {
+    pub nonce: [u8; 12],
+    pub ciphertext: Vec<u8>,
+}
+
+pub fn SealedBlob.clone_blob(b: SealedBlob) -> SealedBlob {
+    let n: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < NONCE_LEN {
+        n[i] = b.nonce[i]
+        i = i + 1u64
+    }
+    SealedBlob { nonce: n, ciphertext: clone_vec_u8(b.ciphertext) }
+}
+
+pub fn SealedBlob.encode_bytes(b: SealedBlob) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(22u64 + b.ciphertext.len())
+    buf.push_byte(BLOB_MAGIC_0)
+    buf.push_byte(BLOB_MAGIC_1)
+    buf.push_byte(BLOB_MAGIC_2)
+    buf.push_byte(BLOB_MAGIC_3)
+    buf.push_u16_le(BLOB_VERSION)
+    buf.push_bytes(b.nonce)
+    buf.push_u32_le(b.ciphertext.len().to_u32())
+    buf.push_bytes(b.ciphertext.view_of())
+    buf.into_vec()
+}
+
+pub fn SealedBlob.decode_bytes(raw: [u8]) -> SealedBlob fails { VaultError } {
+    if raw.len() < 22u64 + GCM_TAG_LEN {
+        fail VaultError.CorruptBlob("sealed blob truncated")
+    }
+    if raw[0] != BLOB_MAGIC_0
+        || raw[1] != BLOB_MAGIC_1
+        || raw[2] != BLOB_MAGIC_2
+        || raw[3] != BLOB_MAGIC_3
+    {
+        fail VaultError.CorruptBlob("invalid sealed blob magic")
+    }
+    if read_u16_le(raw, 4u64) != BLOB_VERSION {
+        fail VaultError.CorruptBlob("unsupported sealed blob version")
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < NONCE_LEN {
+        nonce[i] = raw[6u64 + i]
+        i = i + 1u64
+    }
+    let ct_len = read_u32_le(raw, 18u64).to_u64()
+    if ct_len < GCM_TAG_LEN {
+        fail VaultError.CorruptBlob("ciphertext shorter than GCM tag")
+    }
+    if 22u64 + ct_len != raw.len() {
+        fail VaultError.CorruptBlob("sealed blob length mismatch")
+    }
+    let ct = copy_slice_to_vec(raw, 22u64, raw.len())
+    SealedBlob { nonce, ciphertext: move ct }
+}
+
+pub fn SealedBlob.to_hex(b: SealedBlob) -> str {
+    let encoded = SealedBlob.encode_bytes(b)
+    std.enc.hex_str(encoded.view_of())
+}
+
+pub fn SealedBlob.from_hex(s: str) -> SealedBlob fails { VaultError } {
+    let raw = try {
+        std.enc.hex_decode_vec(s)?
+    } catch {
+        _ => fail VaultError.CorruptBlob("invalid hex encoding"),
+    }
+    SealedBlob.decode_bytes(raw.view_of())?
+}
+
+pub struct VaultKey {
+    pub key: [u8; 32],
+}
+
+pub fn VaultKey.generate() -> VaultKey needs { std.sys.Random } fails { VaultError } {
+    let raw = try {
+        std.sys.Random.bytes(KEY_LEN)?
+    } catch {
+        std.os.Errno { .. } => fail VaultError.RandomFailed,
+    }
+    if raw.len() != KEY_LEN {
+        fail VaultError.RandomFailed
+    }
+    let k: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < KEY_LEN {
+        k[i] = raw[i]
+        i = i + 1u64
+    }
+    VaultKey { key: k }
+}
+
+pub fn VaultKey.from_bytes(bytes: [u8; 32]) -> VaultKey {
+    let k: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < KEY_LEN {
+        k[i] = bytes[i]
+        i = i + 1u64
+    }
+    VaultKey { key: k }
+}
+
+pub fn VaultKey.from_slice(bytes: [u8]) -> VaultKey fails { VaultError } {
+    if bytes.len() != KEY_LEN {
+        fail VaultError.InvalidKeyLength
+    }
+    let k: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < KEY_LEN {
+        k[i] = bytes[i]
+        i = i + 1u64
+    }
+    VaultKey { key: k }
+}
+
+pub fn VaultKey.clone_key(vk: VaultKey) -> VaultKey {
+    VaultKey.from_bytes(vk.key)
+}
+
+pub fn VaultKey.wipe(mut k: VaultKey) {
+    let i: u64 = 0u64
+    while i < KEY_LEN {
+        k.key[i] = 0u8
+        i = i + 1u64
+    }
+}
+
+// Loads the 32-byte profile master key from macOS Keychain (or creates & stores it in Keychain).
+// Never writes raw master key bytes to disk!
+pub fn load_or_create_keychain_key(profile: str) -> VaultKey
+    needs { std.sys.Random, bgcua.macos.MacSys }
+    fails { VaultError }
+{
+    let account = keychain_account_for_profile(profile)
+    if bgcua.macos.keychain_get(KEYCHAIN_SERVICE, account) is .Some(kb) {
+        if kb.len() == KEY_LEN {
+            return VaultKey.from_slice(kb.view_of())?
+        }
+    }
+    let fresh = VaultKey.generate()?
+    if !bgcua.macos.keychain_set(KEYCHAIN_SERVICE, account, fresh.key) {
+        let mut_k = fresh
+        VaultKey.wipe(mut mut_k)
+        fail VaultError.KeychainFailed("failed to store vault master key in macOS Keychain (${KEYCHAIN_SERVICE}/${account})")
+    }
+    fresh
+}
+
+// ============================================================================
+// AES-256-GCM Seal & Open + CardSecretPayload Framing
+// ============================================================================
+
+priv fn generate_nonce() -> [u8; 12] needs { std.sys.Random } fails { VaultError } {
+    let raw = try {
+        std.sys.Random.bytes(NONCE_LEN)?
+    } catch {
+        std.os.Errno { .. } => fail VaultError.RandomFailed,
+    }
+    if raw.len() != NONCE_LEN {
+        fail VaultError.RandomFailed
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < NONCE_LEN {
+        nonce[i] = raw[i]
+        i = i + 1u64
+    }
+    nonce
+}
+
+pub fn vault_seal(
+    vk: VaultKey,
+    aad: [u8],
+    plain: [u8],
+) -> SealedBlob needs { std.sys.Random } fails { VaultError } {
+    let nonce = generate_nonce()?
+    let out = std.bytes.Bytes.with_capacity(plain.len() + GCM_TAG_LEN)
+    try {
+        std.crypto.aes_gcm_seal(vk.key, nonce, aad, plain, mut out)?
+    } catch {
+        _ => fail VaultError.SealFailed("aes-256-gcm seal failed"),
+    }
+    if out.len() != plain.len() + GCM_TAG_LEN {
+        fail VaultError.SealFailed("unexpected ciphertext length")
+    }
+    SealedBlob { nonce, ciphertext: out.into_vec() }
+}
+
+pub fn vault_open(
+    vk: VaultKey,
+    aad: [u8],
+    blob: SealedBlob,
+) -> Vec<u8> fails { VaultError } {
+    if blob.ciphertext.len() < GCM_TAG_LEN {
+        fail VaultError.OpenFailed("ciphertext shorter than GCM tag")
+    }
+    let plain = std.bytes.Bytes.with_capacity(blob.ciphertext.len() - GCM_TAG_LEN)
+    try {
+        std.crypto.aes_gcm_open(vk.key, blob.nonce, aad, blob.ciphertext.view_of(), mut plain)?
+    } catch {
+        _ => fail VaultError.OpenFailed("authentication failed"),
+    }
+    plain.into_vec()
+}
+
+pub struct CardSecretPayload {
+    pub pan: str,
+    pub cvv: str,
+    pub exp_month: u8,
+    pub exp_year: u16,
+    pub cardholder_name: str,
+}
+
+pub fn CardSecretPayload.wipe(mut s: CardSecretPayload) {
+    s.pan = ""
+    s.cvv = ""
+    s.cardholder_name = ""
+}
+
+pub fn card_aad(card_id: str, merchant_lock: str) -> Vec<u8> {
+    std.bytes.of_str("vcard:${card_id}|${merchant_lock}")
+}
+
+pub fn encode_card_secret(secret: CardSecretPayload) -> Vec<u8> fails { VaultError } {
+    let pan_b = std.bytes.of_str(secret.pan)
+    let cvv_b = std.bytes.of_str(secret.cvv)
+    let name_b = std.bytes.of_str(secret.cardholder_name)
+    if pan_b.len() > 65535u64 || cvv_b.len() > 65535u64 || name_b.len() > 65535u64 {
+        fail VaultError.Serialization("card secret field too large")
+    }
+    let buf = std.bytes.Bytes.with_capacity(14u64 + pan_b.len() + cvv_b.len() + name_b.len())
+    buf.push_byte(SECRET_MAGIC_0)
+    buf.push_byte(SECRET_MAGIC_1)
+    buf.push_byte(SECRET_MAGIC_2)
+    buf.push_byte(SECRET_MAGIC_3)
+    buf.push_byte(SECRET_VERSION)
+    buf.push_byte(secret.exp_month)
+    buf.push_u16_le(secret.exp_year)
+    buf.push_u16_le(pan_b.len().to_u16())
+    buf.push_u16_le(cvv_b.len().to_u16())
+    buf.push_u16_le(name_b.len().to_u16())
+    buf.push_bytes(pan_b.view_of())
+    buf.push_bytes(cvv_b.view_of())
+    buf.push_bytes(name_b.view_of())
+    buf.into_vec()
+}
+
+pub fn decode_card_secret(raw: [u8]) -> CardSecretPayload fails { VaultError } {
+    if raw.len() < 14u64 {
+        fail VaultError.Serialization("card secret payload truncated")
+    }
+    if raw[0] != SECRET_MAGIC_0
+        || raw[1] != SECRET_MAGIC_1
+        || raw[2] != SECRET_MAGIC_2
+        || raw[3] != SECRET_MAGIC_3
+    {
+        fail VaultError.Serialization("invalid card secret magic")
+    }
+    if raw[4] != SECRET_VERSION {
+        fail VaultError.Serialization("unsupported card secret version")
+    }
+    let exp_month = raw[5]
+    let exp_year = read_u16_le(raw, 6u64)
+    let pan_len = read_u16_le(raw, 8u64).to_u64()
+    let cvv_len = read_u16_le(raw, 10u64).to_u64()
+    let name_len = read_u16_le(raw, 12u64).to_u64()
+    let expected = 14u64 + pan_len + cvv_len + name_len
+    if raw.len() != expected {
+        fail VaultError.Serialization("card secret length mismatch")
+    }
+    let p0: u64 = 14u64
+    let p1 = p0 + pan_len
+    let p2 = p1 + cvv_len
+    let p3 = p2 + name_len
+    let pan = decode_utf8_strict(raw[p0..p1])?
+    let cvv = decode_utf8_strict(raw[p1..p2])?
+    let cardholder_name = decode_utf8_strict(raw[p2..p3])?
+    CardSecretPayload { pan, cvv, exp_month, exp_year, cardholder_name }
+}
+
+pub fn seal_card_secret(
+    vk: VaultKey,
+    card_id: str,
+    merchant_lock: str,
+    secret: CardSecretPayload,
+) -> SealedBlob needs { std.sys.Random } fails { VaultError } {
+    let aad = card_aad(card_id, merchant_lock)
+    let plain = encode_card_secret(secret)?
+    vault_seal(vk, aad.view_of(), plain.view_of())?
+}
+
+pub fn open_card_secret(
+    vk: VaultKey,
+    card_id: str,
+    merchant_lock: str,
+    blob: SealedBlob,
+) -> CardSecretPayload fails { VaultError } {
+    let aad = card_aad(card_id, merchant_lock)
+    let plain = vault_open(vk, aad.view_of(), blob)?
+    decode_card_secret(plain.view_of())?
+}
+
+// ============================================================================
+// CardPolicy, VirtualCardRecord, AuditEntry & VaultState
+// ============================================================================
+
+pub struct CardPolicy {
+    pub spend_limit_cents: u64,
+    pub currency: str,
+    pub ttl_seconds: u64,
+    pub one_time: bool,
+    pub max_uses: u32,
+    pub merchant_lock: str,
+    pub memo: str,
+}
+
+pub fn CardPolicy.default_one_day(spend_limit_cents: u64, merchant_lock: str) -> CardPolicy {
+    CardPolicy {
+        spend_limit_cents,
+        currency: "USD",
+        ttl_seconds: DEFAULT_ONE_DAY_TTL_SECS,
+        one_time: true,
+        max_uses: 1u32,
+        merchant_lock: normalize_host(merchant_lock),
+        memo: "",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CardStatus {
+    Active,
+    Consumed,
+    Expired,
+    Revoked,
+}
+
+pub fn card_status_name(s: CardStatus) -> str {
+    match s {
+        .Active => "active",
+        .Consumed => "consumed",
+        .Expired => "expired",
+        .Revoked => "revoked",
+    }
+}
+
+pub fn card_status_from_name(s: str) -> CardStatus {
+    match s {
+        "active" => .Active,
+        "consumed" => .Consumed,
+        "expired" => .Expired,
+        "revoked" => .Revoked,
+        _ => .Revoked,
+    }
+}
+
+pub struct VirtualCardRecord {
+    pub card_id: str,
+    pub last4: str,
+    pub brand: str,
+    pub exp_month: u8,
+    pub exp_year: u16,
+    pub spend_limit_cents: u64,
+    pub spent_cents: u64,
+    pub currency: str,
+    pub one_time: bool,
+    pub max_uses: u32,
+    pub use_count: u32,
+    pub merchant_lock: str,
+    pub memo: str,
+    pub created_unix: u64,
+    pub expires_unix: u64,
+    pub status: CardStatus,
+    pub sealed_secret: SealedBlob,
+}
+
+pub fn VirtualCardRecord.clone_record(r: VirtualCardRecord) -> VirtualCardRecord {
+    VirtualCardRecord {
+        card_id: r.card_id.clone(),
+        last4: r.last4.clone(),
+        brand: r.brand.clone(),
+        exp_month: r.exp_month,
+        exp_year: r.exp_year,
+        spend_limit_cents: r.spend_limit_cents,
+        spent_cents: r.spent_cents,
+        currency: r.currency.clone(),
+        one_time: r.one_time,
+        max_uses: r.max_uses,
+        use_count: r.use_count,
+        merchant_lock: r.merchant_lock.clone(),
+        memo: r.memo.clone(),
+        created_unix: r.created_unix,
+        expires_unix: r.expires_unix,
+        status: r.status,
+        sealed_secret: SealedBlob.clone_blob(r.sealed_secret),
+    }
+}
+
+// Strictly redacted seal response JSON (ZERO PAN, ZERO CVV, ZERO ciphertext!).
+pub fn VirtualCardRecord.to_seal_receipt_json(r: VirtualCardRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"ok\":true,\"cardId\":")
+    bgcua.types.push_json_str(mut out, r.card_id)
+    out.push_str(",\"last4\":")
+    bgcua.types.push_json_str(mut out, r.last4)
+    out.push_str(",\"brand\":")
+    bgcua.types.push_json_str(mut out, r.brand)
+    out.push_str(",\"expMonth\":")
+    out.push_u64(r.exp_month.to_u64())
+    out.push_str(",\"expYear\":")
+    out.push_u64(r.exp_year.to_u64())
+    out.push_str(",\"expiresUnix\":")
+    out.push_u64(r.expires_unix)
+    out.push_str(",\"oneTime\":")
+    bgcua.types.push_json_bool(mut out, r.one_time)
+    out.push_str(",\"maxUses\":")
+    out.push_u64(r.max_uses.to_u64())
+    out.push_str(",\"spendLimitCents\":")
+    out.push_u64(r.spend_limit_cents)
+    out.push_str(",\"merchantLock\":")
+    bgcua.types.push_json_str(mut out, r.merchant_lock)
+    out.push_str(",\"status\":")
+    bgcua.types.push_json_str(mut out, card_status_name(r.status))
+    out.push_byte('}')
+    try { out.into_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"encode failed\"}" }
+}
+
+pub struct AuditEntry {
+    pub ts_unix: u64,
+    pub action: str,
+    pub card_id: str,
+    pub last4: str,
+    pub merchant: str,
+    pub amount_cents: u64,
+    pub detail: str,
+}
+
+pub struct VaultState {
+    pub profile: str,
+    pub next_card_seq: u64,
+    pub cards: Vec<VirtualCardRecord>,
+    pub audit_log: Vec<AuditEntry>,
+}
+
+pub fn VaultState.new(profile: str) -> VaultState {
+    VaultState {
+        profile: sanitize_profile_name(profile),
+        next_card_seq: 1u64,
+        cards: [],
+        audit_log: [],
+    }
+}
+
+priv fn append_audit(
+    mut vs: VaultState,
+    ts_unix: u64,
+    action: str,
+    card_id: str,
+    last4: str,
+    merchant: str,
+    amount_cents: u64,
+    detail: str,
+) {
+    vs.audit_log.push(AuditEntry {
+        ts_unix,
+        action: action.clone(),
+        card_id: card_id.clone(),
+        last4: last4.clone(),
+        merchant: merchant.clone(),
+        amount_cents,
+        detail: bgcua.redact.redact_sensitive_text(detail),
+    })
+}
+
+priv fn find_card_idx(vs: VaultState, card_id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < vs.cards.len() {
+        if vs.cards[i].card_id == card_id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn VaultState.get_card(vs: VaultState, card_id: str) -> Option<VirtualCardRecord> {
+    match find_card_idx(vs, card_id) {
+        .Some(idx) => .Some(VirtualCardRecord.clone_record(vs.cards[idx])),
+        .None => .None,
+    }
+}
+
+// Disk JSON representation: ONLY sealed ciphertext + redacted metadata + redacted audit log.
+// ZERO plaintext PAN, ZERO CVV, ZERO cardholder name!
+pub fn VaultState.to_disk_json(vs: VaultState) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64 + vs.cards.len() * 512u64)
+    out.push_str("{\"version\":1,\"profile\":")
+    bgcua.types.push_json_str(mut out, vs.profile)
+    out.push_str(",\"nextCardSeq\":")
+    out.push_u64(vs.next_card_seq)
+    out.push_str(",\"cards\":[")
+    let i: u64 = 0u64
+    while i < vs.cards.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let c = vs.cards[i]
+        out.push_str("{\"cardId\":")
+        bgcua.types.push_json_str(mut out, c.card_id)
+        out.push_str(",\"last4\":")
+        bgcua.types.push_json_str(mut out, c.last4)
+        out.push_str(",\"brand\":")
+        bgcua.types.push_json_str(mut out, c.brand)
+        out.push_str(",\"expMonth\":")
+        out.push_u64(c.exp_month.to_u64())
+        out.push_str(",\"expYear\":")
+        out.push_u64(c.exp_year.to_u64())
+        out.push_str(",\"spendLimitCents\":")
+        out.push_u64(c.spend_limit_cents)
+        out.push_str(",\"spentCents\":")
+        out.push_u64(c.spent_cents)
+        out.push_str(",\"currency\":")
+        bgcua.types.push_json_str(mut out, c.currency)
+        out.push_str(",\"oneTime\":")
+        bgcua.types.push_json_bool(mut out, c.one_time)
+        out.push_str(",\"maxUses\":")
+        out.push_u64(c.max_uses.to_u64())
+        out.push_str(",\"useCount\":")
+        out.push_u64(c.use_count.to_u64())
+        out.push_str(",\"merchantLock\":")
+        bgcua.types.push_json_str(mut out, c.merchant_lock)
+        out.push_str(",\"memo\":")
+        bgcua.types.push_json_str(mut out, bgcua.redact.redact_sensitive_text(c.memo))
+        out.push_str(",\"createdUnix\":")
+        out.push_u64(c.created_unix)
+        out.push_str(",\"expiresUnix\":")
+        out.push_u64(c.expires_unix)
+        out.push_str(",\"status\":")
+        bgcua.types.push_json_str(mut out, card_status_name(c.status))
+        out.push_str(",\"sealedHex\":")
+        bgcua.types.push_json_str(mut out, SealedBlob.to_hex(c.sealed_secret))
+        out.push_byte('}')
+        i = i + 1u64
+    }
+    out.push_str("],\"auditLog\":[")
+    let j: u64 = 0u64
+    while j < vs.audit_log.len() {
+        if j > 0u64 { out.push_byte(',') }
+        let a = vs.audit_log[j]
+        out.push_str("{\"tsUnix\":")
+        out.push_u64(a.ts_unix)
+        out.push_str(",\"action\":")
+        bgcua.types.push_json_str(mut out, a.action)
+        out.push_str(",\"cardId\":")
+        bgcua.types.push_json_str(mut out, a.card_id)
+        out.push_str(",\"last4\":")
+        bgcua.types.push_json_str(mut out, a.last4)
+        out.push_str(",\"merchant\":")
+        bgcua.types.push_json_str(mut out, a.merchant)
+        out.push_str(",\"amountCents\":")
+        out.push_u64(a.amount_cents)
+        out.push_str(",\"detail\":")
+        bgcua.types.push_json_str(mut out, bgcua.redact.redact_sensitive_text(a.detail))
+        out.push_byte('}')
+        j = j + 1u64
+    }
+    out.push_str("]}")
+    try { out.into_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn ju64(v: std.json.Value, key: str) -> Option<u64> {
+    match bgcua.types.ji64(v, key) {
+        .Some(n) if n >= 0i64 => .Some(n.to_u64()),
+        _ => .None,
+    }
+}
+
+pub fn VaultState.from_disk_json(raw: str, default_profile: str) -> VaultState fails { VaultError } {
+    let v = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => fail VaultError.Serialization("invalid vault json"),
+    }
+    if !v.is_object() {
+        fail VaultError.Serialization("vault json root must be object")
+    }
+    let profile = bgcua.types.jstr(v, "profile") ?? sanitize_profile_name(default_profile)
+    let next_seq = ju64(v, "nextCardSeq") ?? 1u64
+    let cards: Vec<VirtualCardRecord> = []
+    if v.get_view("cards") is .Some(cv) && cv.is_array() {
+        let i: u64 = 0u64
+        while i < cv.len() {
+            if cv.at_view(i) is .Some(item) && item.is_object() {
+                let card_id = bgcua.types.jstr(item, "cardId") ?? ""
+                let sealed_hex = bgcua.types.jstr(item, "sealedHex") ?? ""
+                if !card_id.is_empty() && !sealed_hex.is_empty() {
+                    let blob = SealedBlob.from_hex(sealed_hex)?
+                    cards.push(VirtualCardRecord {
+                        card_id,
+                        last4: bgcua.types.jstr(item, "last4") ?? "0000",
+                        brand: bgcua.types.jstr(item, "brand") ?? "unknown",
+                        exp_month: (ju64(item, "expMonth") ?? 1u64).to_u8(),
+                        exp_year: (ju64(item, "expYear") ?? 2026u64).to_u16(),
+                        spend_limit_cents: ju64(item, "spendLimitCents") ?? 0u64,
+                        spent_cents: ju64(item, "spentCents") ?? 0u64,
+                        currency: bgcua.types.jstr(item, "currency") ?? "USD",
+                        one_time: bgcua.types.jbool(item, "oneTime") ?? true,
+                        max_uses: (ju64(item, "maxUses") ?? 1u64).to_u32(),
+                        use_count: (ju64(item, "useCount") ?? 0u64).to_u32(),
+                        merchant_lock: bgcua.types.jstr(item, "merchantLock") ?? "",
+                        memo: bgcua.types.jstr(item, "memo") ?? "",
+                        created_unix: ju64(item, "createdUnix") ?? 0u64,
+                        expires_unix: ju64(item, "expiresUnix") ?? 0u64,
+                        status: card_status_from_name(bgcua.types.jstr(item, "status") ?? "revoked"),
+                        sealed_secret: move blob,
+                    })
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    let audit_log: Vec<AuditEntry> = []
+    if v.get_view("auditLog") is .Some(av) && av.is_array() {
+        let j: u64 = 0u64
+        while j < av.len() {
+            if av.at_view(j) is .Some(item) && item.is_object() {
+                audit_log.push(AuditEntry {
+                    ts_unix: ju64(item, "tsUnix") ?? 0u64,
+                    action: bgcua.types.jstr(item, "action") ?? "",
+                    card_id: bgcua.types.jstr(item, "cardId") ?? "",
+                    last4: bgcua.types.jstr(item, "last4") ?? "",
+                    merchant: bgcua.types.jstr(item, "merchant") ?? "",
+                    amount_cents: ju64(item, "amountCents") ?? 0u64,
+                    detail: bgcua.types.jstr(item, "detail") ?? "",
+                })
+            }
+            j = j + 1u64
+        }
+    }
+    VaultState {
+        profile: sanitize_profile_name(profile),
+        next_card_seq: if next_seq == 0u64 { 1u64 } else { next_seq },
+        cards: move cards,
+        audit_log: move audit_log,
+    }
+}
+
+pub fn default_vault_path(profile: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let safe = sanitize_profile_name(profile)
+    "${home}/Library/Application Support/bgcua/vault/${safe}.json"
+}
+
+priv fn parent_dir(path: str) -> Option<str> {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        if path.byte(i) == 47u8 { // '/'
+            if i == 0u64 { return .Some("/") }
+            let buf = std.bytes.Bytes.with_capacity(i)
+            let k: u64 = 0u64
+            while k < i {
+                buf.push_byte(path.byte(k))
+                k = k + 1u64
+            }
+            return try { .Some(buf.into_str()?) } catch { std.Malformed { .. } => .None }
+        }
+    }
+    .None
+}
+
+pub fn VaultState.load_file(path: str, profile: str) -> VaultState needs { std.sys.Fs } fails { VaultError } {
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => fail VaultError.Serialization("corrupt utf-8 in vault file"),
+    }
+    match raw_opt {
+        .Some(raw) if !raw.trim().is_empty() => VaultState.from_disk_json(raw, profile)?,
+        _ => VaultState.new(profile),
+    }
+}
+
+pub fn VaultState.save_file(vs: VaultState, path: str) needs { std.sys.Fs } fails { VaultError } {
+    if parent_dir(path) is .Some(dir) {
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+        } catch {
+            std.sys.IoError { .. } => fail VaultError.StoreFailed("failed to create vault directory ${dir}"),
+        }
+    }
+    let json = VaultState.to_disk_json(vs)
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(json))?
+    } catch {
+        std.sys.IoError { .. } => fail VaultError.StoreFailed("failed to write vault file ${path}"),
+    }
+}
+
+// ============================================================================
+// Core Seal & Policy-Enforced Authorize/Fill Operations
+// ============================================================================
+
+priv fn seal_card_validated(
+    mut vs: VaultState,
+    vk: VaultKey,
+    secret: CardSecretPayload,
+    policy: CardPolicy,
+    now_unix: u64,
+) -> VirtualCardRecord needs { std.sys.Random } fails { VaultError } {
+    let last4_preview = bgcua.redact.last4_digits(secret.pan)
+    if !bgcua.redact.is_valid_pan(secret.pan) {
+        append_audit(mut vs, now_unix, "seal_rejected", "", "", policy.merchant_lock, policy.spend_limit_cents, "luhn validation failed")
+        fail VaultError.InvalidCard("PAN failed Luhn-10 validation (must be 13-19 valid digits)")
+    }
+    if !is_valid_cvv(secret.cvv) {
+        append_audit(mut vs, now_unix, "seal_rejected", "", last4_preview, policy.merchant_lock, policy.spend_limit_cents, "invalid cvv length")
+        fail VaultError.InvalidCard("CVV must be 3 or 4 digits")
+    }
+    if secret.exp_month < 1u8 || secret.exp_month > 12u8 {
+        fail VaultError.InvalidCard("expMonth must be between 1 and 12")
+    }
+    if secret.exp_year < 2024u16 || secret.exp_year > 2100u16 {
+        fail VaultError.InvalidCard("expYear must be a 4-digit year >= 2024")
+    }
+    if policy.ttl_seconds == 0u64 {
+        fail VaultError.InvalidPolicy("ttlSeconds must be > 0")
+    }
+    if policy.spend_limit_cents == 0u64 {
+        fail VaultError.InvalidPolicy("spendLimitCents must be > 0")
+    }
+
+    let seq = vs.next_card_seq
+    vs.next_card_seq = seq + 1u64
+    let card_id = "vc_${seq}"
+
+    let clean_pan = bgcua.redact.extract_digits(secret.pan)
+    let clean_cvv = secret.cvv.trim()
+    let last4 = bgcua.redact.last4_digits(clean_pan)
+    let brand = detect_card_brand(clean_pan)
+    let norm_lock = normalize_host(policy.merchant_lock)
+    let eff_max_uses: u32 = if policy.one_time {
+        1u32
+    } else if policy.max_uses == 0u32 {
+        1u32
+    } else {
+        policy.max_uses
+    }
+
+    let norm_secret = CardSecretPayload {
+        pan: move clean_pan,
+        cvv: move clean_cvv,
+        exp_month: secret.exp_month,
+        exp_year: secret.exp_year,
+        cardholder_name: secret.cardholder_name.trim(),
+    }
+    let sealed = seal_card_secret(vk, card_id, norm_lock, norm_secret)?
+    CardSecretPayload.wipe(mut norm_secret)
+
+    let rec = VirtualCardRecord {
+        card_id: card_id.clone(),
+        last4: last4.clone(),
+        brand,
+        exp_month: secret.exp_month,
+        exp_year: secret.exp_year,
+        spend_limit_cents: policy.spend_limit_cents,
+        spent_cents: 0u64,
+        currency: if policy.currency.is_empty() { "USD" } else { policy.currency.clone() },
+        one_time: policy.one_time,
+        max_uses: eff_max_uses,
+        use_count: 0u32,
+        merchant_lock: norm_lock.clone(),
+        memo: bgcua.redact.redact_sensitive_text(policy.memo),
+        created_unix: now_unix,
+        expires_unix: now_unix + policy.ttl_seconds,
+        status: .Active,
+        sealed_secret: move sealed,
+    }
+    let ret = VirtualCardRecord.clone_record(rec)
+    vs.cards.push(move rec)
+    append_audit(
+        mut vs,
+        now_unix,
+        "card_sealed",
+        card_id,
+        last4,
+        norm_lock,
+        policy.spend_limit_cents,
+        "exp=${pad2_u8(secret.exp_month)}/${secret.exp_year} ttl=${policy.ttl_seconds}s one_time=${policy.one_time}",
+    )
+    ret
+}
+
+pub fn seal_card_in_vault(
+    mut vs: VaultState,
+    vk: VaultKey,
+    gate: BiometricGate,
+    secret: CardSecretPayload,
+    policy: CardPolicy,
+    now_unix: u64,
+) -> VirtualCardRecord needs { std.sys.Random, bgcua.macos.MacSys } fails { VaultError } {
+    let last4_preview = bgcua.redact.last4_digits(secret.pan)
+    let reason = "Approve sealing virtual card (••••${last4_preview}) into encrypted bgcua vault"
+    try {
+        check_biometric(gate, reason)?
+    } catch {
+        e => {
+            append_audit(mut vs, now_unix, "seal_denied", "", last4_preview, policy.merchant_lock, policy.spend_limit_cents, vault_error_message(e))
+            fail e
+        }
+    }
+    seal_card_validated(mut vs, vk, secret, policy, now_unix)?
+}
+
+priv fn authorize_and_open_card_after_auth(
+    mut vs: VaultState,
+    vk: VaultKey,
+    card_id: str,
+    origin_host: str,
+    amount_cents: u64,
+    now_unix: u64,
+) -> CardSecretPayload fails { VaultError } {
+    let .Some(idx) = find_card_idx(vs, card_id) else {
+        fail VaultError.CardNotFound(card_id.clone())
+    }
+    let last4 = vs.cards[idx].last4.clone()
+    let norm_origin = normalize_host(origin_host)
+
+    match vs.cards[idx].status {
+        .Consumed => {
+            append_audit(mut vs, now_unix, "fill_denied", card_id, last4, norm_origin, amount_cents, "card already consumed")
+            fail VaultError.CardConsumed(card_id.clone())
+        }
+        .Expired => {
+            append_audit(mut vs, now_unix, "fill_denied", card_id, last4, norm_origin, amount_cents, "card expired")
+            fail VaultError.CardExpired(card_id.clone())
+        }
+        .Revoked => {
+            append_audit(mut vs, now_unix, "fill_denied", card_id, last4, norm_origin, amount_cents, "card revoked")
+            fail VaultError.CardRevoked(card_id.clone())
+        }
+        .Active => {}
+    }
+
+    // 1. TTL enforcement
+    if now_unix >= vs.cards[idx].expires_unix {
+        vs.cards[idx].status = .Expired
+        append_audit(mut vs, now_unix, "card_expired", card_id, last4, norm_origin, amount_cents, "ttl elapsed")
+        fail VaultError.CardExpired(card_id.clone())
+    }
+
+    // 2. Use-count enforcement
+    if vs.cards[idx].use_count >= vs.cards[idx].max_uses {
+        vs.cards[idx].status = .Consumed
+        append_audit(mut vs, now_unix, "fill_denied", card_id, last4, norm_origin, amount_cents, "max_uses reached")
+        fail VaultError.UseLimitExceeded(card_id.clone())
+    }
+
+    // 3. Overflow-safe spend-limit enforcement
+    let spent = vs.cards[idx].spent_cents
+    let limit = vs.cards[idx].spend_limit_cents
+    if spent > limit || amount_cents > (limit - spent) {
+        append_audit(mut vs, now_unix, "fill_denied", card_id, last4, norm_origin, amount_cents, "exceeds limit=${limit} spent=${spent}")
+        fail VaultError.SpendLimitExceeded(card_id.clone())
+    }
+
+    // 4. Merchant-lock enforcement
+    let lock = vs.cards[idx].merchant_lock.clone()
+    if !lock.is_empty() && !merchant_matches(lock, norm_origin) {
+        append_audit(mut vs, now_unix, "fill_denied", card_id, last4, norm_origin, amount_cents, "merchant mismatch expected=${lock}")
+        fail VaultError.MerchantMismatch { expected: lock, actual: norm_origin }
+    }
+
+    // 5. Decrypt secret strictly in native memory (verifying AES-256-GCM tag & AAD)
+    let blob = SealedBlob.clone_blob(vs.cards[idx].sealed_secret)
+    open_card_secret(vk, card_id, lock, blob)?
+}
+
+// Verifies Touch ID + card lifecycle policy (Active, TTL, use limit, spend limit, merchant_lock)
+// and decrypts the CardSecretPayload ONLY in native memory.
+// Call `commit_card_fill` immediately after fields are filled (transitions one_time -> Consumed).
+pub fn authorize_and_open_card(
+    mut vs: VaultState,
+    vk: VaultKey,
+    gate: BiometricGate,
+    card_id: str,
+    origin_host: str,
+    amount_cents: u64,
+    now_unix: u64,
+) -> CardSecretPayload needs { bgcua.macos.MacSys } fails { VaultError } {
+    let .Some(idx) = find_card_idx(vs, card_id) else {
+        fail VaultError.CardNotFound(card_id.clone())
+    }
+    let last4 = vs.cards[idx].last4.clone()
+    let norm_origin = normalize_host(origin_host)
+
+    let reason = "Approve virtual card fill (••••${last4}) on ${norm_origin}"
+    try {
+        check_biometric(gate, reason)?
+    } catch {
+        e => {
+            append_audit(mut vs, now_unix, "fill_denied", card_id, last4, norm_origin, amount_cents, vault_error_message(e))
+            fail e
+        }
+    }
+
+    authorize_and_open_card_after_auth(mut vs, vk, card_id, origin_host, amount_cents, now_unix)?
+}
+
+pub fn commit_card_fill(
+    mut vs: VaultState,
+    card_id: str,
+    origin_host: str,
+    amount_cents: u64,
+    now_unix: u64,
+    method: str,
+) -> VirtualCardRecord fails { VaultError } {
+    let .Some(idx) = find_card_idx(vs, card_id) else {
+        fail VaultError.CardNotFound(card_id.clone())
+    }
+    let new_uses = vs.cards[idx].use_count + 1u32
+    let new_spent = vs.cards[idx].spent_cents + amount_cents
+    vs.cards[idx].use_count = new_uses
+    vs.cards[idx].spent_cents = new_spent
+    if vs.cards[idx].one_time || new_uses >= vs.cards[idx].max_uses {
+        vs.cards[idx].status = .Consumed
+    }
+    let last4 = vs.cards[idx].last4.clone()
+    let st = card_status_name(vs.cards[idx].status)
+    append_audit(
+        mut vs,
+        now_unix,
+        "card_filled",
+        card_id,
+        last4,
+        normalize_host(origin_host),
+        amount_cents,
+        "use=${new_uses}/${vs.cards[idx].max_uses} spent=${new_spent}/${vs.cards[idx].spend_limit_cents} status=${st} method=${method}",
+    )
+    VirtualCardRecord.clone_record(vs.cards[idx])
+}
+
+pub fn format_fill_receipt_json(
+    rec: VirtualCardRecord,
+    origin_host: str,
+    amount_cents: u64,
+    filled_fields: Vec<str>,
+    method: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"ok\":true,\"cardId\":")
+    bgcua.types.push_json_str(mut out, rec.card_id)
+    out.push_str(",\"last4\":")
+    bgcua.types.push_json_str(mut out, rec.last4)
+    out.push_str(",\"brand\":")
+    bgcua.types.push_json_str(mut out, rec.brand)
+    out.push_str(",\"merchant\":")
+    bgcua.types.push_json_str(mut out, normalize_host(origin_host))
+    out.push_str(",\"amountCents\":")
+    out.push_u64(amount_cents)
+    out.push_str(",\"spentCents\":")
+    out.push_u64(rec.spent_cents)
+    out.push_str(",\"spendLimitCents\":")
+    out.push_u64(rec.spend_limit_cents)
+    out.push_str(",\"useCount\":")
+    out.push_u64(rec.use_count.to_u64())
+    out.push_str(",\"status\":")
+    bgcua.types.push_json_str(mut out, card_status_name(rec.status))
+    out.push_str(",\"method\":")
+    bgcua.types.push_json_str(mut out, method)
+    out.push_str(",\"filledFields\":[")
+    let i: u64 = 0u64
+    while i < filled_fields.len() {
+        if i > 0u64 { out.push_byte(',') }
+        bgcua.types.push_json_str(mut out, filled_fields[i])
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    try { out.into_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"encode failed\"}" }
+}
+
+// ============================================================================
+// Live MCP/CLI Entry Points (ALWAYS Enforces LiveTouchId — Never Bypassed!)
+// ============================================================================
+
+priv fn err_json(msg: str) -> str {
+    let safe = bgcua.redact.redact_sensitive_text(msg)
+    "{\"ok\":false,\"error\":${std.json.encode(safe)}}"
+}
+
+priv fn resolve_tab_url(
+    win: bgcua.types.WindowInfo,
+    tab_id_opt: Option<str>,
+) -> Option<str> needs { bgcua.macos.MacSys } {
+    let raw = bgcua.browser.list_tabs(.None, .None, .Some(win.wid), .None, .None)
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .None }
+    if !parsed.is_array() { return .None }
+    let want_tid = tab_id_opt ?? ""
+    let active_fallback: Option<str> = .None
+    let i: u64 = 0u64
+    while i < parsed.len() {
+        if parsed.at_view(i) is .Some(item) && item.is_object() {
+            let tid = bgcua.types.jstr(item, "tabId") ?? ""
+            let url = bgcua.types.jstr(item, "url") ?? ""
+            let is_active = bgcua.types.jbool(item, "active") ?? false
+            if !want_tid.is_empty() && tid == want_tid {
+                return .Some(url)
+            }
+            if want_tid.is_empty() && is_active && !url.is_empty() {
+                active_fallback = .Some(url)
+            }
+        }
+        i = i + 1u64
+    }
+    active_fallback
+}
+
+priv fn fill_via_ax_fallback(
+    win: bgcua.types.WindowInfo,
+    secret: CardSecretPayload,
+) -> Vec<str> needs { bgcua.macos.MacSys } {
+    let filled: Vec<str> = []
+    let exp_mm = pad2_u8(secret.exp_month)
+    let exp_yy = pad2_u8((secret.exp_year % 100u16).to_u8())
+    let exp_str = "${exp_mm}/${exp_yy}"
+
+    // 1. cc-number
+    if bgcua.macos.parse_ax_hit(bgcua.macos.take_buf(bgcua.macos.MacSys.ax_find_live(
+        win.wid, win.pid, win.title, "content", "AXTextField", "card number|cardnumber|cc-number", "", 0i32,
+    ))) is .Some(hit) {
+        defer bgcua.macos.MacSys.ax_release(hit.handle)
+        if bgcua.macos.MacSys.ax_set_value(hit.handle, secret.pan) == 0i32 {
+            filled.push("cc-number")
+        }
+    }
+
+    // 2. cc-exp
+    if bgcua.macos.parse_ax_hit(bgcua.macos.take_buf(bgcua.macos.MacSys.ax_find_live(
+        win.wid, win.pid, win.title, "content", "AXTextField", "expiration|expiry|mm/yy|cc-exp", "", 0i32,
+    ))) is .Some(hit) {
+        defer bgcua.macos.MacSys.ax_release(hit.handle)
+        if bgcua.macos.MacSys.ax_set_value(hit.handle, exp_str) == 0i32 {
+            filled.push("cc-exp")
+        }
+    }
+
+    // 3. cc-csc
+    if bgcua.macos.parse_ax_hit(bgcua.macos.take_buf(bgcua.macos.MacSys.ax_find_live(
+        win.wid, win.pid, win.title, "content", "AXTextField", "security code|cvv|cvc|cc-csc|csc", "", 0i32,
+    ))) is .Some(hit) {
+        defer bgcua.macos.MacSys.ax_release(hit.handle)
+        if bgcua.macos.MacSys.ax_set_value(hit.handle, secret.cvv) == 0i32 {
+            filled.push("cc-csc")
+        }
+    }
+
+    // 4. cc-name
+    if !secret.cardholder_name.is_empty() {
+        if bgcua.macos.parse_ax_hit(bgcua.macos.take_buf(bgcua.macos.MacSys.ax_find_live(
+            win.wid, win.pid, win.title, "content", "AXTextField", "name on card|cardholder|cc-name", "", 0i32,
+        ))) is .Some(hit) {
+            defer bgcua.macos.MacSys.ax_release(hit.handle)
+            if bgcua.macos.MacSys.ax_set_value(hit.handle, secret.cardholder_name) == 0i32 {
+                filled.push("cc-name")
+            }
+        }
+    }
+    filled
+}
+
+// MCP/CLI handler for `bgcua_vcard_seal`.
+// ALWAYS enforces live macOS Touch ID approval and returns strictly redacted metadata (ZERO PAN/CVV!).
+pub fn mcp_vcard_seal(args: std.json.Value) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bgcua.macos.MacSys }
+{
+    if !args.is_object() {
+        return err_json("Invalid arguments: expected JSON object")
+    }
+    let profile = sanitize_profile_name(bgcua.types.jstr(args, "profile") ?? "default")
+    let vault_path = bgcua.types.jstr(args, "vaultPath") ?? default_vault_path(profile)
+    let now_unix = (std.time.wall_ns() / 1000000000i64).to_u64()
+
+    let ttl_seconds = ju64(args, "ttlSeconds") ?? DEFAULT_ONE_DAY_TTL_SECS
+    let one_time = bgcua.types.jbool(args, "oneTime") ?? true
+    let max_uses = (ju64(args, "maxUses") ?? (if one_time { 1u64 } else { 1u64 })).to_u32()
+    let spend_limit_cents = ju64(args, "spendLimitCents") ?? 5000u64
+    let merchant_lock = bgcua.types.jstr(args, "merchantLock") ?? ""
+    let currency = bgcua.types.jstr(args, "currency") ?? "USD"
+    let memo = bgcua.types.jstr(args, "memo") ?? ""
+
+    let vs = try {
+        VaultState.load_file(vault_path, profile)?
+    } catch {
+        e => return err_json(vault_error_message(e)),
+    }
+
+    // Require macOS Touch ID approval BEFORE reading any tab inputs or accessing macOS Keychain!
+    let direct_pan = bgcua.types.jstr(args, "pan") ?? ""
+    let auth_reason = if !direct_pan.is_empty() {
+        "Approve sealing virtual card (••••${bgcua.redact.last4_digits(direct_pan)}) into encrypted bgcua vault"
+    } else {
+        "Approve reading payment inputs from tab and sealing into encrypted bgcua vault"
+    }
+    try {
+        check_biometric(BiometricGate.LiveTouchId, auth_reason)?
+    } catch {
+        e => {
+            append_audit(mut vs, now_unix, "seal_denied", "", "", normalize_host(merchant_lock), spend_limit_cents, vault_error_message(e))
+            let _ = try { VaultState.save_file(vs, vault_path)?; true } catch { _ => false }
+            return err_json(vault_error_message(e))
+        }
+    }
+
+    // Determine card secret source: direct structured input OR native-memory tab read
+    let secret_res: Result<CardSecretPayload, str> = if !direct_pan.is_empty() {
+        let cvv = bgcua.types.jstr(args, "cvv") ?? ""
+        let exp_m = (ju64(args, "expMonth") ?? 0u64).to_u8()
+        let exp_y = (ju64(args, "expYear") ?? 0u64).to_u16()
+        let exp_s = bgcua.types.jstr(args, "exp") ?? ""
+        let (final_m, final_y) = if exp_m >= 1u8 && exp_m <= 12u8 && exp_y >= 2024u16 {
+            (exp_m, exp_y)
+        } else if parse_exp_str(exp_s) is .Some((pm, py)) {
+            (pm, py)
+        } else {
+            (exp_m, exp_y)
+        }
+        Result.Ok(CardSecretPayload {
+            pan: direct_pan,
+            cvv,
+            exp_month: final_m,
+            exp_year: final_y,
+            cardholder_name: bgcua.types.jstr(args, "cardholderName") ?? "",
+        })
+    } else {
+        // Tab-read mode: read payment fields directly in native memory without returning them to stdout
+        let sel = bgcua.types.WindowSelector {
+            wid: bgcua.types.ju32(args, "wid"),
+            pid: bgcua.types.ji32(args, "pid"),
+            app: match bgcua.types.jstr(args, "app") { .Some(a) => .Some(a), .None => bgcua.types.jstr(args, "browser") },
+            profile: bgcua.types.jstr(args, "browserProfile"),
+            title_contains: bgcua.types.jstr(args, "titleContains"),
+        }
+        match bgcua.windows.resolve(sel) {
+            .None => Result.Err("Provide either card fields (pan, cvv, expMonth, expYear) or a target browser window selector (wid/app/titleContains)"),
+            .Some(win) => {
+                let as_win = bgcua.browser.as_window_id_for(win)
+                let tid = bgcua.types.jstr(args, "tabId") ?? ""
+                let pan_sel = bgcua.types.jstr(args, "panSelector") ?? ""
+                let cvv_sel = bgcua.types.jstr(args, "cvvSelector") ?? ""
+                let exp_sel = bgcua.types.jstr(args, "expSelector") ?? ""
+                let name_sel = bgcua.types.jstr(args, "nameSelector") ?? ""
+                match bgcua.macos.take_buf(bgcua.macos.MacSys.tab_vcard_read(
+                    win.wid, win.pid, win.bundle_id, win.title, as_win, tid,
+                    pan_sel, cvv_sel, exp_sel, name_sel,
+                )) {
+                    .None => Result.Err("Failed to read payment fields from target tab"),
+                    .Some(raw) => {
+                        let parsed_opt: Option<std.json.Value> = try {
+                            .Some(std.json.Value.parse(raw)?)
+                        } catch {
+                            std.json.Bad { .. } => .None,
+                        }
+                        match parsed_opt {
+                            .None => Result.Err("Invalid JSON returned while reading tab fields"),
+                            .Some(pv) => {
+                                if !(bgcua.types.jbool(pv, "ok") ?? false) {
+                                    Result.Err(bgcua.types.jstr(pv, "error") ?? "Failed to read tab payment fields")
+                                } else {
+                                    let t_pan = bgcua.types.jstr(pv, "pan") ?? ""
+                                    let t_cvv = bgcua.types.jstr(pv, "cvv") ?? ""
+                                    let t_exp = bgcua.types.jstr(pv, "exp") ?? ""
+                                    let t_name = bgcua.types.jstr(pv, "cardholderName") ?? ""
+                                    let (em, ey) = parse_exp_str(t_exp) ?? (0u8, 0u16)
+                                    Result.Ok(CardSecretPayload {
+                                        pan: t_pan,
+                                        cvv: t_cvv,
+                                        exp_month: em,
+                                        exp_year: ey,
+                                        cardholder_name: t_name,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let secret = match secret_res {
+        .Ok(s) => s,
+        .Err(msg) => return err_json(msg),
+    }
+
+    let policy = CardPolicy {
+        spend_limit_cents,
+        currency,
+        ttl_seconds,
+        one_time,
+        max_uses,
+        merchant_lock: normalize_host(merchant_lock),
+        memo,
+    }
+
+    let vk = try {
+        load_or_create_keychain_key(profile)?
+    } catch {
+        e => {
+            CardSecretPayload.wipe(mut secret)
+            return err_json(vault_error_message(e))
+        }
+    }
+    defer VaultKey.wipe(mut vk)
+
+    let sealed_res: Result<VirtualCardRecord, VaultError> = try {
+        Result.Ok(seal_card_validated(mut vs, vk, secret, policy, now_unix)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    CardSecretPayload.wipe(mut secret)
+
+    match sealed_res {
+        .Err(e) => {
+            // Save audit entry on denial/rejection too
+            let _ = try { VaultState.save_file(vs, vault_path)?; true } catch { _ => false }
+            err_json(vault_error_message(e))
+        }
+        .Ok(rec) => {
+            try {
+                VaultState.save_file(vs, vault_path)?
+            } catch {
+                e => return err_json(vault_error_message(e)),
+            }
+            VirtualCardRecord.to_seal_receipt_json(rec)
+        }
+    }
+}
+
+// MCP/CLI handler for `bgcua_vcard_fill`.
+// ALWAYS enforces live macOS Touch ID approval, derives target origin host from the live tab URL,
+// fills checkout fields strictly in native memory, transitions one_time cards to Consumed,
+// and returns a strictly redacted receipt (last4 only, ZERO PAN/CVV!).
+pub fn mcp_vcard_fill(args: std.json.Value) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bgcua.macos.MacSys }
+{
+    if !args.is_object() {
+        return err_json("Invalid arguments: expected JSON object")
+    }
+    let .Some(card_id) = bgcua.types.jstr(args, "cardId") else {
+        return err_json("cardId is required")
+    }
+    if card_id.is_empty() {
+        return err_json("cardId is required")
+    }
+    let profile = sanitize_profile_name(bgcua.types.jstr(args, "profile") ?? "default")
+    let vault_path = bgcua.types.jstr(args, "vaultPath") ?? default_vault_path(profile)
+    let amount_cents = ju64(args, "amountCents") ?? 0u64
+    let tab_id_opt = bgcua.types.jstr(args, "tabId")
+    let now_unix = (std.time.wall_ns() / 1000000000i64).to_u64()
+
+    let sel = bgcua.types.WindowSelector {
+        wid: bgcua.types.ju32(args, "wid"),
+        pid: bgcua.types.ji32(args, "pid"),
+        app: match bgcua.types.jstr(args, "app") { .Some(a) => .Some(a), .None => bgcua.types.jstr(args, "browser") },
+        profile: bgcua.types.jstr(args, "browserProfile"),
+        title_contains: bgcua.types.jstr(args, "titleContains"),
+    }
+    let .Some(win) = bgcua.windows.resolve(sel) else {
+        return err_json("Target browser window not found for vcard_fill")
+    }
+    if !bgcua.browser.is_browser(win) {
+        return err_json("vcard_fill only targets browser windows")
+    }
+
+    // Derive target tab origin host directly from the live browser tab URL (never trust caller-supplied host)
+    let .Some(tab_url) = resolve_tab_url(win, tab_id_opt) else {
+        return err_json("Could not determine target tab URL to verify merchantLock")
+    }
+    let origin_host = extract_origin_host(tab_url)
+    if origin_host.is_empty() {
+        return err_json("Target tab URL has no valid origin host")
+    }
+
+    let vs = try {
+        VaultState.load_file(vault_path, profile)?
+    } catch {
+        e => return err_json(vault_error_message(e)),
+    }
+
+    let .Some(card_preview) = VaultState.get_card(vs, card_id) else {
+        return err_json(vault_error_message(VaultError.CardNotFound(card_id)))
+    }
+    // Require macOS Touch ID approval BEFORE accessing the Keychain master key!
+    try {
+        check_biometric(BiometricGate.LiveTouchId, "Approve virtual card fill (••••${card_preview.last4}) on ${origin_host}")?
+    } catch {
+        e => {
+            append_audit(mut vs, now_unix, "fill_denied", card_id, card_preview.last4, origin_host, amount_cents, vault_error_message(e))
+            let _ = try { VaultState.save_file(vs, vault_path)?; true } catch { _ => false }
+            return err_json(vault_error_message(e))
+        }
+    }
+
+    let vk = try {
+        load_or_create_keychain_key(profile)?
+    } catch {
+        e => return err_json(vault_error_message(e)),
+    }
+    defer VaultKey.wipe(mut vk)
+
+    let secret = try {
+        authorize_and_open_card_after_auth(mut vs, vk, card_id, origin_host, amount_cents, now_unix)?
+    } catch {
+        e => {
+            let _ = try { VaultState.save_file(vs, vault_path)?; true } catch { _ => false }
+            return err_json(vault_error_message(e))
+        }
+    }
+    defer CardSecretPayload.wipe(mut secret)
+
+    // Fill checkout fields strictly in native memory (DOM JS-AE first, then AX fallback)
+    let as_win = bgcua.browser.as_window_id_for(win)
+    let tid = tab_id_opt ?? ""
+    let exp_mm = pad2_u8(secret.exp_month)
+    let exp_yyyy = "${secret.exp_year}"
+
+    let fill_ok = false
+    let fill_method = "tab_js_vcard_fill"
+    let filled_fields: Vec<str> = []
+    let fill_err = "No checkout card fields filled"
+
+    if bgcua.macos.take_buf(bgcua.macos.MacSys.tab_vcard_fill(
+        win.wid, win.pid, win.bundle_id, win.title, as_win, tid,
+        secret.pan, exp_mm, exp_yyyy, secret.cvv, secret.cardholder_name,
+    )) is .Some(raw) {
+        let parsed_opt: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(raw)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed_opt is .Some(pv) {
+            if bgcua.types.jbool(pv, "ok") ?? false {
+                fill_ok = true
+                fill_method = bgcua.types.jstr(pv, "method") ?? "tab_js_vcard_fill"
+                filled_fields = bgcua.types.jstr_vec(pv, "filledFields")
+            } else {
+                fill_err = bgcua.types.jstr(pv, "error") ?? fill_err
+            }
+        }
+    }
+
+    // Fallback to pure AXSetValue if JS-AE is disabled on this profile and targeting active tab
+    if !fill_ok && tid.is_empty() {
+        let ax_fields = fill_via_ax_fallback(win, secret)
+        if !ax_fields.is_empty() {
+            fill_ok = true
+            fill_method = "ax_vcard_fill"
+            filled_fields = move ax_fields
+        }
+    }
+
+    if !fill_ok {
+        append_audit(mut vs, now_unix, "fill_failed", card_id, bgcua.redact.last4_digits(secret.pan), origin_host, amount_cents, fill_err)
+        let _ = try { VaultState.save_file(vs, vault_path)?; true } catch { _ => false }
+        return err_json(fill_err)
+    }
+
+    // Commit spend/use count and immediately transition one_time cards to Consumed
+    let updated = try {
+        commit_card_fill(mut vs, card_id, origin_host, amount_cents, now_unix, fill_method)?
+    } catch {
+        e => return err_json(vault_error_message(e)),
+    }
+    try {
+        VaultState.save_file(vs, vault_path)?
+    } catch {
+        e => return err_json(vault_error_message(e)),
+    }
+
+    format_fill_receipt_json(updated, origin_host, amount_cents, filled_fields, fill_method)
+}

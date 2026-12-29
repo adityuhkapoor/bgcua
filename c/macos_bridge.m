@@ -10,6 +10,8 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <LocalAuthentication/LocalAuthentication.h>
+#import <Security/Security.h>
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -178,6 +180,10 @@ void bgcua_sys_buf_free(uint64_t handle) {
     pthread_mutex_lock(&g_buf_mu);
     for (size_t i = 0; i < g_buf_count; i++) {
         if (g_bufs[i].id == handle) {
+            if (g_bufs[i].data && g_bufs[i].len > 0) {
+                volatile uint8_t *vp = g_bufs[i].data;
+                for (size_t k = 0; k < g_bufs[i].len; k++) vp[k] = 0;
+            }
             free(g_bufs[i].data);
             g_bufs[i] = g_bufs[g_buf_count - 1];
             g_buf_count--;
@@ -4349,5 +4355,357 @@ int32_t bgcua_sys_press_key_bg(
         if (prevMainWin) CFRelease(prevMainWin);
         if (targetWin) CFRelease(targetWin);
         return ok;
+    }
+}
+
+// ============================================================================
+// Native macOS Touch ID (LocalAuthentication) & Keychain (Security.framework)
+// ============================================================================
+
+static NSMutableDictionary *bgcua_keychain_base_query(NSString *service, NSString *account) {
+    NSMutableDictionary *query = [NSMutableDictionary dictionary];
+    query[(__bridge id)kSecClass] = (__bridge id)kSecClassGenericPassword;
+    query[(__bridge id)kSecAttrService] = service;
+    query[(__bridge id)kSecAttrAccount] = account;
+    return query;
+}
+
+// Returns: 2 = Touch ID / biometrics available, 1 = device passcode/watch available, 0 = unavailable.
+int32_t bgcua_sys_biometric_available(void) {
+    @autoreleasepool {
+        LAContext *ctx = [[LAContext alloc] init];
+        NSError *err = nil;
+        if ([ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&err]) {
+            return 2;
+        }
+        err = nil;
+        if ([ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication error:&err]) {
+            return 1;
+        }
+        return 0;
+    }
+}
+
+// Prompts real macOS Touch ID (or device owner authentication fallback).
+// Returns: 1 = approved, 0 = denied/cancelled, -1 = error/unavailable/timeout.
+int32_t bgcua_sys_biometric_prompt(const uint8_t *reason_ptr, size_t reason_len) {
+    @autoreleasepool {
+        NSString *reason = nsstr_from_slice(reason_ptr, reason_len);
+        if (reason.length == 0) {
+            reason = @"Authenticate virtual card vault operation in bgcua";
+        }
+
+        LAContext *ctx = [[LAContext alloc] init];
+        NSError *canErr = nil;
+        LAPolicy policy = LAPolicyDeviceOwnerAuthenticationWithBiometrics;
+        if (![ctx canEvaluatePolicy:policy error:&canErr]) {
+            canErr = nil;
+            policy = LAPolicyDeviceOwnerAuthentication;
+            if (![ctx canEvaluatePolicy:policy error:&canErr]) {
+                return -1;
+            }
+        }
+
+        __block int32_t result = -1;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+        [ctx evaluatePolicy:policy
+            localizedReason:reason
+                      reply:^(BOOL success, NSError * _Nullable error) {
+            if (success) {
+                result = 1;
+            } else if (error != nil) {
+                NSInteger code = error.code;
+                if (code == LAErrorUserCancel ||
+                    code == LAErrorUserFallback ||
+                    code == LAErrorAppCancel ||
+                    code == LAErrorSystemCancel ||
+                    code == LAErrorAuthenticationFailed) {
+                    result = 0;
+                } else {
+                    result = -1;
+                }
+            } else {
+                result = 0;
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+
+        dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_SEC));
+        if (dispatch_semaphore_wait(sem, timeout) != 0) {
+            [ctx invalidate];
+            return -1;
+        }
+        return result;
+    }
+}
+
+// Stores or updates a generic password secret in macOS Keychain.
+// Returns: 1 = success, -1 = invalid args, -2 = Keychain error.
+int32_t bgcua_sys_keychain_set(
+    const uint8_t *service_ptr, size_t service_len,
+    const uint8_t *account_ptr, size_t account_len,
+    const uint8_t *secret_ptr, size_t secret_len
+) {
+    @autoreleasepool {
+        if (!service_ptr || service_len == 0 || !account_ptr || account_len == 0) {
+            return -1;
+        }
+        if (secret_len > 0 && !secret_ptr) {
+            return -1;
+        }
+        NSString *svcStr = nsstr_from_slice(service_ptr, service_len);
+        NSString *acctStr = nsstr_from_slice(account_ptr, account_len);
+        if (svcStr.length == 0 || acctStr.length == 0) {
+            return -1;
+        }
+
+        NSData *secretData = (secret_len > 0)
+            ? [NSData dataWithBytes:secret_ptr length:secret_len]
+            : [NSData data];
+
+        NSMutableDictionary *query = bgcua_keychain_base_query(svcStr, acctStr);
+        NSDictionary *updateAttrs = @{
+            (__bridge id)kSecValueData: secretData,
+            (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+        };
+
+        OSStatus st = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)updateAttrs);
+        if (st == errSecSuccess) {
+            return 1;
+        }
+        if (st == errSecItemNotFound) {
+            NSMutableDictionary *addAttrs = [query mutableCopy];
+            addAttrs[(__bridge id)kSecValueData] = secretData;
+            addAttrs[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly;
+            st = SecItemAdd((__bridge CFDictionaryRef)addAttrs, NULL);
+            if (st == errSecSuccess) {
+                return 1;
+            }
+        }
+        return -2;
+    }
+}
+
+// Reads a generic password secret from macOS Keychain into an opaque buffer handle.
+// Returns non-zero buffer handle on success, 0 if not found or error.
+// Caller MUST release the handle with bgcua_sys_buf_free (which zeroes memory before free).
+uint64_t bgcua_sys_keychain_get(
+    const uint8_t *service_ptr, size_t service_len,
+    const uint8_t *account_ptr, size_t account_len
+) {
+    @autoreleasepool {
+        if (!service_ptr || service_len == 0 || !account_ptr || account_len == 0) {
+            return 0;
+        }
+        NSString *svcStr = nsstr_from_slice(service_ptr, service_len);
+        NSString *acctStr = nsstr_from_slice(account_ptr, account_len);
+        if (svcStr.length == 0 || acctStr.length == 0) {
+            return 0;
+        }
+
+        NSMutableDictionary *query = bgcua_keychain_base_query(svcStr, acctStr);
+        query[(__bridge id)kSecReturnData] = @YES;
+        query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+
+        CFTypeRef resultRef = NULL;
+        OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)query, &resultRef);
+        if (st != errSecSuccess || resultRef == NULL) {
+            return 0;
+        }
+
+        NSData *data = (__bridge_transfer NSData *)resultRef;
+        return buf_store_bytes((const uint8_t *)data.bytes, (size_t)data.length);
+    }
+}
+
+// Deletes a generic password secret from macOS Keychain.
+// Returns: 1 = deleted, 0 = not found, -1 = invalid args/error.
+int32_t bgcua_sys_keychain_delete(
+    const uint8_t *service_ptr, size_t service_len,
+    const uint8_t *account_ptr, size_t account_len
+) {
+    @autoreleasepool {
+        if (!service_ptr || service_len == 0 || !account_ptr || account_len == 0) {
+            return -1;
+        }
+        NSString *svcStr = nsstr_from_slice(service_ptr, service_len);
+        NSString *acctStr = nsstr_from_slice(account_ptr, account_len);
+        if (svcStr.length == 0 || acctStr.length == 0) {
+            return -1;
+        }
+
+        NSMutableDictionary *query = bgcua_keychain_base_query(svcStr, acctStr);
+        OSStatus st = SecItemDelete((__bridge CFDictionaryRef)query);
+        if (st == errSecSuccess) {
+            return 1;
+        }
+        if (st == errSecItemNotFound) {
+            return 0;
+        }
+        return -1;
+    }
+}
+
+// ============================================================================
+// Zero-Leak Tab Payment Field Read (for vcard_seal) & Fill (for vcard_fill)
+// ============================================================================
+
+uint64_t bgcua_sys_tab_vcard_read(
+    uint32_t wid, int32_t pid,
+    const uint8_t *bundle_ptr, size_t bundle_len,
+    const uint8_t *title_ptr, size_t title_len,
+    const uint8_t *as_win_ptr, size_t as_win_len,
+    const uint8_t *tab_id_ptr, size_t tab_id_len,
+    const uint8_t *pan_sel_ptr, size_t pan_sel_len,
+    const uint8_t *cvv_sel_ptr, size_t cvv_sel_len,
+    const uint8_t *exp_sel_ptr, size_t exp_sel_len,
+    const uint8_t *name_sel_ptr, size_t name_sel_len
+) {
+    @autoreleasepool {
+        NSString *bundleId = nsstr_from_slice(bundle_ptr, bundle_len);
+        NSString *title = nsstr_from_slice(title_ptr, title_len);
+        NSString *asWinId = nsstr_from_slice(as_win_ptr, as_win_len);
+        NSString *tabId = nsstr_from_slice(tab_id_ptr, tab_id_len);
+        const BgBrowserSpec *spec = bg_spec_for_bundle(bundleId);
+        if (!spec) return buf_store_json(@{ @"ok": @NO, @"error": @"Not a scriptable browser" });
+        if (asWinId.length == 0 && wid > 0 && pid > 0) {
+            asWinId = bg_resolve_as_win_id_for_cg_wid(spec, pid, wid, title) ?: @"";
+        }
+        NSString *panSel = nsstr_from_slice(pan_sel_ptr, pan_sel_len);
+        NSString *cvvSel = nsstr_from_slice(cvv_sel_ptr, cvv_sel_len);
+        NSString *expSel = nsstr_from_slice(exp_sel_ptr, exp_sel_len);
+        NSString *nameSel = nsstr_from_slice(name_sel_ptr, name_sel_len);
+
+        NSString *js = [NSString stringWithFormat:
+            @"(() => {"
+            @"  const readVal = (sel, fallbacks) => {"
+            @"    const list = sel ? [sel] : fallbacks;"
+            @"    for (const q of list) {"
+            @"      try {"
+            @"        const el = document.querySelector(q);"
+            @"        if (!el) continue;"
+            @"        const v = (el.value !== undefined && el.value !== null && String(el.value).trim() !== '') ? String(el.value).trim() : (el.textContent || '').trim();"
+            @"        if (v) return v;"
+            @"      } catch (_) {}"
+            @"    }"
+            @"    return '';"
+            @"  };"
+            @"  const pan = readVal(%@, ['input[autocomplete=\"cc-number\"]','input[name=\"cc-number\"]','input[name*=\"cardnumber\" i]','#cc-number','[data-vcard-pan]']);"
+            @"  const cvv = readVal(%@, ['input[autocomplete=\"cc-csc\"]','input[name=\"cc-csc\"]','input[name*=\"cvv\" i]','input[name*=\"cvc\" i]','#cc-csc','[data-vcard-cvv]']);"
+            @"  const exp = readVal(%@, ['input[autocomplete=\"cc-exp\"]','input[name=\"cc-exp\"]','#cc-exp','[data-vcard-exp]']);"
+            @"  const name = readVal(%@, ['input[autocomplete=\"cc-name\"]','input[name=\"cc-name\"]','#cc-name','[data-vcard-name]']);"
+            @"  return JSON.stringify({ok: true, originHost: window.location.hostname || '', url: window.location.href || '', pan, cvv, exp, cardholderName: name});"
+            @"})()",
+            bg_js_literal(panSel), bg_js_literal(cvvSel), bg_js_literal(expSel), bg_js_literal(nameSel)];
+
+        NSDictionary *res = bg_exec_tab_js(spec, pid, asWinId, tabId, js);
+        if (![res[@"ok"] boolValue]) return buf_store_json(res);
+        NSString *valStr = res[@"value"] ?: @"";
+        NSData *d = [valStr dataUsingEncoding:NSUTF8StringEncoding];
+        if (d) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+            if ([parsed isKindOfClass:[NSDictionary class]]) return buf_store_json(parsed);
+        }
+        return buf_store_json(@{ @"ok": @NO, @"error": @"Invalid JSON returned from tab vcard read" });
+    }
+}
+
+uint64_t bgcua_sys_tab_vcard_fill(
+    uint32_t wid, int32_t pid,
+    const uint8_t *bundle_ptr, size_t bundle_len,
+    const uint8_t *title_ptr, size_t title_len,
+    const uint8_t *as_win_ptr, size_t as_win_len,
+    const uint8_t *tab_id_ptr, size_t tab_id_len,
+    const uint8_t *pan_ptr, size_t pan_len,
+    const uint8_t *exp_mm_ptr, size_t exp_mm_len,
+    const uint8_t *exp_yyyy_ptr, size_t exp_yyyy_len,
+    const uint8_t *cvv_ptr, size_t cvv_len,
+    const uint8_t *name_ptr, size_t name_len
+) {
+    @autoreleasepool {
+        NSString *bundleId = nsstr_from_slice(bundle_ptr, bundle_len);
+        NSString *title = nsstr_from_slice(title_ptr, title_len);
+        NSString *asWinId = nsstr_from_slice(as_win_ptr, as_win_len);
+        NSString *tabId = nsstr_from_slice(tab_id_ptr, tab_id_len);
+        const BgBrowserSpec *spec = bg_spec_for_bundle(bundleId);
+        if (!spec) return buf_store_json(@{ @"ok": @NO, @"error": @"Not a scriptable browser" });
+        if (asWinId.length == 0 && wid > 0 && pid > 0) {
+            asWinId = bg_resolve_as_win_id_for_cg_wid(spec, pid, wid, title) ?: @"";
+        }
+        NSString *pan = nsstr_from_slice(pan_ptr, pan_len);
+        NSString *expMm = nsstr_from_slice(exp_mm_ptr, exp_mm_len);
+        NSString *expYyyy = nsstr_from_slice(exp_yyyy_ptr, exp_yyyy_len);
+        NSString *cvv = nsstr_from_slice(cvv_ptr, cvv_len);
+        NSString *holder = nsstr_from_slice(name_ptr, name_len);
+        NSString *expYy = (expYyyy.length >= 2) ? [expYyyy substringFromIndex:(expYyyy.length - 2)] : expYyyy;
+        NSString *expCombined = [NSString stringWithFormat:@"%@/%@", expMm, expYy];
+
+        NSString *js = [NSString stringWithFormat:
+            @"(() => {"
+            @"  const setEl = (el, val) => {"
+            @"    if (!el || !val) return false;"
+            @"    el.scrollIntoView({block: 'center'});"
+            @"    el.focus?.();"
+            @"    if (el.tagName === 'SELECT') {"
+            @"      for (const opt of Array.from(el.options || [])) {"
+            @"        if (opt.value === val || opt.textContent.trim() === val || opt.value === String(parseInt(val, 10))) {"
+            @"          el.value = opt.value; break;"
+            @"        }"
+            @"      }"
+            @"    } else {"
+            @"      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
+            @"      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;"
+            @"      if (setter) setter.call(el, val); else el.value = val;"
+            @"    }"
+            @"    el.dispatchEvent(new Event('input', {bubbles: true}));"
+            @"    el.dispatchEvent(new Event('change', {bubbles: true}));"
+            @"    el.dispatchEvent(new Event('blur', {bubbles: true}));"
+            @"    return true;"
+            @"  };"
+            @"  const findOne = (selectors) => {"
+            @"    for (const q of selectors) {"
+            @"      const el = document.querySelector(q);"
+            @"      if (el) return el;"
+            @"    }"
+            @"    return null;"
+            @"  };"
+            @"  const filled = [];"
+            @"  const panEl = findOne(['input[autocomplete=\"cc-number\"]','input[name=\"cc-number\"]','input[name*=\"cardnumber\" i]','input[name*=\"card_number\" i]','input[id*=\"cc-number\" i]','input[id*=\"cardNumber\" i]','input[aria-label*=\"card number\" i]','input[placeholder*=\"card number\" i]']);"
+            @"  if (setEl(panEl, %@)) filled.push('cc-number');"
+            @"  const expEl = findOne(['input[autocomplete=\"cc-exp\"]','input[name=\"cc-exp\"]','input[id*=\"cc-exp\" i]','input[aria-label*=\"expiration\" i]','input[placeholder*=\"MM/YY\" i]']);"
+            @"  if (setEl(expEl, %@)) {"
+            @"    filled.push('cc-exp');"
+            @"  } else {"
+            @"    const emEl = findOne(['input[autocomplete=\"cc-exp-month\"]','select[autocomplete=\"cc-exp-month\"]','input[name=\"cc-exp-month\"]','select[name=\"cc-exp-month\"]']);"
+            @"    const eyEl = findOne(['input[autocomplete=\"cc-exp-year\"]','select[autocomplete=\"cc-exp-year\"]','input[name=\"cc-exp-year\"]','select[name=\"cc-exp-year\"]']);"
+            @"    if (setEl(emEl, %@)) filled.push('cc-exp-month');"
+            @"    if (setEl(eyEl, %@)) filled.push('cc-exp-year');"
+            @"  }"
+            @"  const cscEl = findOne(['input[autocomplete=\"cc-csc\"]','input[name=\"cc-csc\"]','input[name*=\"cvv\" i]','input[name*=\"cvc\" i]','input[id*=\"cc-csc\" i]','input[id*=\"cvv\" i]','input[aria-label*=\"security code\" i]','input[aria-label*=\"cvv\" i]','input[aria-label*=\"cvc\" i]']);"
+            @"  if (setEl(cscEl, %@)) filled.push('cc-csc');"
+            @"  const nameEl = findOne(['input[autocomplete=\"cc-name\"]','input[name=\"cc-name\"]','input[name*=\"cardholder\" i]','input[id*=\"cc-name\" i]','input[aria-label*=\"name on card\" i]','input[aria-label*=\"cardholder\" i]']);"
+            @"  if (setEl(nameEl, %@)) filled.push('cc-name');"
+            @"  return JSON.stringify({ok: filled.length > 0, method: 'tab_js_vcard_fill', originHost: window.location.hostname || '', filledFields: filled, error: filled.length > 0 ? '' : 'No checkout card fields found in tab'});"
+            @"})()",
+            bg_js_literal(pan), bg_js_literal(expCombined), bg_js_literal(expMm),
+            bg_js_literal(expYyyy), bg_js_literal(cvv), bg_js_literal(holder)];
+
+        BgAxGuardScope scope;
+        bg_ax_guard_begin_target(&scope, pid, wid);
+        NSDictionary *res = bg_exec_tab_js(spec, pid, asWinId, tabId, js);
+        if ([res[@"ok"] boolValue]) {
+            bg_ax_guard_end_adaptive(&scope, 100000, 300000, 100000);
+        } else {
+            bg_ax_guard_end(&scope, 10000);
+        }
+        if (![res[@"ok"] boolValue]) return buf_store_json(res);
+        NSString *valStr = res[@"value"] ?: @"";
+        NSData *d = [valStr dataUsingEncoding:NSUTF8StringEncoding];
+        if (d) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+            if ([parsed isKindOfClass:[NSDictionary class]]) return buf_store_json(parsed);
+        }
+        return buf_store_json(@{ @"ok": @NO, @"error": @"Invalid JSON returned from tab vcard fill" });
     }
 }
