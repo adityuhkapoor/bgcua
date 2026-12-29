@@ -143,12 +143,12 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_act",
-    "description": "Perform one background UI action (press, select, fill, click_at, key, scroll) without moving the cursor or stealing window focus (zero extensions). Uses direct AXPress/AXSetValue/AXSelected/AXScrollToVisible and SkyLight CGEventField 51 window-targeted events (works on occluded same-PID Chrome windows across all profiles), plus direct alternative-tab actions when tabId is provided.",
+    "description": "Perform one background UI action (press, ax_action, select, fill, click_at, key, scroll) without moving the cursor or stealing window focus (zero extensions). Supports named/custom AXActions (e.g. Catalyst context actions like 'Copy 4 Videos', 'Quick Look', 'Open', 'AXShowMenu'), direct AXPress/AXSetValue/AXSelected/AXScrollToVisible, SkyLight CGEventField 51 window-targeted events, and alternative-tab actions when tabId is provided.",
     "inputSchema": {
       "type": "object",
       "required": ["op"],
       "properties": {
-        "op": {"type": "string", "enum": ["press", "select", "fill", "click_at", "key", "scroll"]},
+        "op": {"type": "string", "enum": ["press", "ax_action", "select", "fill", "click_at", "key", "scroll"]},
         "wid": {"type": "integer"},
         "pid": {"type": "integer"},
         "app": {"type": "string"},
@@ -174,7 +174,8 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "deltaY": {"type": "integer"},
         "key": {"type": "string"},
         "modifiers": {"type": "array", "items": {"type": "string"}},
-        "delivery": {"type": "string", "enum": ["auto", "ax", "event"]}
+        "delivery": {"type": "string", "enum": ["auto", "ax", "event"]},
+        "action": {"type": "string", "description": "Named AXAction to invoke for op=ax_action (or op=press), including Catalyst custom actions like 'Copy 4 Videos', 'Quick Look', 'Open', or 'AXShowMenu'"}
       }
     }
   },
@@ -253,6 +254,17 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "merchantLock": {"type": "string", "description": "Allowed origin host (exact or *.domain.com)"},
         "currency": {"type": "string", "description": "Default USD"},
         "memo": {"type": "string", "description": "Optional redacted memo"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_clipboard",
+    "description": "Inspect the macOS clipboard (NSPasteboard) and optionally export copied media/files (QuickTime movies, MP4, PNG, JPEG, HEIC, PDF, audio) written by apps (e.g. after ax_action 'Copy 4 Videos' in Messages) directly to saveDir. Redacts sensitive text.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "saveDir": {"type": "string", "description": "Optional directory path to export binary media/document items from NSPasteboard"},
+        "maxChars": {"type": "integer", "description": "Max clipboard text characters to return (default 16000)"}
       }
     }
   },
@@ -395,6 +407,15 @@ pub fn dispatch_tool(
             }
             let outcomes = bgcua.executor.run_batch(mut state, steps, .Some(default_target), default_tab_id, stop_on_error)
             bgcua.types.encode_outcomes_json(outcomes)
+        }
+
+        "bgcua_clipboard" => {
+            let save_dir = bgcua.types.jstr(args, "saveDir") ?? ""
+            let max_chars = bgcua.types.ji32(args, "maxChars") ?? 16000i32
+            match bgcua.macos.take_buf(bgcua.macos.MacSys.clipboard_read(save_dir, max_chars)) {
+                .Some(raw) => bgcua.redact.redact_tree_json(raw),
+                .None => "{\"ok\":false,\"error\":\"Failed to read clipboard\"}",
+            }
         }
 
         "bgcua_vcard_seal" => bgcua.vcard_vault.mcp_vcard_seal(args),

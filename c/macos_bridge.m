@@ -929,6 +929,7 @@ uint64_t bgcua_sys_ax_read_text(
             (NSString *)kAXRoleAttribute,
             (NSString *)kAXValueAttribute,
             (NSString *)kAXTitleAttribute,
+            (NSString *)kAXDescriptionAttribute,
             (NSString *)kAXChildrenAttribute
         ];
         NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
@@ -968,13 +969,25 @@ uint64_t bgcua_sys_ax_read_text(
             if ([role isEqualToString:@"AXStaticText"]) {
                 NSString *s = ax_extract_value_string(a[(NSString *)kAXValueAttribute]);
                 if (!s && [a[(NSString *)kAXTitleAttribute] isKindOfClass:[NSString class]]) {
-                    s = a[(NSString *)kAXTitleAttribute];
+                    s = ax_trim_str(a[(NSString *)kAXTitleAttribute]);
+                }
+                if (!s && [a[(NSString *)kAXDescriptionAttribute] isKindOfClass:[NSString class]]) {
+                    s = ax_trim_str(a[(NSString *)kAXDescriptionAttribute]);
                 }
                 if (s.length > 0) {
                     [line appendString:@" "];
                     [line appendString:s];
                 }
                 return;
+            }
+            if ([role isEqualToString:@"AXTextArea"] || [role isEqualToString:@"AXTextField"]) {
+                NSString *s = ax_extract_value_string(a[(NSString *)kAXValueAttribute]);
+                if (s.length > 0) {
+                    flush();
+                    [line appendString:s];
+                    flush();
+                    return;
+                }
             }
             BOOL block = ![inlineRoles containsObject:role];
             if (block) flush();
@@ -989,6 +1002,9 @@ uint64_t bgcua_sys_ax_read_text(
             if (lines.count == beforeLines && line.length == beforeLineLen && [leafLabelRoles containsObject:role]) {
                 NSString *t = ax_trim_str([a[(NSString *)kAXTitleAttribute] isKindOfClass:[NSString class]]
                     ? a[(NSString *)kAXTitleAttribute] : nil);
+                if (!t && [a[(NSString *)kAXDescriptionAttribute] isKindOfClass:[NSString class]]) {
+                    t = ax_trim_str(a[(NSString *)kAXDescriptionAttribute]);
+                }
                 if (t) {
                     [line appendString:@" "];
                     [line appendString:t];
@@ -1375,6 +1391,160 @@ uint64_t bgcua_sys_ax_press(uint64_t el_handle) {
             return buf_store_json(@{ @"ok": @YES, @"actionUsed": (NSString *)kAXPressAction, @"error": @0 });
         }
         return buf_store_json(@{ @"ok": @NO, @"error": @((int)err) });
+    }
+}
+
+static NSString *bg_normalize_ax_action_label(NSString *raw) {
+    if (!raw || raw.length == 0) return @"";
+    NSString *s = raw;
+    if ([s hasPrefix:@"Name:"]) {
+        s = [s substringFromIndex:5];
+        NSRange nl = [s rangeOfString:@"\n"];
+        if (nl.location != NSNotFound) {
+            s = [s substringToIndex:nl.location];
+        }
+    }
+    NSMutableString *clean = [NSMutableString stringWithCapacity:s.length];
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar ch = [s characterAtIndex:i];
+        // Strip invisible Unicode bidi marks (LRM/RLM/isolates) common in Catalyst custom actions
+        if (ch == 0x200E || ch == 0x200F || ch == 0x202A || ch == 0x202B ||
+            ch == 0x202C || ch == 0x202D || ch == 0x202E || ch == 0x2066 ||
+            ch == 0x2067 || ch == 0x2068 || ch == 0x2069 || ch == 0xFFFC) {
+            continue;
+        }
+        [clean appendFormat:@"%C", ch];
+    }
+    return [clean stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
+static NSString *bg_match_ax_action(NSArray<NSString *> *actions, NSString *queryRaw, NSString *queryNorm) {
+    if (!actions || actions.count == 0) return nil;
+    // 1. Exact raw match
+    for (NSString *act in actions) {
+        if ([act isEqualToString:queryRaw]) return act;
+    }
+    // 2. Case-insensitive raw match
+    NSString *queryLow = [queryRaw lowercaseString];
+    for (NSString *act in actions) {
+        if ([[act lowercaseString] isEqualToString:queryLow]) return act;
+    }
+    // 3. Exact normalized label match (handles Catalyst "Name:\u200eCopy 4 Videos\nTarget:0x0\nSelector:(null)")
+    for (NSString *act in actions) {
+        NSString *norm = [bg_normalize_ax_action_label(act) lowercaseString];
+        if ([norm isEqualToString:queryNorm]) return act;
+    }
+    // 4. Case-insensitive substring match on normalized label
+    for (NSString *act in actions) {
+        NSString *norm = [bg_normalize_ax_action_label(act) lowercaseString];
+        if (norm.length > 0 && [norm containsString:queryNorm]) return act;
+    }
+    return nil;
+}
+
+static AXUIElementRef bg_find_descendant_with_action(
+    AXUIElementRef parent,
+    NSString *queryRaw,
+    NSString *queryNorm,
+    int depth,
+    NSString * __autoreleasing *outMatched
+) {
+    if (!parent || depth > 2) return NULL;
+    CFTypeRef cfKids = NULL;
+    if (AXUIElementCopyAttributeValue(parent, kAXChildrenAttribute, &cfKids) != kAXErrorSuccess || !cfKids) {
+        return NULL;
+    }
+    id kidsObj = CFBridgingRelease(cfKids);
+    NSArray *children = [kidsObj isKindOfClass:[NSArray class]] ? (NSArray *)kidsObj : nil;
+    if (!children || children.count == 0 || children.count > 6) return NULL;
+    for (id cObj in children) {
+        AXUIElementRef child = (__bridge AXUIElementRef)cObj;
+        NSArray<NSString *> *cActs = ax_copy_actions(child);
+        NSString *m = bg_match_ax_action(cActs, queryRaw, queryNorm);
+        if (m) {
+            CFRetain(child);
+            if (outMatched) *outMatched = m;
+            return child;
+        }
+    }
+    if (depth < 2) {
+        for (id cObj in children) {
+            AXUIElementRef child = (__bridge AXUIElementRef)cObj;
+            AXUIElementRef hit = bg_find_descendant_with_action(child, queryRaw, queryNorm, depth + 1, outMatched);
+            if (hit) return hit;
+        }
+    }
+    return NULL;
+}
+
+uint64_t bgcua_sys_ax_perform_action(uint64_t el_handle, const uint8_t *action_ptr, size_t action_len) {
+    @autoreleasepool {
+        AXUIElementRef el = ax_get_handle(el_handle);
+        if (!el) return buf_store_json(@{ @"ok": @NO, @"error": @(-25200), @"message": @"Invalid AX handle" });
+        NSString *queryRaw = nsstr_from_slice(action_ptr, action_len);
+        NSString *queryNorm = [bg_normalize_ax_action_label(queryRaw) lowercaseString];
+        if (queryNorm.length == 0) {
+            return buf_store_json(@{ @"ok": @NO, @"error": @(-25201), @"message": @"action is required" });
+        }
+
+        NSArray<NSString *> *actions = ax_copy_actions(el) ?: @[];
+        NSString *matched = bg_match_ax_action(actions, queryRaw, queryNorm);
+        AXUIElementRef targetEl = el;
+        BOOL releaseTarget = NO;
+
+        // If matched wrapper node (e.g. Catalyst AXGroup around AXButton) lacks the custom action,
+        // search tight wrapper descendants (<=6 children, depth <=2) for the actionable inner node.
+        if (!matched) {
+            NSString *descMatched = nil;
+            AXUIElementRef descEl = bg_find_descendant_with_action(el, queryRaw, queryNorm, 1, &descMatched);
+            if (descEl && descMatched) {
+                targetEl = descEl;
+                matched = descMatched;
+                releaseTarget = YES;
+            }
+        }
+
+        // Allow direct standard AX* action attempt if explicitly requested
+        if (!matched && [queryRaw hasPrefix:@"AX"]) {
+            matched = queryRaw;
+        }
+        if (!matched) {
+            NSMutableArray<NSString *> *avail = [NSMutableArray arrayWithCapacity:actions.count];
+            for (NSString *act in actions) {
+                NSString *lbl = bg_normalize_ax_action_label(act);
+                [avail addObject:(lbl.length > 0 ? lbl : act)];
+            }
+            return buf_store_json(@{
+                @"ok": @NO,
+                @"error": @(-25206),
+                @"message": [NSString stringWithFormat:@"Action '%@' not available on element", queryRaw],
+                @"availableActions": avail,
+            });
+        }
+
+        BgAxGuardScope scope;
+        bg_ax_guard_begin(&scope, targetEl);
+        AXError err = AXUIElementPerformAction(targetEl, (__bridge CFStringRef)matched);
+        if (scope.isBrowser) {
+            bg_ax_guard_end_adaptive(&scope, 250000, 600000, 150000);
+        } else {
+            bg_ax_guard_end(&scope, 25000);
+        }
+        if (releaseTarget) CFRelease(targetEl);
+        NSString *usedLabel = bg_normalize_ax_action_label(matched);
+        if (err == kAXErrorSuccess) {
+            return buf_store_json(@{
+                @"ok": @YES,
+                @"actionUsed": (usedLabel.length > 0 ? usedLabel : matched),
+                @"error": @0,
+            });
+        }
+        return buf_store_json(@{
+            @"ok": @NO,
+            @"actionUsed": (usedLabel.length > 0 ? usedLabel : matched),
+            @"error": @((int)err),
+            @"message": [NSString stringWithFormat:@"AXUIElementPerformAction('%@') failed (code %d)", usedLabel.length > 0 ? usedLabel : matched, (int)err],
+        });
     }
 }
 
@@ -4707,5 +4877,146 @@ uint64_t bgcua_sys_tab_vcard_fill(
             if ([parsed isKindOfClass:[NSDictionary class]]) return buf_store_json(parsed);
         }
         return buf_store_json(@{ @"ok": @NO, @"error": @"Invalid JSON returned from tab vcard fill" });
+    }
+}
+
+uint64_t bgcua_sys_clipboard_read(
+    const uint8_t *save_dir_ptr, size_t save_dir_len,
+    int32_t max_chars
+) {
+    @autoreleasepool {
+        NSString *saveDir = [nsstr_from_slice(save_dir_ptr, save_dir_len) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (max_chars < 1) max_chars = 16000;
+
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSInteger changeCount = [pb changeCount];
+        NSArray<NSPasteboardType> *pbTypes = [pb types] ?: @[];
+        NSMutableArray<NSString *> *topTypes = [NSMutableArray arrayWithCapacity:pbTypes.count];
+        for (NSPasteboardType t in pbTypes) {
+            [topTypes addObject:(NSString *)t];
+        }
+
+        NSString *text = [pb stringForType:NSPasteboardTypeString];
+        BOOL textTruncated = NO;
+        if (text && (NSInteger)text.length > max_chars) {
+            text = [text substringToIndex:(NSUInteger)max_chars];
+            textTruncated = YES;
+        }
+
+        BOOL doSave = (saveDir.length > 0);
+        if (doSave) {
+            NSError *dirErr = nil;
+            BOOL created = [[NSFileManager defaultManager] createDirectoryAtPath:saveDir
+                                                     withIntermediateDirectories:YES
+                                                                      attributes:nil
+                                                                           error:&dirErr];
+            if (!created) {
+                return buf_store_json(@{
+                    @"ok": @NO,
+                    @"error": dirErr.localizedDescription ?: @"Failed to create saveDir",
+                });
+            }
+        }
+
+        NSArray<NSArray<NSString *> *> *mediaTypes = @[
+            @[@"com.apple.quicktime-movie", @"mov"],
+            @[@"public.mpeg-4", @"mp4"],
+            @[@"public.png", @"png"],
+            @[@"public.jpeg", @"jpg"],
+            @[@"public.heic", @"heic"],
+            @[@"com.compuserve.gif", @"gif"],
+            @[@"org.webmproject.webp", @"webp"],
+            @[@"public.tiff", @"tiff"],
+            @[@"com.adobe.pdf", @"pdf"],
+            @[@"public.mp3", @"mp3"],
+            @[@"com.apple.m4a-audio", @"m4a"],
+            @[@"com.microsoft.waveform-audio", @"wav"],
+        ];
+
+        NSArray<NSPasteboardItem *> *pbItems = [pb pasteboardItems] ?: @[];
+        NSMutableArray<NSDictionary *> *itemsOut = [NSMutableArray arrayWithCapacity:pbItems.count];
+        NSMutableSet<NSString *> *usedNames = [NSMutableSet set];
+        NSInteger savedCount = 0;
+
+        for (NSUInteger i = 0; i < pbItems.count; i++) {
+            NSPasteboardItem *item = pbItems[i];
+            NSArray<NSPasteboardType> *iTypes = [item types] ?: @[];
+            NSMutableArray<NSString *> *iTypeStrs = [NSMutableArray arrayWithCapacity:iTypes.count];
+            for (NSPasteboardType t in iTypes) {
+                [iTypeStrs addObject:(NSString *)t];
+            }
+
+            NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+            entry[@"index"] = @(i);
+            entry[@"types"] = iTypeStrs;
+
+            NSString *fileUrlStr = [item stringForType:NSPasteboardTypeFileURL];
+            if (fileUrlStr.length > 0) {
+                entry[@"fileUrl"] = fileUrlStr;
+            }
+
+            if (doSave) {
+                NSString *chosenUti = nil;
+                NSString *chosenExt = nil;
+                for (NSArray<NSString *> *pair in mediaTypes) {
+                    if ([iTypeStrs containsObject:pair[0]]) {
+                        chosenUti = pair[0];
+                        chosenExt = pair[1];
+                        break;
+                    }
+                }
+                if (chosenUti) {
+                    NSData *data = [item dataForType:chosenUti];
+                    if (data && data.length > 0) {
+                        NSString *fname = nil;
+                        if (fileUrlStr.length > 0) {
+                            NSURL *u = [NSURL URLWithString:fileUrlStr];
+                            NSString *base = [[u lastPathComponent] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                            if (base.length > 0 && ![base isEqualToString:@"."] && ![base isEqualToString:@".."] && ![base containsString:@"/"]) {
+                                fname = base;
+                            }
+                        }
+                        if (!fname) {
+                            fname = [NSString stringWithFormat:@"clipboard_item_%lu.%@", (unsigned long)i, chosenExt];
+                        }
+                        if ([usedNames containsObject:fname]) {
+                            NSString *stem = [fname stringByDeletingPathExtension];
+                            NSString *ext = [fname pathExtension];
+                            fname = ext.length > 0
+                                ? [NSString stringWithFormat:@"%@_%lu.%@", stem, (unsigned long)i, ext]
+                                : [NSString stringWithFormat:@"%@_%lu", stem, (unsigned long)i];
+                        }
+                        [usedNames addObject:fname];
+                        NSString *dest = [saveDir stringByAppendingPathComponent:fname];
+                        NSError *wErr = nil;
+                        if ([data writeToFile:dest options:NSDataWritingAtomic error:&wErr]) {
+                            entry[@"savedPath"] = dest;
+                            entry[@"uti"] = chosenUti;
+                            entry[@"bytes"] = @(data.length);
+                            savedCount++;
+                        } else {
+                            entry[@"saveError"] = wErr.localizedDescription ?: @"write failed";
+                        }
+                    }
+                }
+            }
+            [itemsOut addObject:entry];
+        }
+
+        NSMutableDictionary *res = [NSMutableDictionary dictionary];
+        res[@"ok"] = @YES;
+        res[@"changeCount"] = @(changeCount);
+        res[@"itemCount"] = @(pbItems.count);
+        res[@"types"] = topTypes;
+        res[@"items"] = itemsOut;
+        if (text) {
+            res[@"text"] = text;
+            res[@"textTruncated"] = @(textTruncated);
+        }
+        if (doSave) {
+            res[@"saveDir"] = saveDir;
+            res[@"savedCount"] = @(savedCount);
+        }
+        return buf_store_json(res);
     }
 }
