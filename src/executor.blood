@@ -153,6 +153,13 @@ pub fn resolve_type_text(text: Option<str>, value: Option<str>) -> Option<str> {
     .None
 }
 
+pub fn capture_method_or_default(method_opt: Option<str>) -> str {
+    if method_opt is .Some(m) {
+        if !m.is_empty() { return m.clone() }
+    }
+    "screencapturekit"
+}
+
 priv fn resolve_target_element(
     win: bgcua.types.WindowInfo,
     scope: str,
@@ -623,6 +630,7 @@ priv fn run_resolved(
                 let err_msg = bgcua.types.jstr(parsed, "error") ?? "Capture failed"
                 return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err_msg)
             }
+            let cap_method = capture_method_or_default(bgcua.types.jstr(parsed, "method"))
             let cap_path = bgcua.types.jstr(parsed, "path") ?? out_path
             let cap_w = bgcua.types.ji64(parsed, "width") ?? 0i64
             let cap_h = bgcua.types.ji64(parsed, "height") ?? 0i64
@@ -632,7 +640,7 @@ priv fn run_resolved(
                 op: req.op.clone(),
                 ok: true,
                 elapsed_ms: elapsed_ms(timer),
-                method: .Some("screencapturekit"),
+                method: .Some(cap_method),
                 message: .None,
                 node_json: .None,
                 tree_json: .None,

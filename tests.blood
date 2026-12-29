@@ -311,3 +311,33 @@ test "type op schema, parsing, fallback, and read-only classification" {
         assert batch_mentions_type
     }
 }
+
+test "capture method fallback preserves screencapture_l and defaults to screencapturekit" {
+    assert bgcua.executor.capture_method_or_default(.Some("screencapture_l")) == "screencapture_l"
+    assert bgcua.executor.capture_method_or_default(.Some("screencapturekit")) == "screencapturekit"
+    assert bgcua.executor.capture_method_or_default(.Some("")) == "screencapturekit"
+    assert bgcua.executor.capture_method_or_default(.None) == "screencapturekit"
+
+    let o = bgcua.types.ActionOutcome {
+        op: "capture",
+        ok: true,
+        elapsed_ms: 42.0,
+        method: .Some(bgcua.executor.capture_method_or_default(.Some("screencapture_l"))),
+        message: .None,
+        node_json: .None,
+        tree_json: .None,
+        capture_json: .Some("{\"path\":\"/tmp/test.png\",\"wid\":123,\"width\":400,\"height\":800,\"elapsedMs\":40.0}"),
+        window: .None,
+        tab_id: .None,
+        text: .None,
+        truncated: .None,
+        foreground_leak: .None,
+        error_code: .None,
+        leak_json: .None,
+    }
+    let encoded = bgcua.types.encode_outcome_json(o)
+    let parsed = std.json.Value.parse(encoded)?
+    assert (bgcua.types.jbool(parsed, "ok") ?? false) == true
+    assert (bgcua.types.jstr(parsed, "method") ?? "") == "screencapture_l"
+    assert encoded.contains("\"capture\":{\"path\":\"/tmp/test.png\",\"wid\":123,\"width\":400,\"height\":800,\"elapsedMs\":40.0}")
+}

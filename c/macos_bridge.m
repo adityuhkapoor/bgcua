@@ -1985,9 +1985,17 @@ int32_t bgcua_sys_type_text(int32_t pid, uint32_t wid, const uint8_t *text_ptr, 
             CGKeyCode kc = 0;
             bool need_shift = false;
             if (ascii_to_ansi_keycode(ch, &kc, &need_shift)) {
+                CGEventRef shift_down = NULL;
+                CGEventRef shift_up = NULL;
                 down = CGEventCreateKeyboardEvent(src, kc, true);
                 up = CGEventCreateKeyboardEvent(src, kc, false);
-                if (!down || !up) {
+                if (need_shift) {
+                    shift_down = CGEventCreateKeyboardEvent(src, (CGKeyCode)56, true);
+                    shift_up = CGEventCreateKeyboardEvent(src, (CGKeyCode)56, false);
+                }
+                if (!down || !up || (need_shift && (!shift_down || !shift_up))) {
+                    if (shift_down) CFRelease(shift_down);
+                    if (shift_up) CFRelease(shift_up);
                     if (down) CFRelease(down);
                     if (up) CFRelease(up);
                     ok = 0;
@@ -1998,10 +2006,22 @@ int32_t bgcua_sys_type_text(int32_t pid, uint32_t wid, const uint8_t *text_ptr, 
                 CGEventSetFlags(up, flags);
                 CGEventKeyboardSetUnicodeString(down, 1, &ch);
                 CGEventKeyboardSetUnicodeString(up, 1, &ch);
+                if (need_shift) {
+                    CGEventSetFlags(shift_down, kCGEventFlagMaskShift);
+                    bg_post_event(shift_down, pid, wid, false);
+                    usleep(3000);
+                }
                 bg_post_event(down, pid, wid, false);
                 usleep(3000);
                 bg_post_event(up, pid, wid, false);
                 usleep(8000);
+                if (need_shift) {
+                    CGEventSetFlags(shift_up, 0);
+                    bg_post_event(shift_up, pid, wid, false);
+                    usleep(3000);
+                }
+                if (shift_down) CFRelease(shift_down);
+                if (shift_up) CFRelease(shift_up);
                 CFRelease(down);
                 CFRelease(up);
                 continue;
@@ -2069,6 +2089,80 @@ int32_t bgcua_sys_press_key(int32_t pid, uint32_t wid, uint16_t keycode, uint64_
 // 6. Window Capture (ScreenCaptureKit + ImageIO)
 // ============================================================================
 
+static CGImageRef bg_screencapture_l_fallback(uint32_t wid, int32_t max_width, NSString **outErr) {
+    NSString *tmpPath = [NSString stringWithFormat:@"/tmp/bgcua-sc-%u-%u.png", wid, arc4random()];
+    NSString *widArg = [NSString stringWithFormat:@"%u", wid];
+    char *argv[] = {
+        (char *)"/usr/sbin/screencapture",
+        (char *)"-l", (char *)[widArg UTF8String],
+        (char *)"-x", (char *)"-o",
+        (char *)[tmpPath UTF8String],
+        NULL
+    };
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    pid_t scPid = 0;
+    int spErr = posix_spawn(&scPid, "/usr/sbin/screencapture", &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+
+    CGImageRef result = NULL;
+    if (spErr == 0 && scPid > 0) {
+        int st = 0;
+        pid_t w = 0;
+        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 3.0;
+        while ((w = waitpid(scPid, &st, WNOHANG)) == 0 || (w == -1 && errno == EINTR)) {
+            if (CFAbsoluteTimeGetCurrent() >= deadline) {
+                kill(scPid, SIGKILL);
+                while (waitpid(scPid, &st, 0) == -1 && errno == EINTR) {}
+                w = -2;
+                break;
+            }
+            usleep(10000);
+        }
+        if (w == -2) {
+            if (outErr && !*outErr) *outErr = @"screencapture -l timed out after 3000ms";
+        } else if (w == scPid && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+            struct stat sb;
+            const char *tmpC = [tmpPath fileSystemRepresentation];
+            if (tmpC && stat(tmpC, &sb) == 0 && sb.st_size > 0) {
+                NSURL *tmpUrl = [NSURL fileURLWithPath:tmpPath];
+                CGImageSourceRef srcImg = CGImageSourceCreateWithURL((__bridge CFURLRef)tmpUrl, NULL);
+                if (srcImg) {
+                    CGImageRef full = CGImageSourceCreateImageAtIndex(srcImg, 0, NULL);
+                    CFRelease(srcImg);
+                    if (full) {
+                        size_t fw = CGImageGetWidth(full);
+                        size_t fh = CGImageGetHeight(full);
+                        if (max_width > 0 && (int)fw > max_width) {
+                            double scale = (double)max_width / (double)fw;
+                            size_t tw = (size_t)max_width;
+                            size_t th = (size_t)MAX(1, (int)llround((double)fh * scale));
+                            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                            CGContextRef ctx = CGBitmapContextCreate(NULL, tw, th, 8, 0, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+                            CGColorSpaceRelease(cs);
+                            if (ctx) {
+                                CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+                                CGContextDrawImage(ctx, CGRectMake(0, 0, tw, th), full);
+                                result = CGBitmapContextCreateImage(ctx);
+                                CGContextRelease(ctx);
+                            }
+                            CGImageRelease(full);
+                        } else {
+                            result = full;
+                        }
+                    }
+                }
+            }
+        }
+    } else if (spErr != 0 && outErr && !*outErr) {
+        *outErr = [NSString stringWithFormat:@"screencapture -l spawn failed (errno %d)", spErr];
+    }
+    [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+    return result;
+}
+
 uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len, int32_t max_width) {
     @autoreleasepool {
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
@@ -2081,6 +2175,10 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
             NSApplication *app = [NSApplication sharedApplication];
             [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
         });
+
+        CGImageRef cgImage = NULL;
+        NSString *method = @"screencapturekit";
+        NSString *errMsg = nil;
 
         __block BOOL contentDone = NO;
         __block SCShareableContent *shareable = nil;
@@ -2098,110 +2196,69 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
             [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
         }
         if (!contentDone) {
-            return buf_store_json(@{ @"ok": @NO, @"error": @"ScreenCaptureKit timed out listing shareable windows" });
-        }
-
-        if (contentErr || !shareable) {
-            NSString *msg = contentErr ? contentErr.localizedDescription : @"ScreenCaptureKit content unavailable";
-            return buf_store_json(@{ @"ok": @NO, @"error": msg });
-        }
-
-        SCWindow *scWin = nil;
-        for (SCWindow *w in shareable.windows) {
-            if (w.windowID == wid) { scWin = w; break; }
-        }
-        if (!scWin) {
-            NSString *msg = [NSString stringWithFormat:@"Window %u not found in ScreenCaptureKit", wid];
-            return buf_store_json(@{ @"ok": @NO, @"error": msg });
-        }
-
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:scWin];
-        SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-        int srcW = MAX(1, (int)scWin.frame.size.width);
-        int srcH = MAX(1, (int)scWin.frame.size.height);
-        if (max_width > 0 && srcW > max_width) {
-            double scale = (double)max_width / (double)srcW;
-            cfg.width = (size_t)max_width;
-            cfg.height = (size_t)MAX(1, (int)llround((double)srcH * scale));
+            errMsg = @"ScreenCaptureKit timed out listing shareable windows";
+        } else if (contentErr || !shareable) {
+            errMsg = contentErr ? contentErr.localizedDescription : @"ScreenCaptureKit content unavailable";
         } else {
-            cfg.width = (size_t)srcW;
-            cfg.height = (size_t)srcH;
-        }
-        cfg.showsCursor = NO;
-        cfg.captureResolution = SCCaptureResolutionBest;
+            SCWindow *scWin = nil;
+            for (SCWindow *w in shareable.windows) {
+                if (w.windowID == wid) { scWin = w; break; }
+            }
+            if (!scWin) {
+                errMsg = [NSString stringWithFormat:@"Window %u not found in ScreenCaptureKit", wid];
+            } else {
+                SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:scWin];
+                SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+                int srcW = MAX(1, (int)scWin.frame.size.width);
+                int srcH = MAX(1, (int)scWin.frame.size.height);
+                if (max_width > 0 && srcW > max_width) {
+                    double scale = (double)max_width / (double)srcW;
+                    cfg.width = (size_t)max_width;
+                    cfg.height = (size_t)MAX(1, (int)llround((double)srcH * scale));
+                } else {
+                    cfg.width = (size_t)srcW;
+                    cfg.height = (size_t)srcH;
+                }
+                cfg.showsCursor = NO;
+                cfg.captureResolution = SCCaptureResolutionBest;
 
-        __block BOOL capDone = NO;
-        __block CGImageRef cgImage = NULL;
-        __block NSError *capErr = nil;
-        [SCScreenshotManager captureImageWithFilter:filter
-                                      configuration:cfg
-                                  completionHandler:^(CGImageRef image, NSError *error) {
-            if (image) cgImage = CGImageRetain(image);
-            capErr = error;
-            capDone = YES;
-        }];
-        CFAbsoluteTime capDeadline = CFAbsoluteTimeGetCurrent() + 1.5;
-        while (!capDone && CFAbsoluteTimeGetCurrent() < capDeadline) {
-            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
-        }
-
-        // Fast fallback on macOS versions where SCScreenshotManager stalls in headless/CLI subshells:
-        // `/usr/sbin/screencapture -l <wid> -o -x` captures the exact occluded window in ~50ms with zero focus change!
-        if (!cgImage) {
-            NSString *tmpPath = [NSString stringWithFormat:@"/tmp/bgcua-sc-%u-%u.png", wid, arc4random()];
-            NSString *widArg = [NSString stringWithFormat:@"%u", wid];
-            char *argv[] = {
-                (char *)"/usr/sbin/screencapture",
-                (char *)"-l", (char *)[widArg UTF8String],
-                (char *)"-o", (char *)"-x",
-                (char *)[tmpPath UTF8String],
-                NULL
-            };
-            posix_spawn_file_actions_t fa;
-            posix_spawn_file_actions_init(&fa);
-            posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-            posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-            pid_t scPid = 0;
-            if (posix_spawn(&scPid, "/usr/sbin/screencapture", &fa, NULL, argv, environ) == 0) {
-                int st = 0;
-                waitpid(scPid, &st, 0);
-                if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
-                    NSURL *tmpUrl = [NSURL fileURLWithPath:tmpPath];
-                    CGImageSourceRef srcImg = CGImageSourceCreateWithURL((__bridge CFURLRef)tmpUrl, NULL);
-                    if (srcImg) {
-                        CGImageRef full = CGImageSourceCreateImageAtIndex(srcImg, 0, NULL);
-                        CFRelease(srcImg);
-                        if (full) {
-                            size_t fw = CGImageGetWidth(full);
-                            size_t fh = CGImageGetHeight(full);
-                            if (max_width > 0 && (int)fw > max_width) {
-                                double scale = (double)max_width / (double)fw;
-                                size_t tw = (size_t)max_width;
-                                size_t th = (size_t)MAX(1, (int)llround((double)fh * scale));
-                                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-                                CGContextRef ctx = CGBitmapContextCreate(NULL, tw, th, 8, 0, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-                                CGColorSpaceRelease(cs);
-                                if (ctx) {
-                                    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-                                    CGContextDrawImage(ctx, CGRectMake(0, 0, tw, th), full);
-                                    cgImage = CGBitmapContextCreateImage(ctx);
-                                    CGContextRelease(ctx);
-                                }
-                                CGImageRelease(full);
-                            } else {
-                                cgImage = full;
-                            }
-                            capErr = nil;
-                        }
-                    }
+                __block BOOL capDone = NO;
+                __block CGImageRef scImage = NULL;
+                __block NSError *capErr = nil;
+                [SCScreenshotManager captureImageWithFilter:filter
+                                              configuration:cfg
+                                          completionHandler:^(CGImageRef image, NSError *error) {
+                    if (image) scImage = CGImageRetain(image);
+                    capErr = error;
+                    capDone = YES;
+                }];
+                CFAbsoluteTime capDeadline = CFAbsoluteTimeGetCurrent() + 1.5;
+                while (!capDone && CFAbsoluteTimeGetCurrent() < capDeadline) {
+                    [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+                }
+                if (capDone && scImage) {
+                    cgImage = scImage;
+                } else {
+                    errMsg = capErr ? capErr.localizedDescription : @"ScreenCaptureKit capture timed out";
                 }
             }
-            posix_spawn_file_actions_destroy(&fa);
-            [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
         }
 
-        if (capErr || !cgImage) {
-            NSString *msg = capErr ? capErr.localizedDescription : @"Window capture failed";
+        // Fast fallback on occluded windows or when ScreenCaptureKit fails/times out:
+        // `/usr/sbin/screencapture -l <wid> -x -o` captures the exact occluded window with zero focus change.
+        if (!cgImage) {
+            NSString *fbErr = nil;
+            cgImage = bg_screencapture_l_fallback(wid, max_width, &fbErr);
+            if (cgImage) {
+                method = @"screencapture_l";
+                errMsg = nil;
+            } else if (fbErr) {
+                errMsg = fbErr;
+            }
+        }
+
+        if (!cgImage) {
+            NSString *msg = errMsg ?: @"Window capture failed";
             return buf_store_json(@{ @"ok": @NO, @"error": msg });
         }
 
@@ -2243,6 +2300,7 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
         double elapsed = round((CFAbsoluteTimeGetCurrent() - t0) * 10000.0) / 10.0;
         return buf_store_json(@{
             @"ok": @YES,
+            @"method": method,
             @"path": outPath,
             @"wid": @(wid),
             @"width": @(imgW),
