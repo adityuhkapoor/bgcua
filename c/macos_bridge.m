@@ -2180,28 +2180,53 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
         NSString *method = @"screencapturekit";
         NSString *errMsg = nil;
 
+        NSObject *contentLock = [[NSObject alloc] init];
         __block BOOL contentDone = NO;
+        __block BOOL contentAbandoned = NO;
         __block SCShareableContent *shareable = nil;
         __block NSError *contentErr = nil;
 
         [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                    onScreenWindowsOnly:NO
                                                      completionHandler:^(SCShareableContent *content, NSError *error) {
-            shareable = content;
-            contentErr = error;
-            contentDone = YES;
+            @synchronized (contentLock) {
+                if (!contentAbandoned) {
+                    shareable = content;
+                    contentErr = error;
+                    contentDone = YES;
+                }
+            }
         }];
         CFAbsoluteTime contentDeadline = CFAbsoluteTimeGetCurrent() + 10.0;
-        while (!contentDone && CFAbsoluteTimeGetCurrent() < contentDeadline) {
+        while (CFAbsoluteTimeGetCurrent() < contentDeadline) {
+            BOOL done = NO;
+            @synchronized (contentLock) {
+                done = contentDone;
+            }
+            if (done) break;
             [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
         }
-        if (!contentDone) {
+        BOOL gotContentDone = NO;
+        SCShareableContent *localShareable = nil;
+        NSError *localContentErr = nil;
+        @synchronized (contentLock) {
+            gotContentDone = contentDone;
+            if (!contentDone) {
+                contentAbandoned = YES;
+            } else {
+                localShareable = shareable;
+                localContentErr = contentErr;
+                shareable = nil;
+                contentErr = nil;
+            }
+        }
+        if (!gotContentDone) {
             errMsg = @"ScreenCaptureKit timed out listing shareable windows";
-        } else if (contentErr || !shareable) {
-            errMsg = contentErr ? contentErr.localizedDescription : @"ScreenCaptureKit content unavailable";
+        } else if (localContentErr || !localShareable) {
+            errMsg = localContentErr ? localContentErr.localizedDescription : @"ScreenCaptureKit content unavailable";
         } else {
             SCWindow *scWin = nil;
-            for (SCWindow *w in shareable.windows) {
+            for (SCWindow *w in localShareable.windows) {
                 if (w.windowID == wid) { scWin = w; break; }
             }
             if (!scWin) {
@@ -2222,24 +2247,49 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
                 cfg.showsCursor = NO;
                 cfg.captureResolution = SCCaptureResolutionBest;
 
+                NSObject *capLock = [[NSObject alloc] init];
                 __block BOOL capDone = NO;
+                __block BOOL capAbandoned = NO;
                 __block CGImageRef scImage = NULL;
                 __block NSError *capErr = nil;
                 [SCScreenshotManager captureImageWithFilter:filter
                                               configuration:cfg
                                           completionHandler:^(CGImageRef image, NSError *error) {
-                    if (image) scImage = CGImageRetain(image);
-                    capErr = error;
-                    capDone = YES;
+                    @synchronized (capLock) {
+                        if (!capAbandoned) {
+                            if (image) scImage = CGImageRetain(image);
+                            capErr = error;
+                            capDone = YES;
+                        }
+                    }
                 }];
                 CFAbsoluteTime capDeadline = CFAbsoluteTimeGetCurrent() + 1.5;
-                while (!capDone && CFAbsoluteTimeGetCurrent() < capDeadline) {
+                while (CFAbsoluteTimeGetCurrent() < capDeadline) {
+                    BOOL done = NO;
+                    @synchronized (capLock) {
+                        done = capDone;
+                    }
+                    if (done) break;
                     [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
                 }
-                if (capDone && scImage) {
-                    cgImage = scImage;
+                BOOL gotCapDone = NO;
+                CGImageRef localScImage = NULL;
+                NSError *localCapErr = nil;
+                @synchronized (capLock) {
+                    gotCapDone = capDone;
+                    if (!capDone) {
+                        capAbandoned = YES;
+                    } else {
+                        localScImage = scImage;
+                        scImage = NULL;
+                        localCapErr = capErr;
+                        capErr = nil;
+                    }
+                }
+                if (gotCapDone && localScImage) {
+                    cgImage = localScImage;
                 } else {
-                    errMsg = capErr ? capErr.localizedDescription : @"ScreenCaptureKit capture timed out";
+                    errMsg = localCapErr ? localCapErr.localizedDescription : @"ScreenCaptureKit capture timed out";
                 }
             }
         }
