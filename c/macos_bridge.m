@@ -1873,6 +1873,68 @@ int32_t bgcua_sys_scroll_at(int32_t pid, uint32_t wid, double x, double y, int32
     return 1;
 }
 
+static bool ascii_to_ansi_keycode(unichar ch, CGKeyCode *out_kc, bool *out_shift) {
+    CGKeyCode kc = 0;
+    bool shift = false;
+    switch (ch) {
+        case 'a': case 'A': kc = 0;  shift = (ch == 'A'); break;
+        case 'b': case 'B': kc = 11; shift = (ch == 'B'); break;
+        case 'c': case 'C': kc = 8;  shift = (ch == 'C'); break;
+        case 'd': case 'D': kc = 2;  shift = (ch == 'D'); break;
+        case 'e': case 'E': kc = 14; shift = (ch == 'E'); break;
+        case 'f': case 'F': kc = 3;  shift = (ch == 'F'); break;
+        case 'g': case 'G': kc = 5;  shift = (ch == 'G'); break;
+        case 'h': case 'H': kc = 4;  shift = (ch == 'H'); break;
+        case 'i': case 'I': kc = 34; shift = (ch == 'I'); break;
+        case 'j': case 'J': kc = 38; shift = (ch == 'J'); break;
+        case 'k': case 'K': kc = 40; shift = (ch == 'K'); break;
+        case 'l': case 'L': kc = 37; shift = (ch == 'L'); break;
+        case 'm': case 'M': kc = 46; shift = (ch == 'M'); break;
+        case 'n': case 'N': kc = 45; shift = (ch == 'N'); break;
+        case 'o': case 'O': kc = 31; shift = (ch == 'O'); break;
+        case 'p': case 'P': kc = 35; shift = (ch == 'P'); break;
+        case 'q': case 'Q': kc = 12; shift = (ch == 'Q'); break;
+        case 'r': case 'R': kc = 15; shift = (ch == 'R'); break;
+        case 's': case 'S': kc = 1;  shift = (ch == 'S'); break;
+        case 't': case 'T': kc = 17; shift = (ch == 'T'); break;
+        case 'u': case 'U': kc = 32; shift = (ch == 'U'); break;
+        case 'v': case 'V': kc = 9;  shift = (ch == 'V'); break;
+        case 'w': case 'W': kc = 13; shift = (ch == 'W'); break;
+        case 'x': case 'X': kc = 7;  shift = (ch == 'X'); break;
+        case 'y': case 'Y': kc = 16; shift = (ch == 'Y'); break;
+        case 'z': case 'Z': kc = 6;  shift = (ch == 'Z'); break;
+
+        case '0': case ')': kc = 29; shift = (ch == ')'); break;
+        case '1': case '!': kc = 18; shift = (ch == '!'); break;
+        case '2': case '@': kc = 19; shift = (ch == '@'); break;
+        case '3': case '#': kc = 20; shift = (ch == '#'); break;
+        case '4': case '$': kc = 21; shift = (ch == '$'); break;
+        case '5': case '%': kc = 23; shift = (ch == '%'); break;
+        case '6': case '^': kc = 22; shift = (ch == '^'); break;
+        case '7': case '&': kc = 26; shift = (ch == '&'); break;
+        case '8': case '*': kc = 28; shift = (ch == '*'); break;
+        case '9': case '(': kc = 25; shift = (ch == '('); break;
+
+        case ' ':  kc = 49; shift = false; break;
+        case '-':  case '_': kc = 27; shift = (ch == '_'); break;
+        case '=':  case '+': kc = 24; shift = (ch == '+'); break;
+        case '[':  case '{': kc = 33; shift = (ch == '{'); break;
+        case ']':  case '}': kc = 30; shift = (ch == '}'); break;
+        case '\\': case '|': kc = 42; shift = (ch == '|'); break;
+        case ';':  case ':': kc = 41; shift = (ch == ':'); break;
+        case '\'': case '"': kc = 39; shift = (ch == '"'); break;
+        case ',':  case '<': kc = 43; shift = (ch == '<'); break;
+        case '.':  case '>': kc = 47; shift = (ch == '>'); break;
+        case '/':  case '?': kc = 44; shift = (ch == '?'); break;
+        case '`':  case '~': kc = 50; shift = (ch == '~'); break;
+        default:
+            return false;
+    }
+    if (out_kc) *out_kc = kc;
+    if (out_shift) *out_shift = shift;
+    return true;
+}
+
 int32_t bgcua_sys_type_text(int32_t pid, uint32_t wid, const uint8_t *text_ptr, size_t text_len) {
     @autoreleasepool {
         if (!text_ptr || text_len == 0) return 1;
@@ -1915,6 +1977,31 @@ int32_t bgcua_sys_type_text(int32_t pid, uint32_t wid, const uint8_t *text_ptr, 
                 usleep(10000);
                 bg_post_event(up, pid, wid, false);
                 usleep(6000);
+                CFRelease(down);
+                CFRelease(up);
+                continue;
+            }
+
+            CGKeyCode kc = 0;
+            bool need_shift = false;
+            if (ascii_to_ansi_keycode(ch, &kc, &need_shift)) {
+                down = CGEventCreateKeyboardEvent(src, kc, true);
+                up = CGEventCreateKeyboardEvent(src, kc, false);
+                if (!down || !up) {
+                    if (down) CFRelease(down);
+                    if (up) CFRelease(up);
+                    ok = 0;
+                    break;
+                }
+                CGEventFlags flags = need_shift ? kCGEventFlagMaskShift : 0;
+                CGEventSetFlags(down, flags);
+                CGEventSetFlags(up, flags);
+                CGEventKeyboardSetUnicodeString(down, 1, &ch);
+                CGEventKeyboardSetUnicodeString(up, 1, &ch);
+                bg_post_event(down, pid, wid, false);
+                usleep(3000);
+                bg_post_event(up, pid, wid, false);
+                usleep(8000);
                 CFRelease(down);
                 CFRelease(up);
                 continue;
