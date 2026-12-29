@@ -224,3 +224,80 @@ test "sleep batch and json roundtrip" {
         assert parsed.is_array() && parsed.len() == 1u64
     }
 }
+
+test "type op schema, parsing, fallback, and read-only classification" {
+    assert !bgcua.executor.is_read_only_op("type")
+
+    assert bgcua.executor.resolve_type_text(.Some("hello"), .Some("ignored")) is .Some(t) && t == "hello"
+    assert bgcua.executor.resolve_type_text(.None, .Some("fallback")) is .Some(t) && t == "fallback"
+    assert bgcua.executor.resolve_type_text(.Some(""), .Some("fallback")) is .Some(t) && t == "fallback"
+    assert bgcua.executor.resolve_type_text(.Some(""), .None).is_none()
+    assert bgcua.executor.resolve_type_text(.None, .None).is_none()
+    assert bgcua.executor.resolve_type_text(.Some(""), .Some("")).is_none()
+
+    let v_text = std.json.Value.parse("{\"op\":\"type\",\"wid\":42,\"text\":\"hello\\nworld\"}")?
+    let req_text = bgcua.types.parse_action_request(v_text, .None)
+    assert req_text is .Some(r) && r.op == "type" && (r.wid ?? 0u32) == 42u32 && (r.text ?? "") == "hello\nworld"
+
+    let v_val = std.json.Value.parse("{\"op\":\"type\",\"value\":\"from value\"}")?
+    let req_val = bgcua.types.parse_action_request(v_val, .None)
+    assert req_val is .Some(r) && r.op == "type" && bgcua.executor.resolve_type_text(r.text, r.value) is .Some(s) && s == "from value"
+
+    let batch_json = std.json.Value.parse("{\"steps\":[{\"op\":\"type\",\"text\":\"abc\"},{\"op\":\"key\",\"key\":\"Return\"}]}")?
+    match batch_json.get_view("steps") {
+        .Some(sv) => {
+            assert sv.len() == 2u64
+            let s0 = sv.at_view(0u64)
+            assert s0 is .Some(item) && bgcua.types.parse_action_request(item, .None) is .Some(r0) && r0.op == "type" && (r0.text ?? "") == "abc"
+        }
+        .None => assert false
+    }
+
+    provide { std.sys.Host, bgcua.macos.MacSys } {
+        let state = bgcua.types.BridgeState.new()
+        let list = bgcua.mcp.handle_rpc_line(mut state, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\",\"params\":{}}")
+        let parsed = std.json.Value.parse(list ?? "")?
+        let has_type_enum = false
+        let batch_mentions_type = false
+        match parsed.get_view("result") {
+            .Some(rv) => match rv.get_view("tools") {
+                .Some(tv) => {
+                    let i: u64 = 0u64
+                    while i < tv.len() {
+                        if tv.at_view(i) is .Some(tool) {
+                            let tname = bgcua.types.jstr(tool, "name") ?? ""
+                            if tname == "bgcua_act" {
+                                if tool.get_view("inputSchema") is .Some(sc) {
+                                    if sc.get_view("properties") is .Some(pr) {
+                                        if pr.get_view("op") is .Some(op_prop) {
+                                            if op_prop.get_view("enum") is .Some(en) {
+                                                let j: u64 = 0u64
+                                                while j < en.len() {
+                                                    if en.at_view(j) is .Some(ev) {
+                                                        if (ev.as_str() ?? "") == "type" {
+                                                            has_type_enum = true
+                                                        }
+                                                    }
+                                                    j = j + 1u64
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if tname == "bgcua_batch" {
+                                let desc = bgcua.types.jstr(tool, "description") ?? ""
+                                batch_mentions_type = desc.contains("type")
+                            }
+                        }
+                        i = i + 1u64
+                    }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        assert has_type_enum
+        assert batch_mentions_type
+    }
+}

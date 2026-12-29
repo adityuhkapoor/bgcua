@@ -143,12 +143,12 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_act",
-    "description": "Perform one background UI action (press, select, fill, click_at, key, scroll) without moving the cursor or stealing window focus (zero extensions). Uses direct AXPress/AXSetValue/AXSelected/AXScrollToVisible and SkyLight CGEventField 51 window-targeted events (works on occluded same-PID Chrome windows across all profiles), plus direct alternative-tab actions when tabId is provided.",
+    "description": "Perform one background UI action (press, select, fill, click_at, key, type, scroll) without moving the cursor or stealing window focus (zero extensions). Uses direct AXPress/AXSetValue/AXSelected/AXScrollToVisible and SkyLight CGEventField 51 window-targeted events (works on occluded same-PID Chrome windows across all profiles), plus direct alternative-tab actions when tabId is provided.",
     "inputSchema": {
       "type": "object",
       "required": ["op"],
       "properties": {
-        "op": {"type": "string", "enum": ["press", "select", "fill", "click_at", "key", "scroll"]},
+        "op": {"type": "string", "enum": ["press", "select", "fill", "click_at", "key", "type", "scroll"]},
         "wid": {"type": "integer"},
         "pid": {"type": "integer"},
         "app": {"type": "string"},
@@ -161,10 +161,10 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "snapshotId": {"type": "string"},
         "id": {"type": "string", "description": "Element ID from bgcua_tree (e.g. e12)"},
         "role": {"type": "string"},
-        "text": {"type": "string", "description": "Case-insensitive text match if id omitted (supports pipe-separated alternatives like 'Saved|Updated')"},
+        "text": {"type": "string", "description": "Case-insensitive text match if id omitted (supports pipe-separated alternatives like 'Saved|Updated'); text to type for op=type"},
         "exactText": {"type": "string"},
         "nth": {"type": "integer"},
-        "value": {"type": "string"},
+        "value": {"type": "string", "description": "Value to set for op=fill (or fallback text for op=type)"},
         "selected": {"type": "boolean", "description": "Target state for op=select (default true)"},
         "x": {"type": "number", "description": "Window-relative X for click_at/scroll"},
         "y": {"type": "number", "description": "Window-relative Y for click_at/scroll"},
@@ -202,7 +202,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_batch",
-    "description": "Execute a deterministic multi-step background UI sequence (open, navigate, text, close, press, select, fill, wait_for, wait_gone, tree, capture, key, scroll, click_at, sleep) in ONE tool call with zero LLM round trips and zero cursor/focus stealing. Steps after an open automatically target the window (and tabId in mode='tab') it created.",
+    "description": "Execute a deterministic multi-step background UI sequence (open, navigate, text, close, press, select, fill, wait_for, wait_gone, tree, capture, key, type, scroll, click_at, sleep) in ONE tool call with zero LLM round trips and zero cursor/focus stealing. Steps after an open automatically target the window (and tabId in mode='tab') it created.",
     "inputSchema": {
       "type": "object",
       "required": ["steps"],

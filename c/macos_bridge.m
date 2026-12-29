@@ -1875,24 +1875,74 @@ int32_t bgcua_sys_scroll_at(int32_t pid, uint32_t wid, double x, double y, int32
 
 int32_t bgcua_sys_type_text(int32_t pid, uint32_t wid, const uint8_t *text_ptr, size_t text_len) {
     @autoreleasepool {
+        if (!text_ptr || text_len == 0) return 1;
+
+        BgFocusSnap front = bg_focus_snapshot();
+        // Never disrupt the user if they are actively typing in a DIFFERENT window of the same app/browser!
+        if (front.valid && front.pid == pid && front.wid != wid) {
+            return -2;
+        }
+
+        NSString *text = nsstr_from_slice(text_ptr, text_len);
+        NSUInteger len = text.length;
+        if (len == 0) return 0;
+
         BgAxGuardScope scope;
         bg_ax_guard_begin_target(&scope, pid, wid);
-        NSString *text = nsstr_from_slice(text_ptr, text_len);
         CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
         int32_t ok = 1;
-        NSUInteger len = text.length;
         for (NSUInteger i = 0; i < len; i++) {
             UniChar ch = [text characterAtIndex:i];
-            CGEventRef down = CGEventCreateKeyboardEvent(src, 0, true);
-            CGEventRef up = CGEventCreateKeyboardEvent(src, 0, false);
+            CGEventRef down = NULL;
+            CGEventRef up = NULL;
+
+            if (ch == '\r' || ch == '\n' || ch == '\t') {
+                if (ch == '\r' && (i + 1 < len) && [text characterAtIndex:i + 1] == '\n') {
+                    i++;
+                }
+                CGKeyCode kc = (ch == '\t') ? 48 : 36;
+                down = CGEventCreateKeyboardEvent(src, kc, true);
+                up = CGEventCreateKeyboardEvent(src, kc, false);
+                if (!down || !up) {
+                    if (down) CFRelease(down);
+                    if (up) CFRelease(up);
+                    ok = 0;
+                    break;
+                }
+                CGEventSetFlags(down, 0);
+                CGEventSetFlags(up, 0);
+                bg_post_event(down, pid, wid, false);
+                usleep(10000);
+                bg_post_event(up, pid, wid, false);
+                usleep(6000);
+                CFRelease(down);
+                CFRelease(up);
+                continue;
+            }
+
+            down = CGEventCreateKeyboardEvent(src, 0, true);
+            up = CGEventCreateKeyboardEvent(src, 0, false);
             if (!down || !up) {
                 if (down) CFRelease(down);
                 if (up) CFRelease(up);
                 ok = 0;
                 break;
             }
-            CGEventKeyboardSetUnicodeString(down, 1, &ch);
-            CGEventKeyboardSetUnicodeString(up, 1, &ch);
+            UniChar buf[2];
+            UniCharCount count = 1;
+            buf[0] = ch;
+            if (CFStringIsSurrogateHighCharacter(ch) && (i + 1 < len)) {
+                UniChar lo = [text characterAtIndex:i + 1];
+                if (CFStringIsSurrogateLowCharacter(lo)) {
+                    buf[1] = lo;
+                    count = 2;
+                    i++;
+                }
+            }
+            CGEventSetFlags(down, 0);
+            CGEventSetFlags(up, 0);
+            CGEventKeyboardSetUnicodeString(down, count, buf);
+            CGEventKeyboardSetUnicodeString(up, count, buf);
             bg_post_event(down, pid, wid, false);
             usleep(3000);
             bg_post_event(up, pid, wid, false);

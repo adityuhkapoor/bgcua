@@ -143,6 +143,16 @@ pub fn is_blocked_cmd_n(key: str, modifiers: Vec<str>) -> bool {
     false
 }
 
+pub fn resolve_type_text(text: Option<str>, value: Option<str>) -> Option<str> {
+    if text is .Some(t) {
+        if !t.is_empty() { return .Some(t.clone()) }
+    }
+    if value is .Some(v) {
+        if !v.is_empty() { return .Some(v.clone()) }
+    }
+    .None
+}
+
 priv fn resolve_target_element(
     win: bgcua.types.WindowInfo,
     scope: str,
@@ -893,10 +903,16 @@ priv fn run_resolved(
             let _ = do_ax_press(hit.handle)
             let _ = bgcua.macos.MacSys.ax_focus(hit.handle)
             let _ = bgcua.macos.press_key_named(target_pid, win.wid, "a", ["cmd"])
-            let ok = bgcua.macos.MacSys.type_text(target_pid, win.wid, val) != 0i32
+            let type_res = bgcua.macos.MacSys.type_text(target_pid, win.wid, val)
+            let ok = type_res == 1i32
+            let msg: Option<str> = if type_res == -2i32 {
+                .Some("Refused raw typing to background window while user is actively typing in another window of the same PID")
+            } else {
+                .None
+            }
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
-                method: .Some("cg_pid_type(pid=$target_pid)"), message: .None, node_json: .Some(hit.info_json.clone()),
+                method: .Some("cg_pid_type(pid=$target_pid)"), message: msg, node_json: .Some(hit.info_json.clone()),
                 tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
             }
         }
@@ -1014,6 +1030,34 @@ priv fn run_resolved(
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                 method: .Some("cg_wid_key(wid=${win.wid})"), message: .Some("Failed to send key $k"),
+                node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+            }
+        }
+
+        "type" => {
+            let .Some(txt) = resolve_type_text(req.text, req.value) else {
+                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "text required")
+            }
+            // Background-safe Field-51 window-targeted Unicode typing to win.wid.
+            // macOS bridge guards against disrupting the user if they are actively typing
+            // in a different window of the same PID (returns -2).
+            let res = bgcua.macos.MacSys.type_text(win.pid, win.wid, txt)
+            if res == 1i32 {
+                return bgcua.types.ActionOutcome {
+                    op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                    method: .Some("cg_wid_type(wid=${win.wid})"), message: .None,
+                    node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+                }
+            }
+            if res == -2i32 {
+                return bgcua.types.ActionOutcome.fail_msg(
+                    req.op, elapsed_ms(timer),
+                    "Refused raw typing to background window while user is actively typing in another window of the same PID",
+                )
+            }
+            bgcua.types.ActionOutcome {
+                op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
+                method: .Some("cg_wid_type(wid=${win.wid})"), message: .Some("Failed to type text into wid ${win.wid}"),
                 node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
             }
         }
