@@ -902,8 +902,12 @@ priv fn run_resolved(
             let target_pid = if el_pid > 0i32 { el_pid } else { win.pid }
             let _ = do_ax_press(hit.handle)
             let _ = bgcua.macos.MacSys.ax_focus(hit.handle)
-            let _ = bgcua.macos.press_key_named(target_pid, win.wid, "a", ["cmd"])
-            let type_res = bgcua.macos.MacSys.type_text(target_pid, win.wid, val)
+            let key_res = bgcua.macos.press_key_bg_named(target_pid, win.wid, win.title, "a", ["cmd"])
+            let type_res: i32 = if key_res == -2i32 {
+                -2i32
+            } else {
+                bgcua.macos.MacSys.type_text(target_pid, win.wid, val)
+            }
             let ok = type_res == 1i32
             let msg: Option<str> = if type_res == -2i32 {
                 .Some("Refused raw typing to background window while user is actively typing in another window of the same PID")

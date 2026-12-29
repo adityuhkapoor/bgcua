@@ -60,6 +60,16 @@ test "macos keycodes and modifiers" {
     assert bgcua.macos.key_code_for("Return") is .Some(c) && c == 36u16
     assert bgcua.macos.key_code_for("escape") is .Some(c) && c == 53u16
     assert bgcua.macos.key_code_for("a") is .Some(c) && c == 0u16
+    assert bgcua.macos.key_code_for("0") is .Some(c) && c == 29u16
+    assert bgcua.macos.key_code_for("1") is .Some(c) && c == 18u16
+    assert bgcua.macos.key_code_for("2") is .Some(c) && c == 19u16
+    assert bgcua.macos.key_code_for("3") is .Some(c) && c == 20u16
+    assert bgcua.macos.key_code_for("4") is .Some(c) && c == 21u16
+    assert bgcua.macos.key_code_for("5") is .Some(c) && c == 23u16
+    assert bgcua.macos.key_code_for("6") is .Some(c) && c == 22u16
+    assert bgcua.macos.key_code_for("7") is .Some(c) && c == 26u16
+    assert bgcua.macos.key_code_for("8") is .Some(c) && c == 28u16
+    assert bgcua.macos.key_code_for("9") is .Some(c) && c == 25u16
     assert bgcua.macos.modifier_mask_for(["cmd", "shift"]) == (0x100000u64 | 0x20000u64)
 }
 
