@@ -435,7 +435,7 @@ priv fn run_resolved(
                             method: .Some("tab_js"), message: .None,
                             node_json: .None, tree_json: .None, capture_json: .None,
                             window: .None, tab_id: .Some(tid.clone()),
-                            text: .Some(bgcua.types.jstr(parsed, "text") ?? ""),
+                            text: .Some(bgcua.redact.redact_sensitive_text(bgcua.types.jstr(parsed, "text") ?? "")),
                             truncated: .Some(bgcua.types.jbool(parsed, "truncated") ?? false),
                             foreground_leak: .None, error_code: .None, leak_json: .None,
                         }
@@ -524,7 +524,7 @@ priv fn run_resolved(
                     method: .Some("ax"),
                     message: .None,
                     node_json: .None,
-                    tree_json: .Some(tree_json),
+                    tree_json: .Some(bgcua.redact.redact_tree_json(tree_json)),
                     capture_json: .None,
                     window: .None,
                     tab_id: .None,
@@ -564,7 +564,7 @@ priv fn run_resolved(
                 capture_json: .None,
                 window: .None,
                 tab_id: .None,
-                text: .Some(bgcua.types.jstr(parsed, "text") ?? ""),
+                text: .Some(bgcua.redact.redact_sensitive_text(bgcua.types.jstr(parsed, "text") ?? "")),
                 truncated: .Some(bgcua.types.jbool(parsed, "truncated") ?? false),
                 foreground_leak: .None,
                 error_code: .None,
@@ -658,7 +658,7 @@ priv fn run_resolved(
                                 elapsed_ms: elapsed_ms(timer),
                                 method: .Some("ax_poll"),
                                 message: .None,
-                                node_json: .Some(hit.info_json),
+                                node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json)),
                                 tree_json: .None,
                                 capture_json: .None,
                                 window: .None,
@@ -716,14 +716,14 @@ priv fn run_resolved(
                 if ok {
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                        method: .Some("ax:$act"), message: .None, node_json: .Some(hit.info_json.clone()),
+                        method: .Some("ax:$act"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
                         tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
                     }
                 }
                 if mode == "ax" {
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
-                        method: .None, message: .Some("AXPress failed (code $err)"), node_json: .Some(hit.info_json.clone()),
+                        method: .None, message: .Some("AXPress failed (code $err)"), node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
                         tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
                     }
                 }
@@ -743,7 +743,7 @@ priv fn run_resolved(
                         if js_ok {
                             return bgcua.types.ActionOutcome {
                                 op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                                method: .Some("tab:$js_m"), message: .None, node_json: .Some(hit.info_json.clone()),
+                                method: .Some("tab:$js_m"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
                                 tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
                             }
                         }
@@ -753,14 +753,14 @@ priv fn run_resolved(
                     if ok {
                         return bgcua.types.ActionOutcome {
                             op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                            method: .Some("ax:$act"), message: .None, node_json: .Some(hit.info_json.clone()),
+                            method: .Some("ax:$act"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
                             tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
                         }
                     }
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                         method: .None, message: .Some("Refused raw pointer click on browser window occluded by another window of the same PID"),
-                        node_json: .Some(hit.info_json.clone()),
+                        node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
                         tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
                     }
                 }
@@ -774,7 +774,7 @@ priv fn run_resolved(
                 return bgcua.types.ActionOutcome {
                     op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                     method: .Some("cg_pid_click($icx,$icy,pid=$target_pid)"), message: .None,
-                    node_json: .Some(hit.info_json.clone()),
+                    node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
                     tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
                 }
             }
@@ -782,7 +782,7 @@ priv fn run_resolved(
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                 method: .None, message: .Some("AXPress failed and element has no rect"),
-                node_json: .Some(hit.info_json.clone()),
+                node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
                 tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
             }
         }
@@ -800,14 +800,14 @@ priv fn run_resolved(
                 if ok {
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                        method: .Some(method.clone()), message: .None, node_json: .Some(hit.info_json.clone()),
+                        method: .Some(method.clone()), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
                         tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
                     }
                 }
                 if mode == "ax" {
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
-                        method: .None, message: .Some("AXSelected failed (code $err)"), node_json: .Some(hit.info_json.clone()),
+                        method: .None, message: .Some("AXSelected failed (code $err)"), node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
                         tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
                     }
                 }
@@ -815,7 +815,7 @@ priv fn run_resolved(
                 if pok {
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                        method: .Some("ax:$pact"), message: .None, node_json: .Some(hit.info_json.clone()),
+                        method: .Some("ax:$pact"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
                         tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
                     }
                 }
@@ -836,7 +836,7 @@ priv fn run_resolved(
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                         method: .Some("cg_pid_click($icx,$icy,pid=$target_pid)"), message: .None,
-                        node_json: .Some(hit.info_json.clone()),
+                        node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
                         tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
                     }
                 }
@@ -844,7 +844,7 @@ priv fn run_resolved(
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                 method: .None, message: .Some("AXSelected failed for element"),
-                node_json: .Some(hit.info_json.clone()),
+                node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
                 tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
             }
         }
@@ -865,7 +865,7 @@ priv fn run_resolved(
                 }
                 return bgcua.types.ActionOutcome {
                     op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                    method: .Some("ax:AXSetValue"), message: .None, node_json: .Some(hit.info_json.clone()),
+                    method: .Some("ax:AXSetValue"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
                     tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
                 }
             }
@@ -881,7 +881,7 @@ priv fn run_resolved(
                 if js_ok {
                     return bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                        method: .Some("tab:$js_m"), message: .None, node_json: .Some(hit.info_json.clone()),
+                        method: .Some("tab:$js_m"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
                         tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
                     }
                 }
@@ -896,7 +896,7 @@ priv fn run_resolved(
             let ok = bgcua.macos.MacSys.type_text(target_pid, win.wid, val) != 0i32
             bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
-                method: .Some("cg_pid_type(pid=$target_pid)"), message: .None, node_json: .Some(hit.info_json.clone()),
+                method: .Some("cg_pid_type(pid=$target_pid)"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
                 tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
             }
         }

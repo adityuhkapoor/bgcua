@@ -3,7 +3,7 @@ namespace bgcua.mcp
 pub const SERVER_NAME: str = "bgcua"
 pub const SERVER_VERSION: str = "2.0.0"
 
-// 12-tool zero-extension MCP tools/list schema (multi-browser, multi-profile, alternative-tab)
+// 14-tool zero-extension MCP tools/list schema (multi-browser, multi-profile, alternative-tab, zero-leak vcard vault)
 pub const TOOLS_SCHEMA_JSON: str = r#"[
   {
     "name": "bgcua_profiles",
@@ -220,6 +220,62 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         }
       }
     }
+  },
+  {
+    "name": "bgcua_vcard_seal",
+    "description": "Seal a virtual payment card into the AES-256-GCM encrypted vault (32-byte master key in macOS Keychain, bound to card_id|merchant_lock AAD) after macOS Touch ID approval. Accepts either a target browser window selector (reads payment input fields directly in native memory without returning them to stdout) or structured card fields (pan, cvv, expMonth, expYear). Validates Luhn-10, stores ONLY sealed ciphertext on disk, and returns strictly redacted metadata (ZERO PAN/CVV).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "profile": {"type": "string", "description": "Vault profile name (default 'default'; Keychain account 'profile:<name>')"},
+        "vaultPath": {"type": "string", "description": "Optional custom encrypted vault file path"},
+        "wid": {"type": "integer", "description": "Optional browser window ID to read card inputs directly in native memory"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "browser": {"type": "string"},
+        "browserProfile": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "tabId": {"type": "string"},
+        "panSelector": {"type": "string", "description": "Optional CSS selector for PAN field in tab"},
+        "cvvSelector": {"type": "string", "description": "Optional CSS selector for CVV field in tab"},
+        "expSelector": {"type": "string", "description": "Optional CSS selector for expiry field in tab"},
+        "nameSelector": {"type": "string", "description": "Optional CSS selector for cardholder name field in tab"},
+        "pan": {"type": "string", "description": "Card PAN (validated with Luhn-10, encrypted immediately, never echoed)"},
+        "cvv": {"type": "string", "description": "3-4 digit security code (encrypted immediately, never echoed)"},
+        "expMonth": {"type": "integer", "description": "Expiration month (1-12)"},
+        "expYear": {"type": "integer", "description": "4-digit expiration year"},
+        "exp": {"type": "string", "description": "Optional MM/YY or MM/YYYY expiration string"},
+        "cardholderName": {"type": "string"},
+        "spendLimitCents": {"type": "integer", "description": "Maximum spend limit in cents (default 5000)"},
+        "ttlSeconds": {"type": "integer", "description": "Card TTL in seconds (default 86400 = 1 day)"},
+        "oneTime": {"type": "boolean", "description": "Auto-consume after first fill (default true)"},
+        "maxUses": {"type": "integer", "description": "Maximum allowed fills (default 1 when oneTime=true)"},
+        "merchantLock": {"type": "string", "description": "Allowed origin host (exact or *.domain.com)"},
+        "currency": {"type": "string", "description": "Default USD"},
+        "memo": {"type": "string", "description": "Optional redacted memo"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_vcard_fill",
+    "description": "Decrypt a sealed virtual card strictly in native memory after macOS Touch ID approval, verify Active status, TTL, spend limit, and merchantLock against the target tab's live URL origin, fill checkout fields (cc-number, cc-exp, cc-csc, cc-name) via DOM/AX, immediately transition oneTime cards to Consumed, and return a strictly redacted receipt (last4 only, ZERO PAN/CVV).",
+    "inputSchema": {
+      "type": "object",
+      "required": ["cardId"],
+      "properties": {
+        "cardId": {"type": "string", "description": "Sealed virtual card ID returned by bgcua_vcard_seal"},
+        "profile": {"type": "string", "description": "Vault profile name (default 'default')"},
+        "vaultPath": {"type": "string", "description": "Optional custom encrypted vault file path"},
+        "amountCents": {"type": "integer", "description": "Checkout amount in cents checked against spendLimitCents"},
+        "wid": {"type": "integer"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "browser": {"type": "string"},
+        "browserProfile": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "tabId": {"type": "string"}
+      }
+    }
   }
 ]"#
 
@@ -236,7 +292,7 @@ pub fn dispatch_tool(
     mut state: bgcua.types.BridgeState,
     name: str,
     args: std.json.Value,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bgcua.macos.MacSys } {
     match name {
         "bgcua_profiles" => {
             let browser = bgcua.types.jstr(args, "browser")
@@ -281,7 +337,7 @@ pub fn dispatch_tool(
             match bgcua.macos.take_buf(bgcua.macos.MacSys.ax_tree(
                 win.wid, win.pid, win.title, scope, io_flag, filter, max_depth, max_nodes,
             )) {
-                .Some(tree_json) => tree_json,
+                .Some(tree_json) => bgcua.redact.redact_tree_json(tree_json),
                 .None => "{\"ok\":false,\"error\":\"AX tree failed for wid ${win.wid}\"}",
             }
         }
@@ -341,6 +397,10 @@ pub fn dispatch_tool(
             bgcua.types.encode_outcomes_json(outcomes)
         }
 
+        "bgcua_vcard_seal" => bgcua.vcard_vault.mcp_vcard_seal(args),
+
+        "bgcua_vcard_fill" => bgcua.vcard_vault.mcp_vcard_fill(args),
+
         _ => "{\"ok\":false,\"error\":\"Unknown tool $name\"}",
     }
 }
@@ -348,7 +408,7 @@ pub fn dispatch_tool(
 pub fn handle_rpc_line(
     mut state: bgcua.types.BridgeState,
     line: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bgcua.macos.MacSys } {
     let trimmed = line.trim()
     if trimmed.is_empty() || trimmed.starts_with("Content-Length:") {
         return .None
@@ -425,7 +485,7 @@ priv fn bytes_to_str_opt(b: std.bytes.Bytes) -> Option<str> {
     try { Option.Some(b.to_str()?) } catch { std.Malformed { .. } => Option.None }
 }
 
-pub fn run_stdio_server(mut state: bgcua.types.BridgeState) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+pub fn run_stdio_server(mut state: bgcua.types.BridgeState) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bgcua.macos.MacSys } {
     let pending = std.bytes.Bytes.with_capacity(4096u64)
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
 
