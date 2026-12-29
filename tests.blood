@@ -175,7 +175,7 @@ test "deterministic foreground leak classifier and loud outcome encoding" {
     assert encoded.contains("\"action\":\"FILE_BGCUA_PR\"")
 }
 
-test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" {
+test "mcp json-rpc initialize, ping, tools/list (15 tools), and unknown method" {
     provide { std.sys.Host, bgcua.macos.MacSys } {
         let state = bgcua.types.BridgeState.new()
         let init_resp = bgcua.mcp.handle_rpc_line(
@@ -198,6 +198,7 @@ test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" 
         let list_str = list ?? ""
         assert list_str.contains("bgcua_profiles")
         assert list_str.contains("bgcua_tabs")
+        assert list_str.contains("bgcua_clipboard")
         assert list_str.contains("bgcua_vcard_seal")
         assert list_str.contains("bgcua_vcard_fill")
         assert !list_str.contains("BrowserMCP")
@@ -209,7 +210,8 @@ test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" 
             },
             .None => 0u64,
         }
-        assert tools_len == 14u64
+        assert tools_len == 15u64
+        assert bgcua.cli_tool_name("clipboard") is .Some(n0) && n0 == "bgcua_clipboard"
         assert bgcua.cli_tool_name("vcard_seal") is .Some(n1) && n1 == "bgcua_vcard_seal"
         assert bgcua.cli_tool_name("vcard_fill") is .Some(n2) && n2 == "bgcua_vcard_fill"
     }
@@ -580,4 +582,32 @@ test "vcard vault zero plaintext on disk, biometric gate, merchant lock, spend l
         let bio_av = bgcua.macos.biometric_available()
         assert bio_av >= 0i32 && bio_av <= 2i32
     }
+}
+
+test "redaction does not corrupt floating-point JSON decimals while still redacting Luhn PANs" {
+    let float_json = "{\"elapsedMs\":64.000000000000003,\"returned\":4}"
+    let kept = bgcua.redact.redact_sensitive_text(float_json)
+    assert kept == float_json
+
+    let pan_json = "{\"value\":\"4242424242424242\",\"elapsedMs\":44.100000000000003}"
+    let masked = bgcua.redact.redact_sensitive_text(pan_json)
+    assert masked.contains("[REDACTED_PAN_••••4242]")
+    assert masked.contains("44.100000000000003")
+}
+
+test "parse_action_request parses ax_action op and named action parameter" {
+    let raw = "{\"op\":\"ax_action\",\"wid\":36314,\"text\":\"4 attachments\",\"action\":\"Copy 4 Videos\"}"
+    let v = try { std.json.Value.parse(raw)? } catch { _ => { assert false; return } }
+    let .Some(req) = bgcua.types.parse_action_request(v, .None) else { assert false; return }
+    assert req.op == "ax_action"
+    assert req.wid is .Some(w) && w == 36314u32
+    assert req.action is .Some(a) && a == "Copy 4 Videos"
+}
+
+test "MCP tools schema and CLI routing expose ax_action and bgcua_clipboard" {
+    let schema = bgcua.mcp.compact_tools_schema()
+    assert schema != "[]"
+    assert schema.contains("\"ax_action\"")
+    assert schema.contains("\"bgcua_clipboard\"")
+    assert schema.contains("\"saveDir\"")
 }

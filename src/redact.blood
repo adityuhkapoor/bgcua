@@ -381,7 +381,9 @@ pub fn redact_sensitive_text(s: str) -> str {
                 }
             }
             let dv = digits.view_of()
-            if luhn_check_digits_slice(dv, 13u64, 19u64) {
+            // Never redact fractional digits of a floating-point number (e.g. elapsedMs: 64.123456789000003)
+            let is_decimal_fraction = i >= 2u64 && s.byte(i - 1u64) == 46u8 && is_ascii_digit(s.byte(i - 2u64))
+            if !is_decimal_fraction && luhn_check_digits_slice(dv, 13u64, 19u64) {
                 out.push_str("[REDACTED_PAN_••••")
                 let l4_start = dv.len() - 4u64
                 let k = l4_start

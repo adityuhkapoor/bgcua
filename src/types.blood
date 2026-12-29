@@ -71,6 +71,7 @@ pub struct ActionRequest {
     pub key: Option<str>,
     pub modifiers: Vec<str>,
     pub delivery: Option<str>,
+    pub action: Option<str>,
     pub timeout_ms: Option<i64>,
     pub filter: Option<str>,
     pub interactive_only: Option<bool>,
@@ -114,6 +115,7 @@ pub fn ActionRequest.new(op: str) -> ActionRequest {
         key: .None,
         modifiers: [],
         delivery: .None,
+        action: .None,
         timeout_ms: .None,
         filter: .None,
         interactive_only: .None,
@@ -502,6 +504,7 @@ pub fn parse_action_request(v: std.json.Value, forced_op: Option<str>) -> Option
     req.key = jstr(v, "key")
     req.modifiers = jstr_vec(v, "modifiers")
     req.delivery = jstr(v, "delivery")
+    req.action = jstr(v, "action")
     req.timeout_ms = ji64(v, "timeoutMs")
     req.filter = jstr(v, "filter")
     req.interactive_only = jbool(v, "interactiveOnly")

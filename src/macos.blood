@@ -73,6 +73,7 @@ pub shareable extern service MacSys {
 
     fn ax_release(el_handle: u64) = "bgcua_sys_ax_release";
     fn ax_press(el_handle: u64) -> u64 = "bgcua_sys_ax_press";
+    fn ax_perform_action(el_handle: u64, action: [u8]) -> u64 = "bgcua_sys_ax_perform_action";
     fn ax_select(el_handle: u64, selected: i32) -> u64 = "bgcua_sys_ax_select";
     fn ax_set_value(el_handle: u64, val: [u8]) -> i32 = "bgcua_sys_ax_set_value";
     fn ax_focus(el_handle: u64) -> i32 = "bgcua_sys_ax_focus";
@@ -108,6 +109,9 @@ pub shareable extern service MacSys {
 
     // ScreenCaptureKit capture
     fn capture(wid: u32, out_path: [u8], max_width: i32) -> u64 = "bgcua_sys_capture";
+
+    // macOS pasteboard inspection & media export
+    fn clipboard_read(save_dir: [u8], max_chars: i32) -> u64 = "bgcua_sys_clipboard_read";
 
     // Native multi-browser, multi-profile & alternative-tab engine (zero extensions / zero BrowserMCP)
     fn list_profiles(browser: [u8]) -> u64 = "bgcua_sys_list_profiles";
