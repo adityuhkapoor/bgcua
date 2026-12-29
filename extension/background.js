@@ -616,7 +616,15 @@ function pageDomOp(op, cfg) {
           el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
         }
         let verification = null;
+        let openBlankUrl = null;
         if (op === "click_live") {
+          if (!cfg.right) {
+            const anchor = el.closest ? el.closest("a[href]") : null;
+            if (anchor && (anchor.getAttribute("target") || "").toLowerCase() === "_blank") {
+              const href = anchor.href || "";
+              if (/^https?:\/\//i.test(href)) openBlankUrl = href;
+            }
+          }
           dispatchClick(el, null, null, !!cfg.right, !!cfg.doubleClick);
         } else if (op === "fill_live") {
           if (cfg.secretB64 !== undefined) {
@@ -658,6 +666,7 @@ function pageDomOp(op, cfg) {
         else if (postVal !== null) info.value = postVal;
         const res = { vx: cx, vy: cy, info };
         if (verification) res.verification = verification;
+        if (openBlankUrl) res.openBlankUrl = openBlankUrl;
         return res;
       }
       matchIdx++;
@@ -670,8 +679,16 @@ function pageDomOp(op, cfg) {
     const py = cfg.y / cfg.zoom;
     const el = document.elementFromPoint(px, py);
     if (!el) return false;
+    let openBlankUrl = null;
+    if (!cfg.right) {
+      const anchor = el.closest ? el.closest("a[href]") : null;
+      if (anchor && (anchor.getAttribute("target") || "").toLowerCase() === "_blank") {
+        const href = anchor.href || "";
+        if (/^https?:\/\//i.test(href)) openBlankUrl = href;
+      }
+    }
     dispatchClick(el, px, py, !!cfg.right, !!cfg.doubleClick);
-    return true;
+    return openBlankUrl ? { ok: true, openBlankUrl } : true;
   }
 
   if (op === "fill_at") {
@@ -852,7 +869,19 @@ async function handleRequest(msg) {
       const tab = await getActiveTab(msg.windowId);
       const zoom = (await chrome.tabs.getZoom(tab.id)) || 1;
       const cfg = Object.assign({}, msg, { zoom });
+      const beforeTabs = (cmd === "click_live" || cmd === "click_at")
+        ? await chrome.tabs.query({ windowId: msg.windowId })
+        : null;
       value = await execInTab(tab.id, pageDomOp, [cmd, cfg]);
+      if (beforeTabs && value && typeof value === "object" && typeof value.openBlankUrl === "string") {
+        const blankUrl = value.openBlankUrl;
+        delete value.openBlankUrl;
+        if (cmd === "click_at") value = true;
+        const afterTabs = await chrome.tabs.query({ windowId: msg.windowId });
+        if (afterTabs.length <= beforeTabs.length) {
+          await chrome.tabs.create({ windowId: msg.windowId, url: blankUrl, active: true });
+        }
+      }
     } else {
       return { id, ok: false, error: `unknown cmd: ${cmd}` };
     }
