@@ -302,6 +302,15 @@ priv fn run_single_tracked(
 
     let allow_fg = req.allow_foreground ?? false
     let guard_leak = !allow_fg && !is_read_only_op(req.op)
+    let hold_fg_lock = req.op == "open"
+    if hold_fg_lock {
+        let _ = bgcua.macos.MacSys.fg_lock_acquire()
+    }
+    defer {
+        if hold_fg_lock {
+            bgcua.macos.MacSys.fg_lock_release()
+        }
+    }
     let before_front: Option<bgcua.types.FrontInfo> = if guard_leak {
         bgcua.macos.MacSys.fg_guard_reset()
         snapshot_front()

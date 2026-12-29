@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
@@ -2865,6 +2866,53 @@ int32_t bgcua_sys_fg_guard_interventions(void) {
     return atomic_load_explicit(&g_last_fg_guard_interventions, memory_order_relaxed);
 }
 
+// Re-entrant cross-process advisory file lock serializing focus-sensitive ops
+// (such as concurrent multi-agent `bgcua open` calls) so one process never
+// snapshots another process's momentary browser spawn as the user's `prevFocus`.
+static pthread_mutex_t g_fg_lock_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_fg_lock_fd = -1;
+static int g_fg_lock_depth = 0;
+
+int32_t bgcua_sys_fg_lock_acquire(void) {
+    pthread_mutex_lock(&g_fg_lock_mu);
+    if (g_fg_lock_depth > 0) {
+        g_fg_lock_depth++;
+        pthread_mutex_unlock(&g_fg_lock_mu);
+        return 1;
+    }
+    int fd = open("/tmp/bgcua_fg_op.lock", O_CREAT | O_RDWR, 0666);
+    if (fd < 0) {
+        pthread_mutex_unlock(&g_fg_lock_mu);
+        return 0;
+    }
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno != EINTR) {
+            close(fd);
+            pthread_mutex_unlock(&g_fg_lock_mu);
+            return 0;
+        }
+    }
+    g_fg_lock_fd = fd;
+    g_fg_lock_depth = 1;
+    pthread_mutex_unlock(&g_fg_lock_mu);
+    return 1;
+}
+
+void bgcua_sys_fg_lock_release(void) {
+    pthread_mutex_lock(&g_fg_lock_mu);
+    if (g_fg_lock_depth <= 0) {
+        pthread_mutex_unlock(&g_fg_lock_mu);
+        return;
+    }
+    g_fg_lock_depth--;
+    if (g_fg_lock_depth == 0 && g_fg_lock_fd >= 0) {
+        (void)flock(g_fg_lock_fd, LOCK_UN);
+        close(g_fg_lock_fd);
+        g_fg_lock_fd = -1;
+    }
+    pthread_mutex_unlock(&g_fg_lock_mu);
+}
+
 // Deterministic post-op foreground / z-order leak detector.
 // Returns bitmask: 1 = app_foregrounded, 2 = same_pid_window_raised, 4 = window_raised_above_front.
 int32_t bgcua_sys_fg_check(
@@ -3412,13 +3460,46 @@ static void bg_finalize_guarded_browser_op(
                 bg_as_escape(appName), targetAsWinId, restorePrevLine];
             (void)bg_run_applescript_for_pid(demoteSrc, browserPid, nil);
         }
-        if (leaked) {
+        if (leaked || guardHits > 0) {
             AXUIElementRef prevAx = (prevFocus.wid > 0) ? ax_find_window(prevFocus.wid, prevFocus.pid, @"") : NULL;
             if (prevAx) AXUIElementSetMessagingTimeout(prevAx, 0.02f);
             bg_focus_restore_fast(&prevFocus, prevAx, sameApp);
+            // Settle briefly while the guard thread is still active so late first-paint / SPA autofocus
+            // raises cannot steal foreground right after we return.
+            usleep(120000);
+            BgFocusSnap cur2 = bg_focus_snapshot();
+            int userSwitched2 = (cur2.valid && cur2.pid > 0 && cur2.pid != prevFocus.pid && cur2.pid != browserPid && cur2.pid != selfPid);
+            if (!userSwitched2) {
+                uint32_t topB2 = 0;
+                int avoidAbove2 = 0;
+                if (prevFocus.wid != targetWid) {
+                    bg_inspect_window_order(browserPid, prevFocus.wid, targetWid, &topB2, &avoidAbove2);
+                }
+                int stillLeaked = (!sameApp && cur2.valid && cur2.pid == browserPid) || avoidAbove2 || (sameApp && targetWid > 0 && topB2 == targetWid);
+                if (stillLeaked) {
+                    bg_focus_restore_fast(&prevFocus, prevAx, sameApp);
+                }
+            }
             if (prevAx) CFRelease(prevAx);
         }
     }
+}
+
+static BOOL bg_profile_matches(NSString *tabProfile, NSString *wantName, NSString *wantDir, BOOL exactOnly) {
+    if (wantName.length == 0 && wantDir.length == 0) return YES;
+    NSString *tp = [[tabProfile ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    if (tp.length == 0) return NO;
+    if (wantName.length > 0) {
+        NSString *wn = [wantName lowercaseString];
+        if ([tp isEqualToString:wn]) return YES;
+        if (!exactOnly && ([tp containsString:wn] || [wn containsString:tp])) return YES;
+    }
+    if (wantDir.length > 0) {
+        NSString *wd = [wantDir lowercaseString];
+        if ([tp isEqualToString:wd]) return YES;
+        if (!exactOnly && [tp containsString:wd]) return YES;
+    }
+    return NO;
 }
 
 uint64_t bgcua_sys_browser_open(
@@ -3430,12 +3511,21 @@ uint64_t bgcua_sys_browser_open(
     double x, double y, double w, double h,
     int64_t timeout_ms
 ) {
+    (void)bgcua_sys_fg_lock_acquire();
+    @try {
     @autoreleasepool {
         NSString *url = nsstr_from_slice(url_ptr, url_len);
         NSString *browserQuery = nsstr_from_slice(browser_ptr, browser_len);
         NSString *profileQuery = nsstr_from_slice(profile_ptr, profile_len);
-        NSString *mode = [nsstr_from_slice(mode_ptr, mode_len) lowercaseString];
-        if (mode.length == 0) mode = @"window";
+        NSString *rawMode = [[nsstr_from_slice(mode_ptr, mode_len) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+        NSString *mode = @"auto";
+        if ([rawMode isEqualToString:@"tab"] || [rawMode isEqualToString:@"background_tab"] ||
+            [rawMode isEqualToString:@"bg_tab"] || [rawMode isEqualToString:@"new_tab"]) {
+            mode = @"tab";
+        } else if ([rawMode isEqualToString:@"window"] || [rawMode isEqualToString:@"background_window"] ||
+                   [rawMode isEqualToString:@"bg_window"] || [rawMode isEqualToString:@"new_window"]) {
+            mode = @"window";
+        }
 
         const BgBrowserSpec *spec = bg_spec_for_query(browserQuery);
         if (!spec) {
@@ -3460,15 +3550,15 @@ uint64_t bgcua_sys_browser_open(
 
         pid_t browserPid = bg_primary_browser_pid(bundleId);
 
-        // Snapshot exact foreground process + window before opening!
+        // Snapshot exact foreground process + window AFTER acquiring the cross-process lock!
         BgFocusSnap prevFocus = bg_focus_snapshot();
         NSString *prevAsWinId = nil;
         if (browserPid > 0 && prevFocus.valid && prevFocus.pid == browserPid && prevFocus.wid > 0) {
             prevAsWinId = bg_resolve_as_win_id_for_cg_wid(spec, browserPid, prevFocus.wid, @"");
         }
 
-        // Mode: "tab" — open a background tab inside an existing window (preserving user's active tab, window order, and focus!)
-        if ([mode isEqualToString:@"tab"]) {
+        // Mode: "tab" (explicit) or "auto" (zero-flash default when a matching browser+profile window is already open!)
+        if ([mode isEqualToString:@"tab"] || ([mode isEqualToString:@"auto"] && browserPid > 0)) {
             if (browserPid <= 0) {
                 return buf_store_json(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"%@ is not running; use mode='window' to open a window first", appName] });
             }
@@ -3485,19 +3575,42 @@ uint64_t bgcua_sys_browser_open(
             }
             NSString *asWinId = (target_wid > 0) ? bg_resolve_as_win_id_for_cg_wid(spec, browserPid, target_wid, @"") : nil;
             if (!asWinId) {
-                // Pick the back-most window of this browser (or matching profile)
-                NSArray<NSDictionary *> *tabs = bg_as_list_browser_tabs(spec, browserPid, @{});
-                for (NSDictionary *t in [tabs reverseObjectEnumerator]) {
-                    if (profileName.length == 0 || [[t[@"profile"] lowercaseString] isEqualToString:[profileName lowercaseString]]) {
-                        asWinId = t[@"windowId"];
-                        target_wid = [t[@"wid"] unsignedIntValue];
-                        break;
+                // Populate real Chromium window->profile mapping so profile filtering works!
+                NSDictionary<NSNumber *, NSArray<NSString *> *> *pidMeta = @{ @(browserPid): @[appName, bundleId] };
+                NSDictionary<NSNumber *, NSString *> *widProfiles = spec->is_chromium ? bg_chromium_wid_profiles(pidMeta) : @{};
+                NSArray<NSDictionary *> *tabs = bg_as_list_browser_tabs(spec, browserPid, widProfiles);
+                NSString *fallbackAsWinId = nil;
+                uint32_t fallbackWid = 0;
+                for (int pass = 0; pass < 2 && !asWinId; pass++) {
+                    BOOL exactOnly = (pass == 0);
+                    for (NSDictionary *t in [tabs reverseObjectEnumerator]) {
+                        if (bg_profile_matches(t[@"profile"], profileName, profileDir, exactOnly)) {
+                            uint32_t candWid = [t[@"wid"] unsignedIntValue];
+                            NSString *candAs = t[@"windowId"];
+                            if (candAs.length == 0) continue;
+                            if (prevFocus.wid == 0 || candWid != prevFocus.wid) {
+                                asWinId = candAs;
+                                target_wid = candWid;
+                                break;
+                            }
+                            if (!fallbackAsWinId) {
+                                fallbackAsWinId = candAs;
+                                fallbackWid = candWid;
+                            }
+                        }
+                    }
+                    if (!asWinId && fallbackAsWinId) {
+                        asWinId = fallbackAsWinId;
+                        target_wid = fallbackWid;
                     }
                 }
             }
             if (!asWinId) {
-                return buf_store_json(@{ @"ok": @NO, @"error": @"No target browser window found for mode='tab'" });
-            }
+                if ([mode isEqualToString:@"tab"]) {
+                    return buf_store_json(@{ @"ok": @NO, @"error": @"No target browser window found for mode='tab'" });
+                }
+                // mode == "auto" and no open window exists for this profile yet: fall through to native_window!
+            } else {
             BgFocusGuard guard;
             bg_focus_guard_start(&guard, prevFocus, browserPid, bundleId, nil, (prevFocus.wid != target_wid) ? target_wid : 0);
 
@@ -3550,6 +3663,7 @@ uint64_t bgcua_sys_browser_open(
                 @"loaded": @(loaded),
                 @"method": @"native_tab",
             });
+            }
         }
 
         // Mode: "window" — open a new window in ANY profile, immediately tuck behind Dock, push to back, and guard focus continuously!
@@ -3783,6 +3897,9 @@ uint64_t bgcua_sys_browser_open(
             @"loaded": @(loaded),
             @"method": @"native_window",
         });
+    }
+    } @finally {
+        bgcua_sys_fg_lock_release();
     }
 }
 
