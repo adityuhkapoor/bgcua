@@ -604,3 +604,13 @@ test "cross-process fg_lock is re-entrant and MCP schema advertises auto mode" {
         assert schema.contains("\"auto\",\"tab\",\"window\"")
     }
 }
+
+test "classify_foreground_leak never yanks focus when user switches to a third app" {
+    // Reproduces exact race: user starts in T3 Code (63261/34598), switches to Messages (92645/36314)
+    // while bgcua operates on Chrome (14298/27439). Must return .None and NEVER restore T3 Code.
+    let res = bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 92645i32, 36314u32, 14298i32, 27439u32, true)
+    assert res.is_none()
+    // Real cross-app leak (target Chrome actually became frontmost) still triggers!
+    let real_leak = bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 14298i32, 27439u32, 14298i32, 27439u32, true)
+    assert real_leak is .Some(k) && k == "app_foregrounded"
+}

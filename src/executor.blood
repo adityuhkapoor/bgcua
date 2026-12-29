@@ -22,6 +22,11 @@ pub fn classify_foreground_leak(
     target_above_before: bool,
 ) -> Option<str> {
     if before_pid <= 0i32 || target_pid <= 0i32 { return .None }
+    // If the user deliberately switched to a third app (neither before nor target),
+    // never treat it as a leak or yank them back to before_pid!
+    if after_pid > 0i32 && after_pid != before_pid && after_pid != target_pid {
+        return .None
+    }
     if before_pid == target_pid && before_wid > 0u32 && before_wid == target_wid {
         return .None
     }

@@ -56,6 +56,8 @@ typedef struct {
     AXUIElementRef prevAx;
     uint32_t *beforeWidsArr;
     size_t beforeWidsCount;
+    int initialAvoidAbove;
+    int restoreCooldown;
     pthread_t thread;
     int started;
 } BgFocusGuard;
@@ -2707,17 +2709,21 @@ static void *bg_focus_guard_thread(void *ctx) {
 
             uint32_t avoid = atomic_load_explicit(&g->avoidWid, memory_order_relaxed);
             int32_t curPid = bg_front_pid_fast(NULL);
+            if (g->restoreCooldown > 0) g->restoreCooldown--;
 
             if (g->prev.valid && g->prev.pid > 0) {
                 if (g->prev.pid != bPid) {
                     // Cross-app guard: keep user's foreground app & window on top whenever browser tries to activate
                     if (bPid > 0 && curPid == bPid) {
                         otherAppTicks = 0;
-                        bg_focus_restore_fast(&g->prev, g->prevAx, 0);
-                        atomic_fetch_add_explicit(&g->interventions, 1, memory_order_relaxed);
+                        if (g->restoreCooldown == 0) {
+                            bg_focus_restore_fast(&g->prev, g->prevAx, 0);
+                            atomic_fetch_add_explicit(&g->interventions, 1, memory_order_relaxed);
+                            g->restoreCooldown = 30;
+                        }
                     } else if (curPid > 0 && curPid != g->prev.pid && curPid != bPid && curPid != selfPid) {
-                        // User deliberately switched to a third app; adopt it so we never fight human input
-                        if (++otherAppTicks >= 6) {
+                        // User deliberately switched to a third app; adopt immediately so we never fight human input
+                        if (++otherAppTicks >= 2) {
                             BgFocusSnap adopted = bg_focus_snapshot();
                             if (adopted.valid && adopted.pid == curPid) {
                                 if (g->prevAx) { CFRelease(g->prevAx); g->prevAx = NULL; }
@@ -2726,12 +2732,16 @@ static void *bg_focus_guard_thread(void *ctx) {
                                     g->prevAx = ax_find_window(adopted.wid, adopted.pid, @"");
                                     if (g->prevAx) AXUIElementSetMessagingTimeout(g->prevAx, 0.05f);
                                 }
+                                g->initialAvoidAbove = 0;
+                                if (bPid > 0 && adopted.wid > 0 && avoid > 0 && adopted.wid != avoid) {
+                                    bg_inspect_window_order(bPid, adopted.wid, avoid, NULL, &g->initialAvoidAbove);
+                                }
                             }
                             otherAppTicks = 0;
                         }
                     } else {
                         otherAppTicks = 0;
-                        if (bPid > 0 && g->prev.wid > 0) {
+                        if (bPid > 0 && g->prev.wid > 0 && g->restoreCooldown == 0) {
                             uint32_t topB = 0;
                             int avoidAbove = 0;
                             bg_inspect_window_order(bPid, g->prev.wid, avoid, &topB, &avoidAbove);
@@ -2741,16 +2751,17 @@ static void *bg_focus_guard_thread(void *ctx) {
                                 bg_inspect_window_order(bPid, g->prev.wid, topB, NULL, &topAbove);
                                 newWinRaised = topAbove;
                             }
-                            if (avoidAbove || newWinRaised) {
+                            if ((!g->initialAvoidAbove && avoidAbove) || newWinRaised) {
                                 bg_focus_restore_fast(&g->prev, g->prevAx, 0);
                                 atomic_fetch_add_explicit(&g->interventions, 1, memory_order_relaxed);
+                                g->restoreCooldown = 30;
                             }
                         }
                     }
                 } else if (bPid > 0) {
                     // Same-browser guard: user is actively working in another window of this browser
                     if (curPid > 0 && curPid != bPid && curPid != selfPid) {
-                        if (++otherAppTicks >= 6) {
+                        if (++otherAppTicks >= 2) {
                             BgFocusSnap adopted = bg_focus_snapshot();
                             if (adopted.valid && adopted.pid == curPid) {
                                 if (g->prevAx) { CFRelease(g->prevAx); g->prevAx = NULL; }
@@ -2759,21 +2770,23 @@ static void *bg_focus_guard_thread(void *ctx) {
                                     g->prevAx = ax_find_window(adopted.wid, adopted.pid, @"");
                                     if (g->prevAx) AXUIElementSetMessagingTimeout(g->prevAx, 0.05f);
                                 }
+                                g->initialAvoidAbove = 0;
                             }
                             otherAppTicks = 0;
                         }
-                    } else if (curPid == bPid) {
+                    } else if (curPid == bPid && g->restoreCooldown == 0) {
                         otherAppTicks = 0;
                         uint32_t topB = 0;
                         int avoidAbove = 0;
                         bg_inspect_window_order(bPid, g->prev.wid, avoid, &topB, &avoidAbove);
-                        if (avoidAbove || (topB != 0 && topB != g->prev.wid)) {
-                            int isTargetIntruder = avoidAbove ||
+                        if ((!g->initialAvoidAbove && avoidAbove) || (topB != 0 && topB != g->prev.wid)) {
+                            int isTargetIntruder = (!g->initialAvoidAbove && avoidAbove) ||
                                 (avoid > 0 && topB == avoid) ||
                                 (g->beforeWidsCount > 0 && !bg_wid_in_array(topB, g->beforeWidsArr, g->beforeWidsCount));
                             if (isTargetIntruder) {
                                 bg_focus_restore_fast(&g->prev, g->prevAx, 1);
                                 atomic_fetch_add_explicit(&g->interventions, 1, memory_order_relaxed);
+                                g->restoreCooldown = 30;
                             }
                         }
                     }
@@ -2808,6 +2821,9 @@ static void bg_focus_guard_start(
     if (prev.wid > 0) {
         g->prevAx = ax_find_window(prev.wid, prev.pid, @"");
         if (g->prevAx) AXUIElementSetMessagingTimeout(g->prevAx, 0.02f);
+        if (browserPid > 0 && avoidWid > 0 && prev.wid != avoidWid) {
+            bg_inspect_window_order(browserPid, prev.wid, avoidWid, NULL, &g->initialAvoidAbove);
+        }
     }
     if (beforeWids.count > 0) {
         g->beforeWidsArr = (uint32_t *)calloc(beforeWids.count, sizeof(uint32_t));
@@ -2924,13 +2940,20 @@ int32_t bgcua_sys_fg_check(
         BgFocusSnap after = bg_focus_snapshot();
         int32_t afterPid = after.valid ? after.pid : 0;
         uint32_t afterWid = after.valid ? after.wid : 0;
+        if (out_after_pid) *out_after_pid = afterPid;
+        if (out_after_wid) *out_after_wid = afterWid;
+        if (out_target_above) *out_target_above = 0;
+
+        // If the user deliberately switched to a third app, never report a leak or yank focus back.
+        if (before_pid > 0 && target_pid > 0 && afterPid > 0 && afterPid != before_pid && afterPid != target_pid) {
+            return 0;
+        }
+
         uint32_t topTargetWid = 0;
         int targetAbove = 0;
         if (target_pid > 0 && target_wid > 0 && before_wid > 0 && before_wid != target_wid) {
             bg_inspect_window_order(target_pid, before_wid, target_wid, &topTargetWid, &targetAbove);
         }
-        if (out_after_pid) *out_after_pid = afterPid;
-        if (out_after_wid) *out_after_wid = afterWid;
         if (out_target_above) *out_target_above = targetAbove ? 1 : 0;
 
         int32_t mask = 0;
