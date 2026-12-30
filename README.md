@@ -189,6 +189,35 @@ All `bgcua_tree` and `bgcua_text` outputs pass through `src/redact.blood` uncond
 - Valid US SSN patterns -> `[REDACTED_SSN]`
 - `Bearer <token>` and `api-key` / `x-api-key` / `api_key` values -> `[REDACTED_TOKEN]` / `[REDACTED_API_KEY]`
 
+## Windows Zero-Console Session-1 Bridge
+
+For remote/local Windows background browser inspection without flashing a `powershell.exe` or `cmd.exe` console window on the desktop user's screen:
+
+| File | Purpose |
+| --- | --- |
+| `src/win_bridge.blood` | Pure Blood module generating validated zero-console Session-1 launch specs (`CREATE_NO_WINDOW` `0x08000000` / `wscript.exe //B //NoLogo` with `WindowStyle = 0`), atomic `try/finally` scheduled-task cleanup, loopback-only CDP `/json/list` filtering & `Runtime.evaluate` Shadow-DOM payloads, and strict Windows Foreground Guard classification (`FOREGROUND_LEAK_DETECTED` whenever `beforeHwnd != afterHwnd`). |
+| `windows/bgcua_win_launch.vbs` | Standalone hidden VBScript launcher (`WshShell.Run cmd, 0, True`, optional `--self-delete`) propagating exit codes with zero visible console window. |
+| `windows/bgcua_win_bg.ps1` | Session-1 PowerShell helper: probes local Chromium/Edge/Brave/Vivaldi CDP endpoints (`--remote-debugging-port` + `DevToolsActivePort`) with loopback WebSocket `Runtime.evaluate` (works even when minimized), falls back to strictly read-only `System.Windows.Automation` (UIA) without activating/focusing/moving the pointer, enforces `GetForegroundWindow()` before & after, and cleans up scheduled task / temp artifacts in `finally`. |
+
+### CLI Helpers
+
+```sh
+# Generate & verify a zero-console Session-1 launch spec (schtasks + hidden VBS + try/finally cleanup)
+bgcua win_plan '{"op":"text","sessionUser":"dad","urlContains":"example.com","timeoutMs":15000}'
+
+# Filter CDP /json/list targets (loopback WebSocket only, skips extensions/service workers/about:blank)
+bgcua win_cdp_filter '{"port":9222,"titleContains":"Order","targets":[...]}'
+
+# Verify Windows Foreground Guard snapshot (fails loudly with exit code 1 & FOREGROUND_LEAK_DETECTED on mismatch)
+bgcua win_fg_check '{"op":"text","method":"uia_readonly","beforeHwnd":1001,"afterHwnd":1001}'
+```
+
+Run the Windows bridge structural & CLI verification suite:
+
+```sh
+python3 tests/test_win_bridge.py
+```
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
