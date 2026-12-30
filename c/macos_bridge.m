@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
@@ -2545,6 +2546,10 @@ static SLPSGetFrontProcessFn g_slps_get_front = NULL;
 static GetProcessPIDFn g_as_pid_of = NULL;
 static SLPSSetFrontProcessWithOptionsFn g_slps_set_front = NULL;
 static GetProcessForPIDFn g_as_psn_of = NULL;
+typedef uint32_t (*SLSMainConnectionIDFn)(void);
+typedef CGError (*SLSOrderWindowFn)(uint32_t cid, uint32_t wid, int32_t mode, uint32_t relative_wid);
+static SLSMainConnectionIDFn g_sls_main_cid = NULL;
+static SLSOrderWindowFn g_sls_order_window = NULL;
 
 static void bg_init_focus_syms(void) {
     static dispatch_once_t onceToken;
@@ -2553,6 +2558,10 @@ static void bg_init_focus_syms(void) {
         if (sl) {
             g_slps_get_front = (SLPSGetFrontProcessFn)dlsym(sl, "_SLPSGetFrontProcess");
             g_slps_set_front = (SLPSSetFrontProcessWithOptionsFn)dlsym(sl, "_SLPSSetFrontProcessWithOptions");
+            g_sls_main_cid = (SLSMainConnectionIDFn)dlsym(sl, "SLSMainConnectionID");
+            g_sls_order_window = (SLSOrderWindowFn)dlsym(sl, "SLSOrderWindow");
+            if (!g_sls_main_cid) g_sls_main_cid = (SLSMainConnectionIDFn)dlsym(sl, "CGSMainConnectionID");
+            if (!g_sls_order_window) g_sls_order_window = (SLSOrderWindowFn)dlsym(sl, "CGSOrderWindow");
         }
         void *as = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices", RTLD_LAZY);
         if (as) {
@@ -2560,6 +2569,16 @@ static void bg_init_focus_syms(void) {
             g_as_psn_of = (GetProcessForPIDFn)dlsym(as, "GetProcessForPID");
         }
     });
+}
+
+static void bg_order_window_behind(uint32_t targetWid, uint32_t behindWid) {
+    if (targetWid == 0 || behindWid == 0 || targetWid == behindWid) return;
+    bg_init_focus_syms();
+    if (!g_sls_main_cid || !g_sls_order_window) return;
+    uint32_t cid = g_sls_main_cid();
+    if (cid == 0) return;
+    // kCGSOrderBelow = -1: order targetWid immediately below behindWid without activating either.
+    (void)g_sls_order_window(cid, targetWid, -1, behindWid);
 }
 
 static int32_t bg_front_pid_fast(ProcessSerialNumber *outPsn) {
@@ -2863,6 +2882,53 @@ void bgcua_sys_fg_guard_reset(void) {
 
 int32_t bgcua_sys_fg_guard_interventions(void) {
     return atomic_load_explicit(&g_last_fg_guard_interventions, memory_order_relaxed);
+}
+
+// Re-entrant cross-process lock serializing foreground-sensitive operations
+// (such as concurrent `bgcua open` or background app auto-launch calls) so one
+// process never snapshots another process's momentary activation as prevFocus.
+static pthread_mutex_t g_fg_lock_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_fg_lock_fd = -1;
+static int g_fg_lock_depth = 0;
+
+int32_t bgcua_sys_fg_lock_acquire(void) {
+    pthread_mutex_lock(&g_fg_lock_mu);
+    if (g_fg_lock_depth > 0) {
+        g_fg_lock_depth++;
+        pthread_mutex_unlock(&g_fg_lock_mu);
+        return 1;
+    }
+    int fd = open("/tmp/bgcua_fg_op.lock", O_CREAT | O_RDWR, 0666);
+    if (fd < 0) {
+        pthread_mutex_unlock(&g_fg_lock_mu);
+        return 0;
+    }
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno != EINTR) {
+            close(fd);
+            pthread_mutex_unlock(&g_fg_lock_mu);
+            return 0;
+        }
+    }
+    g_fg_lock_fd = fd;
+    g_fg_lock_depth = 1;
+    pthread_mutex_unlock(&g_fg_lock_mu);
+    return 1;
+}
+
+void bgcua_sys_fg_lock_release(void) {
+    pthread_mutex_lock(&g_fg_lock_mu);
+    if (g_fg_lock_depth <= 0) {
+        pthread_mutex_unlock(&g_fg_lock_mu);
+        return;
+    }
+    g_fg_lock_depth--;
+    if (g_fg_lock_depth == 0 && g_fg_lock_fd >= 0) {
+        (void)flock(g_fg_lock_fd, LOCK_UN);
+        close(g_fg_lock_fd);
+        g_fg_lock_fd = -1;
+    }
+    pthread_mutex_unlock(&g_fg_lock_mu);
 }
 
 // Deterministic post-op foreground / z-order leak detector.
@@ -4707,5 +4773,425 @@ uint64_t bgcua_sys_tab_vcard_fill(
             if ([parsed isKindOfClass:[NSDictionary class]]) return buf_store_json(parsed);
         }
         return buf_store_json(@{ @"ok": @NO, @"error": @"Invalid JSON returned from tab vcard fill" });
+    }
+}
+
+// ============================================================================
+// 11. Background macOS App Resolution, Launch & Reopen (Zero Foreground Leak)
+// ============================================================================
+
+static NSDictionary *bg_app_info_from_bundle_path(NSString *path, pid_t runningPid) {
+    if (path.length == 0) return nil;
+    NSString *infoPath = [path stringByAppendingPathComponent:@"Contents/Info.plist"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:infoPath]) return nil;
+    NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:infoPath];
+    NSString *bundleId = [plist[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? plist[@"CFBundleIdentifier"] : @"";
+    NSString *display = [plist[@"CFBundleDisplayName"] isKindOfClass:[NSString class]] ? plist[@"CFBundleDisplayName"] : @"";
+    NSString *name = [plist[@"CFBundleName"] isKindOfClass:[NSString class]] ? plist[@"CFBundleName"] : @"";
+    NSString *stem = [[path lastPathComponent] stringByDeletingPathExtension];
+    NSString *bestName = display.length > 0 ? display : (name.length > 0 ? name : stem);
+    return @{
+        @"found": @YES,
+        @"name": bestName ?: @"",
+        @"bundleId": bundleId ?: @"",
+        @"path": path,
+        @"running": @(runningPid > 0),
+        @"pid": @(runningPid > 0 ? runningPid : 0),
+    };
+}
+
+static NSDictionary *bg_app_resolve_entry(NSString *rawQuery) {
+    NSString *query = [rawQuery stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (query.length == 0) return nil;
+    NSString *qLow = [query lowercaseString];
+    NSString *qStem = [qLow hasSuffix:@".app"] ? [qLow substringToIndex:(qLow.length - 4)] : qLow;
+
+    // 1. Running applications first (prefer non-prohibited GUI apps over helper agents).
+    NSRunningApplication *bestRunning = nil;
+    int bestRank = -1;
+    for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+        NSString *bid = [app.bundleIdentifier ?: @"" lowercaseString];
+        NSString *loc = [app.localizedName ?: @"" lowercaseString];
+        NSString *stem = app.bundleURL ? [[app.bundleURL.lastPathComponent stringByDeletingPathExtension] lowercaseString] : @"";
+        BOOL exact = ([bid isEqualToString:qLow] || [loc isEqualToString:qStem] || [stem isEqualToString:qStem]);
+        if (!exact) continue;
+        int rank = (app.activationPolicy == NSApplicationActivationPolicyRegular) ? 3 :
+                   (app.activationPolicy == NSApplicationActivationPolicyAccessory) ? 2 : 1;
+        if (rank > bestRank) {
+            bestRank = rank;
+            bestRunning = app;
+        }
+    }
+    if (bestRunning) {
+        NSString *p = bestRunning.bundleURL ? bestRunning.bundleURL.path : @"";
+        return @{
+            @"found": @YES,
+            @"name": bestRunning.localizedName ?: query,
+            @"bundleId": bestRunning.bundleIdentifier ?: @"",
+            @"path": p ?: @"",
+            @"running": @YES,
+            @"pid": @(bestRunning.processIdentifier),
+        };
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    // 2. Explicit .app bundle path (absolute or ~/...).
+    if ([query hasPrefix:@"/"] || [query hasPrefix:@"~"]) {
+        NSString *expanded = [query stringByExpandingTildeInPath];
+        if ([[expanded lowercaseString] hasSuffix:@".app"]) {
+            NSDictionary *entry = bg_app_info_from_bundle_path(expanded, 0);
+            if (entry) return entry;
+        }
+    }
+
+    // 3. Bundle identifier lookup via LaunchServices.
+    if ([query rangeOfString:@"."].location != NSNotFound) {
+        NSURL *url = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:query];
+        if (url.path.length > 0) {
+            NSDictionary *entry = bg_app_info_from_bundle_path(url.path, 0);
+            if (entry) return entry;
+        }
+    }
+
+    // 4. Known browser short-names (e.g. "Chrome", "Edge", "Brave") without defaulting to Chrome.
+    if (qStem.length >= 3) {
+        for (size_t i = 0; i < g_browser_count; i++) {
+            NSString *n = [[NSString stringWithUTF8String:g_browsers[i].name] lowercaseString];
+            NSString *b = [[NSString stringWithUTF8String:g_browsers[i].bundle_id] lowercaseString];
+            if ([n isEqualToString:qStem] || [b isEqualToString:qLow] || [n containsString:qStem]) {
+                NSString *ap = [NSString stringWithUTF8String:g_browsers[i].app_path];
+                NSDictionary *entry = bg_app_info_from_bundle_path(ap, 0);
+                if (entry) return entry;
+            }
+        }
+    }
+
+    // 5. Standard macOS application directories (direct hit first, then Info.plist scan).
+    NSString *homeApps = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
+    NSArray<NSString *> *searchDirs = @[
+        @"/System/Applications",
+        @"/System/Applications/Utilities",
+        @"/Applications",
+        homeApps,
+        @"/System/Library/CoreServices/Applications",
+        @"/System/Library/CoreServices",
+    ];
+    NSString *directName = [query hasSuffix:@".app"] ? query : [query stringByAppendingString:@".app"];
+    for (NSString *dir in searchDirs) {
+        NSString *cand = [dir stringByAppendingPathComponent:directName];
+        NSDictionary *entry = bg_app_info_from_bundle_path(cand, 0);
+        if (entry) return entry;
+    }
+    for (NSString *dir in searchDirs) {
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:nil];
+        for (NSString *item in items) {
+            if (![[item lowercaseString] hasSuffix:@".app"]) continue;
+            NSString *full = [dir stringByAppendingPathComponent:item];
+            NSString *stem = [[item stringByDeletingPathExtension] lowercaseString];
+            if ([stem isEqualToString:qStem]) {
+                NSDictionary *entry = bg_app_info_from_bundle_path(full, 0);
+                if (entry) return entry;
+            }
+            NSString *infoPath = [full stringByAppendingPathComponent:@"Contents/Info.plist"];
+            NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:infoPath];
+            if (!plist) continue;
+            NSString *bid = [plist[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? [plist[@"CFBundleIdentifier"] lowercaseString] : @"";
+            NSString *disp = [plist[@"CFBundleDisplayName"] isKindOfClass:[NSString class]] ? [plist[@"CFBundleDisplayName"] lowercaseString] : @"";
+            NSString *cname = [plist[@"CFBundleName"] isKindOfClass:[NSString class]] ? [plist[@"CFBundleName"] lowercaseString] : @"";
+            if ([bid isEqualToString:qLow] || [disp isEqualToString:qStem] || [cname isEqualToString:qStem]) {
+                NSDictionary *entry = bg_app_info_from_bundle_path(full, 0);
+                if (entry) return entry;
+            }
+        }
+    }
+
+    return nil;
+}
+
+static pid_t bg_app_running_pid(NSString *bundleId, NSString *appPath) {
+    if (bundleId.length > 0) {
+        NSArray<NSRunningApplication *> *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:bundleId];
+        for (NSRunningApplication *a in apps) {
+            if (a.activationPolicy != NSApplicationActivationPolicyProhibited && a.processIdentifier > 0) {
+                return a.processIdentifier;
+            }
+        }
+        if (apps.count > 0 && apps[0].processIdentifier > 0) {
+            return apps[0].processIdentifier;
+        }
+    }
+    if (appPath.length > 0) {
+        for (NSRunningApplication *a in [NSWorkspace sharedWorkspace].runningApplications) {
+            if (a.bundleURL && [a.bundleURL.path isEqualToString:appPath] && a.processIdentifier > 0) {
+                return a.processIdentifier;
+            }
+        }
+    }
+    return 0;
+}
+
+static uint32_t bg_pick_app_window(pid_t pid, NSSet<NSNumber *> *preferNewFrom, BOOL requireStandard, BOOL requireOnScreen) {
+    if (pid <= 0) return 0;
+    NSArray<NSDictionary *> *wins = bg_cg_windows_for_pid(pid);
+    uint32_t bestOnScreenStd = 0;
+    double bestOnScreenStdArea = 0.0;
+    uint32_t bestOffScreenStd = 0;
+    double bestOffScreenStdArea = 0.0;
+    uint32_t bestOnScreenAny = 0;
+    double bestOnScreenAnyArea = 0.0;
+    uint32_t bestOffScreenAny = 0;
+    double bestOffScreenAnyArea = 0.0;
+    for (NSDictionary *w in wins) {
+        NSNumber *wn = w[@"wid"];
+        uint32_t wid = wn.unsignedIntValue;
+        double width = [w[@"w"] doubleValue];
+        double height = [w[@"h"] doubleValue];
+        double area = width * height;
+        BOOL onScr = [w[@"onScreen"] boolValue];
+        if (preferNewFrom && [preferNewFrom containsObject:wn]) continue;
+        if (width >= 100.0 && height >= 100.0) {
+            if (onScr && area > bestOnScreenAnyArea) {
+                bestOnScreenAny = wid;
+                bestOnScreenAnyArea = area;
+            } else if (!onScr && area > bestOffScreenAnyArea) {
+                bestOffScreenAny = wid;
+                bestOffScreenAnyArea = area;
+            }
+        }
+        AXUIElementRef axw = ax_find_window(wid, pid, @"");
+        if (axw) {
+            NSString *sub = ax_copy_string(axw, kAXSubroleAttribute) ?: @"";
+            CFRelease(axw);
+            if ([sub isEqualToString:@"AXStandardWindow"]) {
+                if (onScr && area > bestOnScreenStdArea) {
+                    bestOnScreenStd = wid;
+                    bestOnScreenStdArea = area;
+                } else if (!onScr && area > bestOffScreenStdArea) {
+                    bestOffScreenStd = wid;
+                    bestOffScreenStdArea = area;
+                }
+            }
+        }
+    }
+    if (bestOnScreenStd != 0) return bestOnScreenStd;
+    if (!requireStandard && bestOnScreenAny != 0) return bestOnScreenAny;
+    if (requireOnScreen) return 0;
+    if (bestOffScreenStd != 0) return bestOffScreenStd;
+    return requireStandard ? 0 : bestOffScreenAny;
+}
+
+static BOOL bg_send_reopen_ae(pid_t pid) {
+    if (pid <= 0) return NO;
+    NSAppleEventDescriptor *target = [NSAppleEventDescriptor
+        descriptorWithDescriptorType:typeKernelProcessID
+                               bytes:&pid
+                              length:sizeof(pid)];
+    NSAppleEventDescriptor *ev = [NSAppleEventDescriptor
+        appleEventWithEventClass:kCoreEventClass
+                         eventID:kAEReopenApplication
+                targetDescriptor:target
+                        returnID:kAutoGenerateReturnID
+                   transactionID:kAnyTransactionID];
+    if (!ev) return NO;
+    OSStatus err = AESendMessage(ev.aeDesc, NULL, kAENoReply, 100);
+    return err == noErr;
+}
+
+uint64_t bgcua_sys_app_resolve(const uint8_t *app_ptr, size_t app_len) {
+    @autoreleasepool {
+        NSString *query = nsstr_from_slice(app_ptr, app_len);
+        NSDictionary *entry = bg_app_resolve_entry(query);
+        if (!entry) {
+            return buf_store_json(@{
+                @"found": @NO,
+                @"name": @"",
+                @"bundleId": @"",
+                @"path": @"",
+                @"running": @NO,
+                @"pid": @0,
+            });
+        }
+        return buf_store_json(entry);
+    }
+}
+
+uint64_t bgcua_sys_app_open(const uint8_t *app_ptr, size_t app_len, int64_t timeout_ms) {
+    @autoreleasepool {
+        NSString *query = nsstr_from_slice(app_ptr, app_len);
+        NSDictionary *entry = bg_app_resolve_entry(query);
+        if (!entry) {
+            return buf_store_json(@{
+                @"ok": @NO,
+                @"error": [NSString stringWithFormat:@"Application not found: %@", query],
+                @"errorCode": @"APP_NOT_FOUND",
+            });
+        }
+        NSString *appName = entry[@"name"] ?: query;
+        NSString *bundleId = entry[@"bundleId"] ?: @"";
+        NSString *appPath = entry[@"path"] ?: @"";
+        pid_t targetPid = (pid_t)[entry[@"pid"] intValue];
+        int64_t effTimeout = (timeout_ms > 0) ? timeout_ms : 5000;
+        if (effTimeout > 30000) effTimeout = 30000;
+
+        (void)bgcua_sys_fg_lock_acquire();
+        @try {
+            BgFocusSnap prevFocus = bg_focus_snapshot();
+
+            // Re-check under lock in case another process just launched/reopened it.
+            if (targetPid <= 0) {
+                targetPid = bg_app_running_pid(bundleId, appPath);
+            }
+            if (targetPid > 0) {
+                uint32_t existingWid = bg_pick_app_window(targetPid, nil, YES, YES);
+                if (existingWid == 0) existingWid = bg_pick_app_window(targetPid, nil, NO, YES);
+                if (existingWid != 0) {
+                    return buf_store_json(@{
+                        @"ok": @YES,
+                        @"wid": @(existingWid),
+                        @"pid": @(targetPid),
+                        @"app": appName,
+                        @"bundleId": bundleId,
+                        @"windowReady": @YES,
+                        @"method": @"bg_app_existing",
+                    });
+                }
+            }
+
+            BOOL wasRunning = (targetPid > 0);
+            NSSet<NSNumber *> *beforeWids = bg_wids_for_pid(targetPid);
+            BgFocusGuard guard;
+            bg_focus_guard_start(&guard, prevFocus, targetPid, bundleId, beforeWids, 0);
+
+            if (!wasRunning) {
+                if (appPath.length == 0) {
+                    bg_focus_guard_stop(&guard);
+                    return buf_store_json(@{
+                        @"ok": @NO,
+                        @"error": [NSString stringWithFormat:@"Application not found: %@", query],
+                        @"errorCode": @"APP_NOT_FOUND",
+                    });
+                }
+                NSURL *appURL = [NSURL fileURLWithPath:appPath];
+                NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+                cfg.activates = NO;
+                cfg.hides = NO;
+                cfg.createsNewApplicationInstance = NO;
+                cfg.promptsUserIfNeeded = NO;
+
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                __block NSRunningApplication *launchedApp = nil;
+                __block NSError *launchErr = nil;
+                [[NSWorkspace sharedWorkspace] openApplicationAtURL:appURL
+                                                      configuration:cfg
+                                                  completionHandler:^(NSRunningApplication *app, NSError *error) {
+                    launchedApp = app;
+                    launchErr = error;
+                    dispatch_semaphore_signal(sem);
+                }];
+                int64_t waitNs = (effTimeout < 5000 ? effTimeout : 5000) * 1000000LL;
+                long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, waitNs));
+                if (timedOut != 0 && targetPid <= 0) {
+                    targetPid = bg_app_running_pid(bundleId, appPath);
+                }
+                if (launchedApp && launchedApp.processIdentifier > 0) {
+                    targetPid = launchedApp.processIdentifier;
+                    bg_focus_guard_set_browser_pid(&guard, targetPid);
+                } else if (launchErr && targetPid <= 0) {
+                    bg_focus_guard_stop(&guard);
+                    return buf_store_json(@{
+                        @"ok": @NO,
+                        @"error": [NSString stringWithFormat:@"Failed to launch %@: %@", appName, launchErr.localizedDescription ?: @"unknown error"],
+                    });
+                }
+            } else {
+                // App is running with 0 windows: send background reopen Apple Event.
+                NSRunningApplication *running = [NSRunningApplication runningApplicationWithProcessIdentifier:targetPid];
+                if (running && running.isHidden) {
+                    [running unhide];
+                }
+                (void)bg_send_reopen_ae(targetPid);
+            }
+
+            // Poll for the app's main window to appear, tucking it behind the user's active window.
+            uint32_t newWid = 0;
+            BOOL sentLateReopen = wasRunning;
+            CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+            CFAbsoluteTime deadline = start + ((double)effTimeout / 1000.0);
+            while (CFAbsoluteTimeGetCurrent() < deadline) {
+                if (targetPid <= 0) {
+                    pid_t candPid = bg_app_running_pid(bundleId, appPath);
+                    if (candPid > 0) {
+                        targetPid = candPid;
+                        bg_focus_guard_set_browser_pid(&guard, targetPid);
+                    }
+                }
+                if (targetPid > 0) {
+                    CFAbsoluteTime elapsed = CFAbsoluteTimeGetCurrent() - start;
+                    BOOL requireStd = (elapsed < 1.0);
+                    BOOL requireOnScreen = (elapsed < 1.5);
+                    newWid = bg_pick_app_window(targetPid, nil, requireStd, requireOnScreen);
+                    if (newWid != 0) {
+                        bg_focus_guard_set_avoid(&guard, newWid);
+                        if (prevFocus.valid && prevFocus.pid != targetPid && prevFocus.wid > 0) {
+                            bg_order_window_behind(newWid, prevFocus.wid);
+                        }
+                        break;
+                    }
+                    if (!sentLateReopen && elapsed >= 0.8) {
+                        sentLateReopen = YES;
+                        (void)bg_send_reopen_ae(targetPid);
+                    }
+                }
+                usleep(5000);
+            }
+
+            // Post-appearance settle window: catch apps that try to raise during first paint.
+            int sameApp = (prevFocus.valid && prevFocus.pid == targetPid) ? 1 : 0;
+            AXUIElementRef prevAx = (prevFocus.valid && prevFocus.wid > 0) ? ax_find_window(prevFocus.wid, prevFocus.pid, @"") : NULL;
+            if (prevAx) AXUIElementSetMessagingTimeout(prevAx, 0.03f);
+            for (int i = 0; i < 12; i++) {
+                if (newWid != 0 && prevFocus.valid && !sameApp && prevFocus.wid > 0) {
+                    bg_order_window_behind(newWid, prevFocus.wid);
+                }
+                int32_t curPid = bg_front_pid_fast(NULL);
+                int avoidAbove = 0;
+                if (targetPid > 0 && newWid > 0 && prevFocus.valid && prevFocus.wid > 0 && prevFocus.wid != newWid) {
+                    bg_inspect_window_order(targetPid, prevFocus.wid, newWid, NULL, &avoidAbove);
+                }
+                int32_t selfPid = (int32_t)getpid();
+                int userSwitchedAway = (prevFocus.valid && curPid > 0 && curPid != prevFocus.pid && curPid != targetPid && curPid != selfPid);
+                if (!userSwitchedAway && ((targetPid > 0 && !sameApp && curPid == targetPid) || avoidAbove)) {
+                    bg_focus_restore_fast(&prevFocus, prevAx, sameApp);
+                }
+                usleep(10000);
+            }
+            if (prevAx) CFRelease(prevAx);
+            bg_focus_guard_stop(&guard);
+
+            if (newWid == 0) {
+                return buf_store_json(@{
+                    @"ok": @NO,
+                    @"error": [NSString stringWithFormat:@"Launched %@ in background, but no window appeared within %lldms", appName, (long long)effTimeout],
+                    @"errorCode": @"APP_WINDOW_TIMEOUT",
+                    @"pid": @(targetPid),
+                    @"app": appName,
+                    @"bundleId": bundleId,
+                });
+            }
+
+            return buf_store_json(@{
+                @"ok": @YES,
+                @"wid": @(newWid),
+                @"pid": @(targetPid),
+                @"app": appName,
+                @"bundleId": bundleId,
+                @"windowReady": @YES,
+                @"method": wasRunning ? @"bg_app_reopen" : @"bg_app_launch",
+            });
+        } @finally {
+            bgcua_sys_fg_lock_release();
+        }
     }
 }

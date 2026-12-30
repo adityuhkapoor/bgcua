@@ -31,19 +31,19 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_open",
-    "description": "Open a background browser window (or alternative tab with mode='tab') in ANY signed-in browser profile (Google Chrome Default/Profile 1..N, Brave, Edge, Arc, Vivaldi, Safari) without any Chrome extension or separate debugging browser. Tucks new windows behind the Dock at the back of the window stack and guards/restores foreground focus. Returns window.wid and tabId for the other tools.",
+    "description": "Open a background browser window/tab for a URL in ANY signed-in browser profile (Google Chrome, Brave, Edge, Arc, Vivaldi, Safari), OR pass 'app' without 'url' to launch/reopen any macOS desktop app (e.g. 'Messages', 'Mail', 'Notes') strictly in the background behind the user's active window with zero focus steal. Returns window.wid (and tabId for browser tabs).",
     "inputSchema": {
       "type": "object",
-      "required": ["url"],
       "properties": {
         "url": {"type": "string", "description": "Full http(s) or browser-internal (chrome://, brave://, edge://, vivaldi://, arc://, about:) address"},
+        "app": {"type": "string", "description": "Non-browser macOS application name or bundle ID (e.g. 'Messages', 'Mail', 'Notes', 'com.apple.MobileSMS') to launch/reopen in the background behind the active window when url is omitted"},
         "browser": {"type": "string", "description": "Browser name or bundle ID (e.g. 'Google Chrome', 'Brave', 'Edge', 'Safari'; defaults to running browser)"},
         "profile": {"type": "string", "description": "Profile directory ('Default', 'Profile 1'), display name ('Order', 'Adi'), or email address"},
         "mode": {"type": "string", "enum": ["window", "tab"], "description": "window (default, opens Dock-tucked background window) or tab (opens non-active background tab in wid)"},
         "wid": {"type": "integer", "description": "Target window ID when mode='tab'"},
         "width": {"type": "number"},
         "height": {"type": "number"},
-        "timeoutMs": {"type": "integer", "description": "Page load wait, default 15000"}
+        "timeoutMs": {"type": "integer", "description": "Page load or app window wait (default 15000 for URL, 5000 for app)"}
       }
     }
   },
@@ -76,7 +76,9 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "titleContains": {"type": "string"},
         "tabId": {"type": "string", "description": "Optional tab ID to read a specific (including non-active) tab"},
         "scope": {"type": "string", "enum": ["content", "window"]},
-        "maxChars": {"type": "integer", "description": "Default 20000"}
+        "maxChars": {"type": "integer", "description": "Default 20000"},
+        "autoLaunch": {"type": "boolean", "description": "When app is specified and has no open window, launch/reopen it strictly in the background with zero focus steal (default true)"},
+        "timeoutMs": {"type": "integer", "description": "Optional auto-launch window wait in ms (default 5000)"}
       }
     }
   },
@@ -121,7 +123,9 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "interactiveOnly": {"type": "boolean"},
         "filter": {"type": "string", "description": "Pipe-separated case-insensitive filter (e.g. 'Sign|Enable|Close')"},
         "maxDepth": {"type": "integer"},
-        "maxNodes": {"type": "integer"}
+        "maxNodes": {"type": "integer"},
+        "autoLaunch": {"type": "boolean", "description": "When app is specified and has no open window, launch/reopen it strictly in the background with zero focus steal (default true)"},
+        "timeoutMs": {"type": "integer", "description": "Optional auto-launch window wait in ms (default 5000)"}
       }
     }
   },
@@ -174,7 +178,9 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "deltaY": {"type": "integer"},
         "key": {"type": "string"},
         "modifiers": {"type": "array", "items": {"type": "string"}},
-        "delivery": {"type": "string", "enum": ["auto", "ax", "event"]}
+        "delivery": {"type": "string", "enum": ["auto", "ax", "event"]},
+        "autoLaunch": {"type": "boolean", "description": "When app is specified and has no open window, launch/reopen it strictly in the background with zero focus steal (default true)"},
+        "timeoutMs": {"type": "integer", "description": "Optional auto-launch window wait in ms (default 5000)"}
       }
     }
   },
@@ -214,6 +220,8 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "titleContains": {"type": "string"},
         "tabId": {"type": "string"},
         "stopOnError": {"type": "boolean", "description": "Default true"},
+        "autoLaunch": {"type": "boolean", "description": "When app is specified and has no open window, launch/reopen it strictly in the background with zero focus steal (default true)"},
+        "timeoutMs": {"type": "integer", "description": "Optional auto-launch window wait in ms (default 5000)"},
         "steps": {
           "type": "array",
           "items": {"type": "object"}
@@ -326,8 +334,26 @@ pub fn dispatch_tool(
                 profile: bgcua.types.jstr(args, "profile"),
                 title_contains: bgcua.types.jstr(args, "titleContains"),
             }
-            let .Some(win) = bgcua.windows.resolve(sel) else {
-                return "{\"ok\":false,\"error\":\"Window not found\"}"
+            let auto_launch = bgcua.types.jbool(args, "autoLaunch")
+            let timeout_ms = bgcua.types.ji64(args, "timeoutMs") ?? 5000i64
+            let allow_fg = bgcua.types.jbool(args, "allowForeground") ?? false
+            let rlo = bgcua.executor.resolve_or_auto_launch(sel, auto_launch, timeout_ms, allow_fg, "tree")
+            let .Some(win) = rlo.win else {
+                match rlo.error {
+                    .Some(err_out) => {
+                        let msg = err_out.message ?? "Window not found"
+                        let ec_part = match err_out.error_code {
+                            .Some(ec) => ",\"errorCode\":${std.json.encode(ec)}",
+                            .None => "",
+                        }
+                        let fl_part = match err_out.foreground_leak {
+                            .Some(fl) => ",\"foregroundLeak\":${if fl { "true" } else { "false" }}",
+                            .None => "",
+                        }
+                        return "{\"ok\":false,\"error\":${std.json.encode(msg)}$ec_part$fl_part}"
+                    }
+                    .None => { return "{\"ok\":false,\"error\":\"Window not found\"}" }
+                }
             }
             let scope = bgcua.types.jstr(args, "scope") ?? "content"
             let io_flag: i32 = if (bgcua.types.jbool(args, "interactiveOnly") ?? false) { 1i32 } else { 0i32 }
@@ -373,6 +399,8 @@ pub fn dispatch_tool(
             }
             let default_tab_id = bgcua.types.jstr(args, "tabId")
             let stop_on_error = bgcua.types.jbool(args, "stopOnError") ?? true
+            let default_auto_launch = bgcua.types.jbool(args, "autoLaunch")
+            let default_timeout_ms = bgcua.types.ji64(args, "timeoutMs")
             let steps: Vec<bgcua.types.ActionRequest> = []
             match args.get_view("steps") {
                 .Some(sv) if sv.is_array() => {
@@ -393,7 +421,9 @@ pub fn dispatch_tool(
                 }
                 _ => { return "{\"ok\":false,\"error\":\"Invalid steps array\"}" }
             }
-            let outcomes = bgcua.executor.run_batch(mut state, steps, .Some(default_target), default_tab_id, stop_on_error)
+            let outcomes = bgcua.executor.run_batch_with_options(
+                mut state, steps, .Some(default_target), default_tab_id, stop_on_error, default_auto_launch, default_timeout_ms,
+            )
             bgcua.types.encode_outcomes_json(outcomes)
         }
 

@@ -120,3 +120,100 @@ pub fn resolve(sel: bgcua.types.WindowSelector) -> Option<bgcua.types.WindowInfo
     let all = list_all_raw()
     resolve_from_list(all, sel)
 }
+
+pub struct AppResolveResult {
+    pub found: bool,
+    pub name: str,
+    pub bundle_id: str,
+    pub path: str,
+    pub running: bool,
+    pub pid: i32,
+}
+
+pub struct AppOpenResult {
+    pub ok: bool,
+    pub win: Option<bgcua.types.WindowInfo>,
+    pub window_ready: bool,
+    pub method: str,
+    pub error: str,
+    pub error_code: Option<str>,
+}
+
+pub fn resolve_app(app: str) -> AppResolveResult needs { bgcua.macos.MacSys } {
+    let empty = AppResolveResult { found: false, name: "", bundle_id: "", path: "", running: false, pid: 0i32 }
+    let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.app_resolve(app)) else { return empty }
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => { return empty } }
+    AppResolveResult {
+        found: bgcua.types.jbool(parsed, "found") ?? false,
+        name: bgcua.types.jstr(parsed, "name") ?? "",
+        bundle_id: bgcua.types.jstr(parsed, "bundleId") ?? "",
+        path: bgcua.types.jstr(parsed, "path") ?? "",
+        running: bgcua.types.jbool(parsed, "running") ?? false,
+        pid: bgcua.types.ji32(parsed, "pid") ?? 0i32,
+    }
+}
+
+pub fn open_app(app: str, timeout_ms: i64) -> AppOpenResult needs { bgcua.macos.MacSys } {
+    let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.app_open(app, timeout_ms)) else {
+        return AppOpenResult {
+            ok: false, win: .None, window_ready: false, method: "",
+            error: "Native app open returned no result", error_code: .None,
+        }
+    }
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => {
+        return AppOpenResult {
+            ok: false, win: .None, window_ready: false, method: "",
+            error: "Native app open returned invalid JSON", error_code: .None,
+        }
+    } }
+    if !(bgcua.types.jbool(parsed, "ok") ?? false) {
+        return AppOpenResult {
+            ok: false,
+            win: .None,
+            window_ready: false,
+            method: "",
+            error: bgcua.types.jstr(parsed, "error") ?? "Failed to open application: $app",
+            error_code: bgcua.types.jstr(parsed, "errorCode"),
+        }
+    }
+    let wid = bgcua.types.ju32(parsed, "wid") ?? 0u32
+    let pid = bgcua.types.ji32(parsed, "pid") ?? 0i32
+    let app_name = bgcua.types.jstr(parsed, "app") ?? app.clone()
+    let bundle_id = bgcua.types.jstr(parsed, "bundleId") ?? ""
+    let ready = bgcua.types.jbool(parsed, "windowReady") ?? (wid > 0u32)
+    let method = bgcua.types.jstr(parsed, "method") ?? "bg_app_launch"
+    let sel = bgcua.types.WindowSelector { wid: .Some(wid), ..bgcua.types.WindowSelector.empty() }
+    let win = if wid > 0u32 {
+        match resolve(sel) {
+            .Some(rw) => {
+                if rw.bundle_id.is_empty() && !bundle_id.is_empty() {
+                    bgcua.types.WindowInfo {
+                        wid: rw.wid, pid: rw.pid, app: rw.app, bundle_id,
+                        profile: rw.profile, title: rw.title,
+                        x: rw.x, y: rw.y, w: rw.w, h: rw.h,
+                        on_screen: rw.on_screen, layer: rw.layer,
+                    }
+                } else {
+                    rw
+                }
+            }
+            .None => bgcua.types.WindowInfo {
+                wid, pid, app: app_name, bundle_id, profile: "", title: "",
+                x: 0.0, y: 0.0, w: 0.0, h: 0.0, on_screen: true, layer: 0i64,
+            },
+        }
+    } else {
+        bgcua.types.WindowInfo {
+            wid: 0u32, pid, app: app_name, bundle_id, profile: "", title: "",
+            x: 0.0, y: 0.0, w: 0.0, h: 0.0, on_screen: false, layer: 0i64,
+        }
+    }
+    AppOpenResult {
+        ok: true,
+        win: .Some(win),
+        window_ready: ready,
+        method,
+        error: "",
+        error_code: .None,
+    }
+}

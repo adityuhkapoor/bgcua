@@ -17,6 +17,10 @@ pub shareable extern service MacSys {
     fn dock_frame(mut out_x: f64, mut out_y: f64, mut out_w: f64, mut out_h: f64) -> i32 = "bgcua_sys_dock_frame";
     fn fg_guard_reset() = "bgcua_sys_fg_guard_reset";
     fn fg_guard_interventions() -> i32 = "bgcua_sys_fg_guard_interventions";
+    fn fg_lock_acquire() -> i32 = "bgcua_sys_fg_lock_acquire";
+    fn fg_lock_release() = "bgcua_sys_fg_lock_release";
+    fn app_resolve(app: [u8]) -> u64 = "bgcua_sys_app_resolve";
+    fn app_open(app: [u8], timeout_ms: i64) -> u64 = "bgcua_sys_app_open";
     fn fg_check(
         before_pid: i32,
         before_wid: u32,

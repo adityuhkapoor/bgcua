@@ -53,6 +53,7 @@ pub struct ActionRequest {
     pub title_contains: Option<str>,
     pub url_contains: Option<str>,
     pub allow_foreground: Option<bool>,
+    pub auto_launch: Option<bool>,
     pub scope: Option<str>,
     pub snapshot_id: Option<str>,
     pub id: Option<str>,
@@ -96,6 +97,7 @@ pub fn ActionRequest.new(op: str) -> ActionRequest {
         title_contains: .None,
         url_contains: .None,
         allow_foreground: .None,
+        auto_launch: .None,
         scope: .None,
         snapshot_id: .None,
         id: .None,
@@ -484,6 +486,7 @@ pub fn parse_action_request(v: std.json.Value, forced_op: Option<str>) -> Option
     req.title_contains = jstr(v, "titleContains")
     req.url_contains = jstr(v, "urlContains")
     req.allow_foreground = jbool(v, "allowForeground")
+    req.auto_launch = jbool(v, "autoLaunch")
     req.scope = jstr(v, "scope")
     req.snapshot_id = jstr(v, "snapshotId")
     req.id = jstr(v, "id")

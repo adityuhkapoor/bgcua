@@ -257,13 +257,141 @@ priv fn viewport_coords(win: bgcua.types.WindowInfo, gx: f64, gy: f64) -> Option
     }
 }
 
+pub fn should_auto_launch(sel: bgcua.types.WindowSelector, auto_launch_opt: Option<bool>, op: str) -> bool {
+    if !(auto_launch_opt ?? true) { return false }
+    if sel.wid.is_some() || sel.pid.is_some() { return false }
+    match sel.app {
+        .Some(a) => {
+            if a.trim().is_empty() { return false }
+        }
+        .None => { return false }
+    }
+    op != "close" && op != "open" && op != "sleep" && op != "navigate"
+}
+
+pub fn is_app_open_request(url: Option<str>, app: Option<str>, browser: Option<str>) -> bool {
+    let has_url = match url {
+        .Some(u) => !u.trim().is_empty(),
+        .None => false,
+    }
+    if has_url { return false }
+    let has_app = match app {
+        .Some(a) => !a.trim().is_empty(),
+        .None => false,
+    }
+    let has_browser = match browser {
+        .Some(b) => !b.trim().is_empty(),
+        .None => false,
+    }
+    has_app && !has_browser
+}
+
+pub struct ResolveLaunchOutcome {
+    pub win: Option<bgcua.types.WindowInfo>,
+    pub before_front: Option<bgcua.types.FrontInfo>,
+    pub did_launch: bool,
+    pub error: Option<bgcua.types.ActionOutcome>,
+}
+
+pub fn resolve_or_auto_launch(
+    sel: bgcua.types.WindowSelector,
+    auto_launch_opt: Option<bool>,
+    timeout_ms: i64,
+    allow_fg: bool,
+    op: str,
+) -> ResolveLaunchOutcome needs { std.sys.Clock, bgcua.macos.MacSys } {
+    let timer = std.time.Timer.start()
+    if bgcua.windows.resolve(sel) is .Some(w) {
+        return ResolveLaunchOutcome { win: .Some(w), before_front: .None, did_launch: false, error: .None }
+    }
+    if !should_auto_launch(sel, auto_launch_opt, op) {
+        return ResolveLaunchOutcome {
+            win: .None,
+            before_front: .None,
+            did_launch: false,
+            error: .Some(bgcua.types.ActionOutcome.fail_msg(op, elapsed_ms(timer), "Window not found for selector")),
+        }
+    }
+    let app_name = match sel.app {
+        .Some(a) => a.trim(),
+        .None => "",
+    }
+    let locked = bgcua.macos.MacSys.fg_lock_acquire() != 0i32
+    defer {
+        if locked { bgcua.macos.MacSys.fg_lock_release() }
+    }
+
+    let before_front: Option<bgcua.types.FrontInfo> = if !allow_fg {
+        bgcua.macos.MacSys.fg_guard_reset()
+        snapshot_front()
+    } else {
+        .None
+    }
+
+    // Re-check under cross-process lock in case a sibling call just finished launching it.
+    if bgcua.windows.resolve(sel) is .Some(w) {
+        return ResolveLaunchOutcome { win: .Some(w), before_front, did_launch: false, error: .None }
+    }
+
+    let launched = bgcua.windows.open_app(app_name, timeout_ms)
+    if !launched.ok {
+        let fail = bgcua.types.ActionOutcome {
+            op: op.clone(),
+            ok: false,
+            elapsed_ms: elapsed_ms(timer),
+            method: .None,
+            message: .Some(launched.error),
+            node_json: .None,
+            tree_json: .None,
+            capture_json: .None,
+            window: .None,
+            tab_id: .None,
+            text: .None,
+            truncated: .None,
+            foreground_leak: .None,
+            error_code: launched.error_code,
+            leak_json: .None,
+        }
+        return ResolveLaunchOutcome { win: .None, before_front, did_launch: false, error: .Some(fail) }
+    }
+
+    let .Some(lwin) = launched.win else {
+        return ResolveLaunchOutcome {
+            win: .None,
+            before_front,
+            did_launch: true,
+            error: .Some(bgcua.types.ActionOutcome.fail_msg(op, elapsed_ms(timer), "Launched '$app_name' in background, but no window appeared")),
+        }
+    }
+
+    // Always verify zero-foreground leak for auto-launch (even when triggering op is read-only like text/tree).
+    if !allow_fg {
+        let probe = bgcua.types.ActionOutcome.ok_simple(op, elapsed_ms(timer), launched.method.clone())
+        let checked = enforce_zero_foreground_checked(op, before_front, lwin.pid, lwin.wid, false, move probe, timer, true)
+        if checked.foreground_leak == .Some(true) {
+            return ResolveLaunchOutcome { win: .None, before_front, did_launch: true, error: .Some(checked) }
+        }
+    }
+
+    let resolved = bgcua.windows.resolve(sel)
+    match resolved {
+        .Some(w) => ResolveLaunchOutcome { win: .Some(w), before_front, did_launch: true, error: .None },
+        .None => ResolveLaunchOutcome {
+            win: .None,
+            before_front,
+            did_launch: true,
+            error: .Some(bgcua.types.ActionOutcome.fail_msg(op, elapsed_ms(timer), "Window not found for selector (launched '$app_name' in background)")),
+        },
+    }
+}
+
 pub fn run_single(
     mut state: bgcua.types.BridgeState,
     req: bgcua.types.ActionRequest,
     default_target: Option<bgcua.types.WindowSelector>,
     default_tab_id: Option<str>,
 ) -> bgcua.types.ActionOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
-    let (out, _pending) = run_single_tracked(mut state, req, default_target, default_tab_id)
+    let (out, _pending) = run_single_tracked(mut state, req, default_target, default_tab_id, .None, .None)
     out
 }
 
@@ -272,6 +400,8 @@ priv fn run_single_tracked(
     req: bgcua.types.ActionRequest,
     default_target: Option<bgcua.types.WindowSelector>,
     default_tab_id: Option<str>,
+    default_auto_launch: Option<bool>,
+    default_timeout_ms: Option<i64>,
 ) -> (bgcua.types.ActionOutcome, Option<PendingFgCheck>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
     let timer = std.time.Timer.start()
     state.seq = state.seq + 1i64
@@ -302,14 +432,65 @@ priv fn run_single_tracked(
 
     let allow_fg = req.allow_foreground ?? false
     let guard_leak = !allow_fg && !is_read_only_op(req.op)
-    let before_front: Option<bgcua.types.FrontInfo> = if guard_leak {
-        bgcua.macos.MacSys.fg_guard_reset()
-        snapshot_front()
-    } else {
-        .None
-    }
 
     if req.op == "open" {
+        let locked = bgcua.macos.MacSys.fg_lock_acquire() != 0i32
+        defer {
+            if locked { bgcua.macos.MacSys.fg_lock_release() }
+        }
+        let open_before_front: Option<bgcua.types.FrontInfo> = if guard_leak {
+            bgcua.macos.MacSys.fg_guard_reset()
+            snapshot_front()
+        } else {
+            .None
+        }
+
+        // Background non-browser macOS app launch/reopen when `app` is provided without `url`.
+        if is_app_open_request(req.url, req.app, req.browser) {
+            let app_name = match req.app { .Some(a) => a.trim(), .None => "" }
+            let eff_timeout = req.timeout_ms ?? default_timeout_ms ?? 5000i64
+            let launched = bgcua.windows.open_app(app_name, eff_timeout)
+            if !launched.ok {
+                let fail_out = bgcua.types.ActionOutcome {
+                    op: req.op.clone(),
+                    ok: false,
+                    elapsed_ms: elapsed_ms(timer),
+                    method: .None,
+                    message: .Some(launched.error),
+                    node_json: .None,
+                    tree_json: .None,
+                    capture_json: .None,
+                    window: .None,
+                    tab_id: .None,
+                    text: .None,
+                    truncated: .None,
+                    foreground_leak: .None,
+                    error_code: launched.error_code,
+                    leak_json: .None,
+                }
+                return (fail_out, .None)
+            }
+            let .Some(w) = launched.win else {
+                return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Launched '$app_name' in background, but no window appeared"), .None)
+            }
+            let ok_out = landed_outcome(req.op, w, .None, launched.window_ready, launched.method, timer)
+            let checked = enforce_zero_foreground(req.op, open_before_front, w.pid, w.wid, allow_fg, move ok_out, timer)
+            let pending: Option<PendingFgCheck> = if guard_leak && checked.foreground_leak != .Some(true) {
+                match open_before_front {
+                    .Some(bf) => .Some(PendingFgCheck { before: bf, target_pid: w.pid, target_wid: w.wid, trigger_op: req.op.clone() }),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            return (checked, pending)
+        }
+
+        let has_url = match req.url { .Some(u) => !u.trim().is_empty(), .None => false }
+        if !has_url {
+            return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "url or app is required"), .None)
+        }
+
         let target_wid: Option<u32> = match req.wid {
             .Some(w) => .Some(w),
             .None => match default_target { .Some(d) => d.wid, .None => .None },
@@ -336,9 +517,9 @@ priv fn run_single_tracked(
             .None => .None,
         }
         if open_target is .Some((wpid, wwid)) {
-            let checked = enforce_zero_foreground(req.op, before_front, wpid, wwid, allow_fg, move open_outcome, timer)
+            let checked = enforce_zero_foreground(req.op, open_before_front, wpid, wwid, allow_fg, move open_outcome, timer)
             let pending: Option<PendingFgCheck> = if guard_leak && checked.foreground_leak != .Some(true) {
-                match before_front {
+                match open_before_front {
                     .Some(bf) => .Some(PendingFgCheck { before: bf, target_pid: wpid, target_wid: wwid, trigger_op: req.op.clone() }),
                     .None => .None,
                 }
@@ -348,6 +529,13 @@ priv fn run_single_tracked(
             return (checked, pending)
         }
         return (open_outcome, .None)
+    }
+
+    let before_front: Option<bgcua.types.FrontInfo> = if guard_leak {
+        bgcua.macos.MacSys.fg_guard_reset()
+        snapshot_front()
+    } else {
+        .None
     }
 
     let def_wid: Option<u32> = match default_target { .Some(d) => d.wid, .None => .None }
@@ -371,9 +559,15 @@ priv fn run_single_tracked(
         profile: if req.profile.is_some() { req.profile.clone() } else { def_prof },
         title_contains: if req.title_contains.is_some() { req.title_contains.clone() } else { def_title },
     }
-    let .Some(win) = bgcua.windows.resolve(sel) else {
-        return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Window not found for selector"), .None)
+    let eff_auto_launch: Option<bool> = if req.auto_launch.is_some() { req.auto_launch } else { default_auto_launch }
+    let eff_launch_timeout = req.timeout_ms ?? default_timeout_ms ?? 5000i64
+    let rlo = resolve_or_auto_launch(sel, eff_auto_launch, eff_launch_timeout, allow_fg, req.op)
+    let .Some(win) = rlo.win else {
+        let err_out = rlo.error ?? bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Window not found for selector")
+        return (err_out, .None)
     }
+    let eff_before_front = if before_front.is_some() { before_front } else { rlo.before_front }
+    let eff_guard_leak = guard_leak || (rlo.did_launch && !allow_fg)
     let eff_tab_id: Option<str> = match req.tab_id {
         .Some(t) if !t.is_empty() => .Some(t.clone()),
         _ => match default_tab_id {
@@ -390,9 +584,13 @@ priv fn run_single_tracked(
     }
 
     let out = run_resolved(req, win, eff_tab_id, scope, timer)
-    let checked = enforce_zero_foreground(req.op, before_front, win.pid, win.wid, allow_fg, move out, timer)
-    let pending: Option<PendingFgCheck> = if guard_leak && checked.foreground_leak != .Some(true) {
-        match before_front {
+    let checked = if eff_guard_leak {
+        enforce_zero_foreground_checked(req.op, eff_before_front, win.pid, win.wid, allow_fg, move out, timer, rlo.did_launch)
+    } else {
+        out
+    }
+    let pending: Option<PendingFgCheck> = if eff_guard_leak && checked.foreground_leak != .Some(true) {
+        match eff_before_front {
             .Some(bf) => {
                 // After a successful close, target_wid no longer exists so only check app-level foregrounding.
                 let twid: u32 = if req.op == "close" && checked.ok { 0u32 } else { win.wid }
@@ -1029,6 +1227,18 @@ pub fn run_batch(
     default_tab_id: Option<str>,
     stop_on_error: bool,
 ) -> Vec<bgcua.types.ActionOutcome> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+    run_batch_with_options(mut state, steps, default_target, default_tab_id, stop_on_error, .None, .None)
+}
+
+pub fn run_batch_with_options(
+    mut state: bgcua.types.BridgeState,
+    steps: Vec<bgcua.types.ActionRequest>,
+    default_target: Option<bgcua.types.WindowSelector>,
+    default_tab_id: Option<str>,
+    stop_on_error: bool,
+    default_auto_launch: Option<bool>,
+    default_timeout_ms: Option<i64>,
+) -> Vec<bgcua.types.ActionOutcome> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
     let out: Vec<bgcua.types.ActionOutcome> = []
     let cur_default = default_target.clone()
     let cur_tab = default_tab_id.clone()
@@ -1042,7 +1252,7 @@ pub fn run_batch(
             .None => false,
         }
         let step_timer = std.time.Timer.start()
-        let (r0, step_pending) = run_single_tracked(mut state, step, cur_default, cur_tab)
+        let (r0, step_pending) = run_single_tracked(mut state, step, cur_default, cur_tab, default_auto_launch, default_timeout_ms)
         let r = if step_allow_fg {
             pending_fg = .None
             r0
