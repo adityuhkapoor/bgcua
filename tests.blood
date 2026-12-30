@@ -581,3 +581,62 @@ test "vcard vault zero plaintext on disk, biometric gate, merchant lock, spend l
         assert bio_av >= 0i32 && bio_av <= 2i32
     }
 }
+
+test "action request parses ref and exact aliases and rejects empty selectors" {
+    let v_ref = try {
+        std.json.Value.parse("{\"op\":\"press\",\"snapshotId\":\"s1\",\"ref\":\"e3\",\"exact\":\"Transaction History\"}")?
+    } catch { std.json.Bad { .. } => { assert false; return } }
+    let .Some(req_ref) = bgcua.types.parse_action_request(v_ref, .None) else { assert false; return }
+    assert req_ref.snapshot_id is .Some(s) && s == "s1"
+    assert req_ref.id is .Some(i) && i == "e3"
+    assert req_ref.exact_text is .Some(ex) && ex == "Transaction History"
+    assert bgcua.executor.has_element_selector(req_ref)
+
+    // Explicit id and exactText take precedence over ref/exact aliases
+    let v_both = try {
+        std.json.Value.parse("{\"op\":\"press\",\"id\":\"e9\",\"ref\":\"e3\",\"exactText\":\"Save\",\"exact\":\"Cancel\"}")?
+    } catch { std.json.Bad { .. } => { assert false; return } }
+    let .Some(req_both) = bgcua.types.parse_action_request(v_both, .None) else { assert false; return }
+    assert req_both.id is .Some(i) && i == "e9"
+    assert req_both.exact_text is .Some(ex) && ex == "Save"
+
+    // Empty selector is rejected so press/select/fill never hit AXWebArea or Skip to Content
+    let empty_req = bgcua.types.ActionRequest.new("press")
+    assert !bgcua.executor.has_element_selector(empty_req)
+
+    let blank_req = bgcua.types.ActionRequest {
+        id: .Some(""),
+        role: .Some(""),
+        text: .Some(""),
+        exact_text: .Some(""),
+        ..bgcua.types.ActionRequest.new("fill")
+    }
+    assert !bgcua.executor.has_element_selector(blank_req)
+    assert bgcua.executor.has_element_selector(bgcua.types.ActionRequest { role: .Some("button"), ..bgcua.types.ActionRequest.new("press") })
+}
+
+test "parse_tab_owner_from_json resolves exact Incognito window and respects pid filter" {
+    let tabs_json = "[{\"wid\":43762,\"pid\":4845,\"tabId\":\"861968141\",\"active\":true,\"title\":\"Graduation Application\"},{\"wid\":46739,\"pid\":4845,\"tabId\":\"861967845\",\"active\":false,\"title\":\"Accounts - chase.com\"},{\"wid\":43926,\"pid\":45648,\"tabId\":\"861967845\",\"active\":true,\"title\":\"Other PID\"}]"
+
+    // Finds the exact Incognito window (46739) for non-active tabId 861967845 under pid 4845
+    let hit = bgcua.browser.parse_tab_owner_from_json(tabs_json, "861967845", .Some(4845i32))
+    assert hit is .Some((wid, pid)) && wid == 46739u32 && pid == 4845i32
+
+    // Filters by second Chrome PID cleanly (fail-closed multi-PID targeting)
+    let hit_other = bgcua.browser.parse_tab_owner_from_json(tabs_json, "861967845", .Some(45648i32))
+    assert hit_other is .Some((wid, pid)) && wid == 43926u32 && pid == 45648i32
+
+    // Unknown tabId or mismatched PID returns None (never falls back to focused window)
+    assert bgcua.browser.parse_tab_owner_from_json(tabs_json, "999999", .Some(4845i32)).is_none()
+    assert bgcua.browser.parse_tab_owner_from_json(tabs_json, "861967845", .Some(11111i32)).is_none()
+    assert bgcua.browser.parse_tab_owner_from_json(tabs_json, "", .Some(4845i32)).is_none()
+    assert bgcua.browser.parse_tab_owner_from_json("not-json", "861967845", .None).is_none()
+}
+
+test "mcp schema exposes tabId/browser on bgcua_tree and ref/exact on bgcua_act" {
+    let schema = bgcua.mcp.compact_tools_schema()
+    assert schema.contains("\"name\":\"bgcua_tree\"")
+    assert schema.contains("\"tabId\":{\"type\":\"string\",\"description\":\"Optional tab ID to read a specific (including non-active) tab via Shadow-DOM-piercing JS\"}")
+    assert schema.contains("\"ref\":{\"type\":\"string\",\"description\":\"Alias for id\"}")
+    assert schema.contains("\"exact\":{\"type\":\"string\",\"description\":\"Alias for exactText\"}")
+}

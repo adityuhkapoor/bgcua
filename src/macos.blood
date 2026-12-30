@@ -157,6 +157,17 @@ pub shareable extern service MacSys {
         tab_id: [u8],
         max_chars: i32,
     ) -> u64 = "bgcua_sys_tab_read_text";
+    fn tab_tree(
+        wid: u32,
+        pid: i32,
+        bundle: [u8],
+        title: [u8],
+        as_win: [u8],
+        tab_id: [u8],
+        interactive_only: i32,
+        filter: [u8],
+        max_nodes: i32,
+    ) -> u64 = "bgcua_sys_tab_tree";
     fn tab_act(
         wid: u32,
         pid: i32,
