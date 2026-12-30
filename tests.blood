@@ -175,7 +175,7 @@ test "deterministic foreground leak classifier and loud outcome encoding" {
     assert encoded.contains("\"action\":\"FILE_BGCUA_PR\"")
 }
 
-test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" {
+test "mcp json-rpc initialize, ping, tools/list (15 tools), and unknown method" {
     provide { std.sys.Host, bgcua.macos.MacSys } {
         let state = bgcua.types.BridgeState.new()
         let init_resp = bgcua.mcp.handle_rpc_line(
@@ -198,6 +198,7 @@ test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" 
         let list_str = list ?? ""
         assert list_str.contains("bgcua_profiles")
         assert list_str.contains("bgcua_tabs")
+        assert list_str.contains("bgcua_focus_tab")
         assert list_str.contains("bgcua_vcard_seal")
         assert list_str.contains("bgcua_vcard_fill")
         assert !list_str.contains("BrowserMCP")
@@ -209,9 +210,91 @@ test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" 
             },
             .None => 0u64,
         }
-        assert tools_len == 14u64
+        assert tools_len == 15u64
+        assert bgcua.cli_tool_name("focus_tab") is .Some(n0) && n0 == "bgcua_focus_tab"
         assert bgcua.cli_tool_name("vcard_seal") is .Some(n1) && n1 == "bgcua_vcard_seal"
         assert bgcua.cli_tool_name("vcard_fill") is .Some(n2) && n2 == "bgcua_vcard_fill"
+    }
+}
+
+test "cli help flags, usage text, and focus_tab request parsing" {
+    assert bgcua.is_help_flag("--help")
+    assert bgcua.is_help_flag("-h")
+    assert bgcua.is_help_flag("help")
+    assert !bgcua.is_help_flag("profiles")
+    assert !bgcua.is_help_flag("")
+    let usage = bgcua.usage_text()
+    assert usage.contains("focus_tab")
+    assert usage.contains("profiles")
+    assert usage.contains("help")
+
+    assert !bgcua.executor.is_read_only_op("focus_tab")
+
+    let raw = "{\"op\":\"focus_tab\",\"wid\":43468,\"windowId\":\"861965154\",\"tabId\":\"861967531\",\"activateWindow\":true}"
+    let parsed = std.json.Value.parse(raw)?
+    let .Some(req) = bgcua.types.parse_action_request(parsed, .None) else { assert false; return }
+    assert req.op == "focus_tab"
+    assert req.wid is .Some(w) && w == 43468u32
+    assert req.window_id is .Some(wid_s) && wid_s == "861965154"
+    assert req.tab_id is .Some(tid_s) && tid_s == "861967531"
+    assert req.activate_window is .Some(a) && a == true
+
+    let raw_forced = "{\"tabId\":\"123\"}"
+    let parsed_forced = std.json.Value.parse(raw_forced)?
+    let .Some(req_f) = bgcua.types.parse_action_request(parsed_forced, .Some("focus_tab")) else { assert false; return }
+    assert req_f.op == "focus_tab"
+    assert req_f.tab_id is .Some(tid_f) && tid_f == "123"
+    assert req_f.activate_window.is_none()
+}
+
+test "chromium profile suffix resolution handles colliding display names and formatted titles" {
+    provide { bgcua.macos.MacSys } {
+        // Default and Profile 4 share display name "Aditya"; only Default is lastActive.
+        let profs_one_active = "[{\"profileDir\":\"Default\",\"name\":\"Aditya\",\"gaiaGivenName\":\"Aditya\",\"lastActive\":true},{\"profileDir\":\"Profile 1\",\"name\":\"Order\",\"gaiaGivenName\":\"Order\",\"lastActive\":false},{\"profileDir\":\"Profile 2\",\"name\":\"Aditya (School)\",\"gaiaGivenName\":\"Aditya\",\"lastActive\":true},{\"profileDir\":\"Profile 4\",\"name\":\"Aditya\",\"gaiaGivenName\":\"Aditya\",\"lastActive\":false}]"
+
+        // 1. Unique display name resolves unambiguously
+        let r_order = bgcua.macos.take_buf(bgcua.macos.MacSys.resolve_profile_suffix(profs_one_active, "Order")) ?? "{}"
+        let v_order = std.json.Value.parse(r_order)?
+        assert (bgcua.types.jbool(v_order, "matched") ?? false) == true
+        assert (bgcua.types.jbool(v_order, "ambiguous") ?? true) == false
+        assert (bgcua.types.jstr(v_order, "profileDir") ?? "") == "Profile 1"
+
+        // 2. Colliding display name disambiguated by lastActive -> Default (NOT Profile 4)
+        let r_aditya = bgcua.macos.take_buf(bgcua.macos.MacSys.resolve_profile_suffix(profs_one_active, "Aditya")) ?? "{}"
+        let v_aditya = std.json.Value.parse(r_aditya)?
+        assert (bgcua.types.jbool(v_aditya, "matched") ?? false) == true
+        assert (bgcua.types.jbool(v_aditya, "ambiguous") ?? true) == false
+        assert (bgcua.types.jstr(v_aditya, "profileDir") ?? "") == "Default"
+
+        // 3. Chrome "<gaiaGivenName> (<name>)" title format resolves Profile 2 and normalizes name
+        let r_school = bgcua.macos.take_buf(bgcua.macos.MacSys.resolve_profile_suffix(profs_one_active, "Aditya (Aditya (School))")) ?? "{}"
+        let v_school = std.json.Value.parse(r_school)?
+        assert (bgcua.types.jbool(v_school, "matched") ?? false) == true
+        assert (bgcua.types.jbool(v_school, "ambiguous") ?? true) == false
+        assert (bgcua.types.jstr(v_school, "profileDir") ?? "") == "Profile 2"
+        assert (bgcua.types.jstr(v_school, "name") ?? "") == "Aditya (School)"
+
+        // 4. Colliding display name where BOTH profiles are lastActive -> marked ambiguous (never guesses)
+        let profs_both_active = "[{\"profileDir\":\"Default\",\"name\":\"Aditya\",\"gaiaGivenName\":\"Aditya\",\"lastActive\":true},{\"profileDir\":\"Profile 4\",\"name\":\"Aditya\",\"gaiaGivenName\":\"Aditya\",\"lastActive\":true}]"
+        let r_both = bgcua.macos.take_buf(bgcua.macos.MacSys.resolve_profile_suffix(profs_both_active, "Aditya")) ?? "{}"
+        let v_both = std.json.Value.parse(r_both)?
+        assert (bgcua.types.jbool(v_both, "matched") ?? false) == true
+        assert (bgcua.types.jbool(v_both, "ambiguous") ?? false) == true
+        assert (bgcua.types.jstr(v_both, "profileDir") ?? "") == ""
+        let cands = bgcua.types.jstr_vec(v_both, "candidates")
+        assert cands.len() == 2u64
+
+        // 5. Colliding display name where NEITHER profile is lastActive -> marked ambiguous
+        let profs_none_active = "[{\"profileDir\":\"Default\",\"name\":\"Aditya\",\"gaiaGivenName\":\"Aditya\",\"lastActive\":false},{\"profileDir\":\"Profile 4\",\"name\":\"Aditya\",\"gaiaGivenName\":\"Aditya\",\"lastActive\":false}]"
+        let r_none = bgcua.macos.take_buf(bgcua.macos.MacSys.resolve_profile_suffix(profs_none_active, "Aditya")) ?? "{}"
+        let v_none = std.json.Value.parse(r_none)?
+        assert (bgcua.types.jbool(v_none, "ambiguous") ?? false) == true
+        assert (bgcua.types.jstr(v_none, "profileDir") ?? "") == ""
+
+        // 6. Unknown suffix returns matched=false
+        let r_unk = bgcua.macos.take_buf(bgcua.macos.MacSys.resolve_profile_suffix(profs_one_active, "Nonexistent")) ?? "{}"
+        let v_unk = std.json.Value.parse(r_unk)?
+        assert (bgcua.types.jbool(v_unk, "matched") ?? true) == false
     }
 }
 

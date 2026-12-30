@@ -3,7 +3,7 @@ namespace bgcua.mcp
 pub const SERVER_NAME: str = "bgcua"
 pub const SERVER_VERSION: str = "2.0.0"
 
-// 14-tool zero-extension MCP tools/list schema (multi-browser, multi-profile, alternative-tab, zero-leak vcard vault)
+// 15-tool zero-extension MCP tools/list schema (multi-browser, multi-profile, alternative-tab, zero-leak vcard vault)
 pub const TOOLS_SCHEMA_JSON: str = r#"[
   {
     "name": "bgcua_profiles",
@@ -81,6 +81,26 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
     }
   },
   {
+    "name": "bgcua_focus_tab",
+    "description": "Focus/activate a specific browser tab by tabId (and optional wid/windowId). Keeps the window in the background by default; set activateWindow=true to raise the window and bring the browser forward when handing off a prompt (e.g. Cloudflare/2FA) to the user.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["tabId"],
+      "properties": {
+        "tabId": {"type": "string", "description": "Target tab ID from bgcua_tabs or bgcua_open"},
+        "wid": {"type": "integer", "description": "Optional macOS window ID"},
+        "windowId": {"type": "string", "description": "Optional browser AppleScript window ID from bgcua_tabs"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "browser": {"type": "string"},
+        "profile": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "activateWindow": {"type": "boolean", "description": "Bring the browser window and app to the foreground (default false)"},
+        "allowForeground": {"type": "boolean"}
+      }
+    }
+  },
+  {
     "name": "bgcua_close",
     "description": "Close a window or tab opened by bgcua_open (zero focus change). Refuses unowned windows/tabs.",
     "inputSchema": {
@@ -143,19 +163,21 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_act",
-    "description": "Perform one background UI action (press, select, fill, click_at, key, scroll) without moving the cursor or stealing window focus (zero extensions). Uses direct AXPress/AXSetValue/AXSelected/AXScrollToVisible and SkyLight CGEventField 51 window-targeted events (works on occluded same-PID Chrome windows across all profiles), plus direct alternative-tab actions when tabId is provided.",
+    "description": "Perform one background UI action (press, select, fill, click_at, key, scroll, focus_tab) without moving the cursor or stealing window focus (zero extensions). Uses direct AXPress/AXSetValue/AXSelected/AXScrollToVisible and SkyLight CGEventField 51 window-targeted events (works on occluded same-PID Chrome windows across all profiles), plus direct alternative-tab actions when tabId is provided.",
     "inputSchema": {
       "type": "object",
       "required": ["op"],
       "properties": {
-        "op": {"type": "string", "enum": ["press", "select", "fill", "click_at", "key", "scroll"]},
+        "op": {"type": "string", "enum": ["press", "select", "fill", "click_at", "key", "scroll", "focus_tab"]},
         "wid": {"type": "integer"},
+        "windowId": {"type": "string", "description": "Optional browser AppleScript window ID (for focus_tab)"},
         "pid": {"type": "integer"},
         "app": {"type": "string"},
         "browser": {"type": "string"},
         "profile": {"type": "string"},
         "titleContains": {"type": "string"},
         "tabId": {"type": "string", "description": "Optional tab ID to act on a non-active/alternative tab without switching active tab"},
+        "activateWindow": {"type": "boolean", "description": "For focus_tab: bring the browser window and app to the foreground (default false)"},
         "allowForeground": {"type": "boolean"},
         "scope": {"type": "string", "enum": ["content", "window"]},
         "snapshotId": {"type": "string"},
@@ -202,7 +224,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_batch",
-    "description": "Execute a deterministic multi-step background UI sequence (open, navigate, text, close, press, select, fill, wait_for, wait_gone, tree, capture, key, scroll, click_at, sleep) in ONE tool call with zero LLM round trips and zero cursor/focus stealing. Steps after an open automatically target the window (and tabId in mode='tab') it created.",
+    "description": "Execute a deterministic multi-step background UI sequence (open, navigate, text, focus_tab, close, press, select, fill, wait_for, wait_gone, tree, capture, key, scroll, click_at, sleep) in ONE tool call with zero LLM round trips and zero cursor/focus stealing. Steps after an open automatically target the window (and tabId in mode='tab') it created.",
     "inputSchema": {
       "type": "object",
       "required": ["steps"],
@@ -342,12 +364,13 @@ pub fn dispatch_tool(
             }
         }
 
-        "bgcua_capture" | "bgcua_open" | "bgcua_navigate" | "bgcua_text" | "bgcua_close" => {
+        "bgcua_capture" | "bgcua_open" | "bgcua_navigate" | "bgcua_text" | "bgcua_focus_tab" | "bgcua_close" => {
             let forced_op = match name {
                 "bgcua_capture" => "capture",
                 "bgcua_open" => "open",
                 "bgcua_navigate" => "navigate",
                 "bgcua_text" => "text",
+                "bgcua_focus_tab" => "focus_tab",
                 _ => "close",
             }
             let .Some(req) = bgcua.types.parse_action_request(args, .Some(forced_op)) else {
