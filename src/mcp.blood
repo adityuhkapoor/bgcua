@@ -49,13 +49,13 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_navigate",
-    "description": "Load another URL in a window or tab opened by bgcua_open and wait for it (zero extensions; uses zero-focus-steal JS-AE or pure AX omnibox). Refuses unowned windows and any owned window the user has moved into unless targeting an owned background tab.",
+    "description": "Load another URL in a window or tab opened by bgcua_open and wait for it (zero extensions; uses zero-focus-steal JS-AE or pure AX omnibox). Refuses unowned windows and any owned window the user has moved into unless targeting an owned background tab. Pass tabId alone (wid optional) to resolve the window directly by tab ID.",
     "inputSchema": {
       "type": "object",
-      "required": ["wid", "url"],
+      "required": ["url"],
       "properties": {
-        "wid": {"type": "integer"},
-        "tabId": {"type": "string", "description": "Optional specific tab ID (for alternative-tab navigation)"},
+        "wid": {"type": "integer", "description": "Window ID (optional when tabId is provided)"},
+        "tabId": {"type": "string", "description": "Specific tab ID (resolves window directly without wid, immune to dynamic active-tab titles)"},
         "url": {"type": "string"},
         "timeoutMs": {"type": "integer", "description": "Default 15000"},
         "allowForeground": {"type": "boolean"}
@@ -64,7 +64,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_text",
-    "description": "Read a window's or alternative tab's content as plain text, one line per block (zero focus change). Pass tabId to read a non-active tab without switching the user's active tab.",
+    "description": "Read a window's or alternative tab's content as plain text, one line per block (zero focus change). Pass tabId (wid optional) to read a non-active tab across both light DOM and open Shadow DOM without switching the user's active tab.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -74,7 +74,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "browser": {"type": "string"},
         "profile": {"type": "string"},
         "titleContains": {"type": "string"},
-        "tabId": {"type": "string", "description": "Optional tab ID to read a specific (including non-active) tab"},
+        "tabId": {"type": "string", "description": "Optional tab ID to read a specific (including non-active) tab; resolves window directly without wid"},
         "scope": {"type": "string", "enum": ["content", "window"]},
         "maxChars": {"type": "integer", "description": "Default 20000"}
       }
@@ -82,13 +82,12 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_close",
-    "description": "Close a window or tab opened by bgcua_open (zero focus change). Refuses unowned windows/tabs.",
+    "description": "Close a window or tab opened by bgcua_open (zero focus change). Refuses unowned windows/tabs. Pass tabId alone (wid optional) to close a specific tab directly.",
     "inputSchema": {
       "type": "object",
-      "required": ["wid"],
       "properties": {
-        "wid": {"type": "integer"},
-        "tabId": {"type": "string", "description": "Optional specific tab ID to close without closing the window"}
+        "wid": {"type": "integer", "description": "Window ID (optional when tabId is provided)"},
+        "tabId": {"type": "string", "description": "Optional specific tab ID to close without closing the window (resolves window directly without wid)"}
       }
     }
   },
@@ -155,7 +154,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "browser": {"type": "string"},
         "profile": {"type": "string"},
         "titleContains": {"type": "string"},
-        "tabId": {"type": "string", "description": "Optional tab ID to act on a non-active/alternative tab without switching active tab"},
+        "tabId": {"type": "string", "description": "Optional tab ID to act on a non-active/alternative tab without switching active tab; resolves window directly without wid"},
         "allowForeground": {"type": "boolean"},
         "scope": {"type": "string", "enum": ["content", "window"]},
         "snapshotId": {"type": "string"},
@@ -180,7 +179,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_wait",
-    "description": "Poll a background window's live AX tree (or an alternative tab when tabId is given) every 100ms until an element appears (wait_for) or disappears (wait_gone).",
+    "description": "Poll a background window's live AX tree (or an alternative tab when tabId is given, wid optional) every 100ms until an element appears (wait_for) or disappears (wait_gone).",
     "inputSchema": {
       "type": "object",
       "required": ["op"],
@@ -202,7 +201,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_batch",
-    "description": "Execute a deterministic multi-step background UI sequence (open, navigate, text, close, press, select, fill, wait_for, wait_gone, tree, capture, key, scroll, click_at, sleep) in ONE tool call with zero LLM round trips and zero cursor/focus stealing. Steps after an open automatically target the window (and tabId in mode='tab') it created.",
+    "description": "Execute a deterministic multi-step background UI sequence (open, navigate, text, close, press, select, fill, wait_for, wait_gone, tree, capture, key, scroll, click_at, sleep) in ONE tool call with zero LLM round trips and zero cursor/focus stealing. Steps after an open automatically target the window (and tabId in mode='tab') it created. Pass tabId alone (wid optional) to target a specific tab directly.",
     "inputSchema": {
       "type": "object",
       "required": ["steps"],

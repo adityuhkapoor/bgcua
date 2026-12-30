@@ -31,6 +31,9 @@ pub struct OpenResult {
 pub struct NavResult {
     pub loaded: bool,
     pub method: str,
+    pub non_active_tab: bool,
+    pub after_active_tab_id: str,
+    pub spawned_wid: u32,
 }
 
 priv fn owned_dir() -> str needs { std.sys.Env } {
@@ -322,6 +325,9 @@ pub fn navigate(
     NavResult {
         loaded: bgcua.types.jbool(parsed, "loaded") ?? false,
         method: bgcua.types.jstr(parsed, "method") ?? "native",
+        non_active_tab: bgcua.types.jbool(parsed, "nonActiveTab") ?? false,
+        after_active_tab_id: bgcua.types.jstr(parsed, "afterActiveTabId") ?? "",
+        spawned_wid: bgcua.types.ju32(parsed, "spawnedWid") ?? 0u32,
     }
 }
 
