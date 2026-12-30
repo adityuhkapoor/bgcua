@@ -26,11 +26,17 @@ pub struct OpenResult {
     pub tab_id: Option<str>,
     pub loaded: bool,
     pub method: str,
+    pub prev_active_tab_id: str,
+    pub after_active_tab_id: str,
+    pub active_tab_restored: bool,
 }
 
 pub struct NavResult {
     pub loaded: bool,
     pub method: str,
+    pub non_active_tab: bool,
+    pub after_active_tab_id: str,
+    pub spawned_wid: u32,
 }
 
 priv fn owned_dir_for(home: str) -> str {
@@ -340,7 +346,15 @@ pub fn open_at(
         layer: 0i64,
     }
     let tid_opt: Option<str> = if tab_id_str.is_empty() { .None } else { .Some(tab_id_str) }
-    OpenResult { win, tab_id: tid_opt, loaded, method }
+    OpenResult {
+        win,
+        tab_id: tid_opt,
+        loaded,
+        method,
+        prev_active_tab_id: bgcua.types.jstr(parsed, "prevActiveTabId") ?? "",
+        after_active_tab_id: bgcua.types.jstr(parsed, "afterActiveTabId") ?? "",
+        active_tab_restored: bgcua.types.jbool(parsed, "activeTabRestored") ?? true,
+    }
 }
 
 pub fn open(
@@ -381,6 +395,17 @@ pub fn navigate_at(
     url: str,
     timeout_ms: i64,
 ) -> NavResult needs { std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
+    navigate_at_with_as_win(home, win, "", tab_id, url, timeout_ms)
+}
+
+pub fn navigate_at_with_as_win(
+    home: str,
+    win: bgcua.types.WindowInfo,
+    as_win_override: str,
+    tab_id: Option<str>,
+    url: str,
+    timeout_ms: i64,
+) -> NavResult needs { std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
     check_url(url)?
     let owned_win = read_owned_at(home, win)
     let tid_str = tab_id ?? ""
@@ -391,7 +416,11 @@ pub fn navigate_at(
             message: "wid ${win.wid} was not opened by bgcua, so it may be the user's. Use op=open (with profile/mode) to get a window or tab of your own"
         }
     }
-    let as_win = pick_cached_as_window_id(win, tab_id, owned_win, owned_tab)
+    let as_win = if !as_win_override.is_empty() {
+        as_win_override.clone()
+    } else {
+        pick_cached_as_window_id(win, tab_id, owned_win, owned_tab)
+    }
 
     let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.browser_navigate(
         win.wid, win.pid, win.bundle_id, win.title, as_win, tid_str, url, timeout_ms,
@@ -408,6 +437,9 @@ pub fn navigate_at(
     NavResult {
         loaded: bgcua.types.jbool(parsed, "loaded") ?? false,
         method: bgcua.types.jstr(parsed, "method") ?? "native",
+        non_active_tab: bgcua.types.jbool(parsed, "nonActiveTab") ?? false,
+        after_active_tab_id: bgcua.types.jstr(parsed, "afterActiveTabId") ?? "",
+        spawned_wid: bgcua.types.ju32(parsed, "spawnedWid") ?? 0u32,
     }
 }
 
@@ -425,6 +457,15 @@ pub fn close_at(
     win: bgcua.types.WindowInfo,
     tab_id: Option<str>,
 ) -> str needs { std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
+    close_at_with_as_win(home, win, "", tab_id)
+}
+
+pub fn close_at_with_as_win(
+    home: str,
+    win: bgcua.types.WindowInfo,
+    as_win_override: str,
+    tab_id: Option<str>,
+) -> str needs { std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
     let owned_win = read_owned_at(home, win)
     let tid_str = tab_id ?? ""
     let owned_tab: Option<OwnedTabRecord> = if !tid_str.is_empty() { read_owned_tab_at(home, tid_str) } else { .None }
@@ -435,7 +476,11 @@ pub fn close_at(
                 message: "tab $tid_str in wid ${win.wid} was not opened by bgcua, so it may be the user's"
             }
         }
-        let as_win = pick_cached_as_window_id(win, tab_id, owned_win, owned_tab)
+        let as_win = if !as_win_override.is_empty() {
+            as_win_override.clone()
+        } else {
+            pick_cached_as_window_id(win, tab_id, owned_win, owned_tab)
+        }
         let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.browser_close(
             win.wid, win.pid, win.bundle_id, win.title, as_win, tid_str,
         )) else {

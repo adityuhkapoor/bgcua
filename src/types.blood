@@ -141,6 +141,8 @@ pub struct ActionOutcome {
     pub tab_id: Option<str>,
     pub text: Option<str>,
     pub truncated: Option<bool>,
+    pub has_shadow_dom: Option<bool>,
+    pub shadow_root_count: Option<i64>,
     pub foreground_leak: Option<bool>,
     pub error_code: Option<str>,
     pub leak_json: Option<str>,
@@ -160,6 +162,8 @@ pub fn ActionOutcome.fail_msg(op: str, elapsed_ms: f64, msg: str) -> ActionOutco
         tab_id: .None,
         text: .None,
         truncated: .None,
+        has_shadow_dom: .None,
+        shadow_root_count: .None,
         foreground_leak: .None,
         error_code: .None,
         leak_json: .None,
@@ -180,6 +184,8 @@ pub fn ActionOutcome.ok_simple(op: str, elapsed_ms: f64, method: str) -> ActionO
         tab_id: .None,
         text: .None,
         truncated: .None,
+        has_shadow_dom: .None,
+        shadow_root_count: .None,
         foreground_leak: .None,
         error_code: .None,
         leak_json: .None,
@@ -430,6 +436,14 @@ pub fn push_outcome_json(mut out: std.bytes.Bytes, o: ActionOutcome) {
         out.push_str(",\"truncated\":")
         push_json_bool(mut out, tr)
     }
+    if o.has_shadow_dom is .Some(hsd) {
+        out.push_str(",\"hasShadowDom\":")
+        push_json_bool(mut out, hsd)
+    }
+    if o.shadow_root_count is .Some(src_cnt) {
+        out.push_str(",\"shadowRootCount\":")
+        out.push_i64(src_cnt)
+    }
     if o.foreground_leak is .Some(fl) {
         out.push_str(",\"foregroundLeak\":")
         push_json_bool(mut out, fl)
@@ -464,6 +478,20 @@ pub fn encode_outcomes_json(list: Vec<ActionOutcome>) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
 }
 
+pub const DEFAULT_MAX_CONCURRENCY: i64 = 16i64
+pub const MAX_CONCURRENCY_LIMIT: i64 = 32i64
+
+pub fn clamp_concurrency(requested: i64) -> i64 {
+    std.num.clamp(requested, 1i64, MAX_CONCURRENCY_LIMIT)
+}
+
+pub fn compute_speedup(sum_task_ms: f64, wall_ms: f64) -> f64 {
+    if wall_ms <= 0.0 || sum_task_ms <= 0.0 {
+        return 1.0
+    }
+    round_tenths(sum_task_ms / wall_ms)
+}
+
 pub struct ParallelTask {
     pub id: str,
     pub target: WindowSelector,
@@ -485,6 +513,10 @@ pub struct ParallelTaskResult {
 pub struct ParallelBatchResult {
     pub ok: bool,
     pub elapsed_ms: f64,
+    pub sum_task_ms: f64,
+    pub speedup: f64,
+    pub max_concurrency: i64,
+    pub lane_count: u64,
     pub results: Vec<ParallelTaskResult>,
 }
 
@@ -504,6 +536,14 @@ pub fn encode_parallel_result_json(r: ParallelBatchResult) -> str {
     push_json_bool(mut out, r.ok)
     out.push_str(",\"elapsedMs\":")
     push_json_f64(mut out, r.elapsed_ms)
+    out.push_str(",\"sumTaskMs\":")
+    push_json_f64(mut out, r.sum_task_ms)
+    out.push_str(",\"speedup\":")
+    push_json_f64(mut out, r.speedup)
+    out.push_str(",\"maxConcurrency\":")
+    out.push_i64(r.max_concurrency)
+    out.push_str(",\"laneCount\":")
+    out.push_u64(r.lane_count)
     out.push_str(",\"results\":[")
     let i: u64 = 0u64
     while i < r.results.len() {
@@ -530,7 +570,201 @@ pub fn encode_parallel_result_json(r: ParallelBatchResult) -> str {
         i = i + 1u64
     }
     out.push_str("]}")
-    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"elapsedMs\":0,\"results\":[]}" }
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"elapsedMs\":0,\"sumTaskMs\":0,\"speedup\":1,\"maxConcurrency\":16,\"laneCount\":0,\"results\":[]}" }
+}
+
+pub struct FanoutPlan {
+    pub urls: Vec<str>,
+    pub browser: Option<str>,
+    pub profile: Option<str>,
+    pub wid: Option<u32>,
+    pub mode: str,
+    pub extract: str,
+    pub steps: Vec<ActionRequest>,
+    pub close_after: bool,
+    pub max_chars: i32,
+    pub timeout_ms: i64,
+    pub max_concurrency: i64,
+    pub stop_on_error: bool,
+    pub allow_foreground: bool,
+}
+
+pub struct FanoutTaskResult {
+    pub url: str,
+    pub ok: bool,
+    pub elapsed_ms: f64,
+    pub wid: Option<u32>,
+    pub tab_id: Option<str>,
+    pub closed: bool,
+    pub text: Option<str>,
+    pub truncated: Option<bool>,
+    pub has_shadow_dom: Option<bool>,
+    pub shadow_root_count: Option<i64>,
+    pub tree_json: Option<str>,
+    pub error: Option<str>,
+    pub outcomes: Vec<ActionOutcome>,
+}
+
+pub fn FanoutTaskResult.empty(url: str) -> FanoutTaskResult {
+    FanoutTaskResult {
+        url: url.clone(),
+        ok: false,
+        elapsed_ms: 0.0,
+        wid: .None,
+        tab_id: .None,
+        closed: false,
+        text: .None,
+        truncated: .None,
+        has_shadow_dom: .None,
+        shadow_root_count: .None,
+        tree_json: .None,
+        error: .None,
+        outcomes: [],
+    }
+}
+
+pub struct FanoutResult {
+    pub ok: bool,
+    pub elapsed_ms: f64,
+    pub sum_task_ms: f64,
+    pub speedup: f64,
+    pub max_concurrency: i64,
+    pub mode: str,
+    pub extract: str,
+    pub close_after: bool,
+    pub host_window_created: bool,
+    pub results: Vec<FanoutTaskResult>,
+}
+
+pub fn parse_fanout_plan(v: std.json.Value) -> Option<FanoutPlan> {
+    if !v.is_object() { return .None }
+    let .Some(uv) = v.get_view("urls") else { return .None }
+    if !uv.is_array() { return .None }
+    let urls: Vec<str> = []
+    let un = uv.len()
+    let i: u64 = 0u64
+    while i < un {
+        let .Some(item) = uv.at_view(i) else { return .None }
+        let .Some(u) = item.as_str() else { return .None }
+        urls.push(move u)
+        i = i + 1u64
+    }
+
+    let raw_mode = to_ascii_lower(jstr(v, "mode") ?? "tab")
+    let mode = if raw_mode.is_empty() { "tab" } else { raw_mode }
+    if mode != "tab" && mode != "window" { return .None }
+
+    let raw_extract = to_ascii_lower(jstr(v, "extract") ?? "text")
+    let extract = if raw_extract.is_empty() { "text" } else { raw_extract }
+    if extract != "text" && extract != "tree" && extract != "none" { return .None }
+
+    let steps: Vec<ActionRequest> = []
+    if v.get_view("steps") is .Some(sv) {
+        if !sv.is_array() { return .None }
+        let sn = sv.len()
+        let j: u64 = 0u64
+        while j < sn {
+            let .Some(sitem) = sv.at_view(j) else { return .None }
+            let .Some(req) = parse_action_request(sitem, .None) else { return .None }
+            steps.push(move req)
+            j = j + 1u64
+        }
+    }
+
+    .Some(FanoutPlan {
+        urls,
+        browser: jstr(v, "browser"),
+        profile: jstr(v, "profile"),
+        wid: ju32(v, "wid"),
+        mode,
+        extract,
+        steps,
+        close_after: jbool(v, "closeAfter") ?? true,
+        max_chars: std.num.max(1i32, ji32(v, "maxChars") ?? 20000i32),
+        timeout_ms: std.num.clamp(ji64(v, "timeoutMs") ?? 15000i64, 500i64, 120000i64),
+        max_concurrency: clamp_concurrency(ji64(v, "maxConcurrency") ?? DEFAULT_MAX_CONCURRENCY),
+        stop_on_error: jbool(v, "stopOnError") ?? true,
+        allow_foreground: jbool(v, "allowForeground") ?? false,
+    })
+}
+
+pub fn encode_fanout_result_json(r: FanoutResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":")
+    push_json_bool(mut out, r.ok)
+    out.push_str(",\"elapsedMs\":")
+    push_json_f64(mut out, r.elapsed_ms)
+    out.push_str(",\"sumTaskMs\":")
+    push_json_f64(mut out, r.sum_task_ms)
+    out.push_str(",\"speedup\":")
+    push_json_f64(mut out, r.speedup)
+    out.push_str(",\"maxConcurrency\":")
+    out.push_i64(r.max_concurrency)
+    out.push_str(",\"mode\":")
+    push_json_str(mut out, r.mode)
+    out.push_str(",\"extract\":")
+    push_json_str(mut out, r.extract)
+    out.push_str(",\"closeAfter\":")
+    push_json_bool(mut out, r.close_after)
+    out.push_str(",\"hostWindowCreated\":")
+    push_json_bool(mut out, r.host_window_created)
+    out.push_str(",\"results\":[")
+    let i: u64 = 0u64
+    while i < r.results.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let fr = r.results[i]
+        out.push_str("{\"url\":")
+        push_json_str(mut out, fr.url)
+        out.push_str(",\"ok\":")
+        push_json_bool(mut out, fr.ok)
+        out.push_str(",\"elapsedMs\":")
+        push_json_f64(mut out, fr.elapsed_ms)
+        if fr.wid is .Some(w) {
+            out.push_str(",\"wid\":")
+            out.push_u64(w.to_u64())
+        }
+        if fr.tab_id is .Some(tid) {
+            out.push_str(",\"tabId\":")
+            push_json_str(mut out, tid)
+        }
+        out.push_str(",\"closed\":")
+        push_json_bool(mut out, fr.closed)
+        if fr.text is .Some(t) {
+            out.push_str(",\"text\":")
+            push_json_str(mut out, t)
+        }
+        if fr.truncated is .Some(tr) {
+            out.push_str(",\"truncated\":")
+            push_json_bool(mut out, tr)
+        }
+        if fr.has_shadow_dom is .Some(hsd) {
+            out.push_str(",\"hasShadowDom\":")
+            push_json_bool(mut out, hsd)
+        }
+        if fr.shadow_root_count is .Some(src_cnt) {
+            out.push_str(",\"shadowRootCount\":")
+            out.push_i64(src_cnt)
+        }
+        if fr.tree_json is .Some(tj) {
+            out.push_str(",\"tree\":")
+            out.push_str(tj)
+        }
+        if fr.error is .Some(e) {
+            out.push_str(",\"error\":")
+            push_json_str(mut out, e)
+        }
+        out.push_str(",\"outcomes\":[")
+        let j: u64 = 0u64
+        while j < fr.outcomes.len() {
+            if j > 0u64 { out.push_byte(',') }
+            push_outcome_json(mut out, fr.outcomes[j])
+            j = j + 1u64
+        }
+        out.push_str("]}")
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"elapsedMs\":0,\"sumTaskMs\":0,\"speedup\":1,\"maxConcurrency\":16,\"mode\":\"tab\",\"extract\":\"text\",\"closeAfter\":true,\"hostWindowCreated\":false,\"results\":[]}" }
 }
 
 pub fn parse_parallel_tasks(v: std.json.Value, default_stop_on_error: bool) -> Option<Vec<ParallelTask>> {

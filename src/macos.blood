@@ -124,6 +124,25 @@ pub shareable extern service MacSys {
         title_filter: [u8],
         url_filter: [u8],
     ) -> u64 = "bgcua_sys_list_tabs";
+    fn resolve_tab_window(
+        tab_id: [u8],
+        browser: [u8],
+        profile: [u8],
+        hint_wid: u32,
+    ) -> u64 = "bgcua_sys_resolve_tab_window";
+    fn tab_active_id(
+        wid: u32,
+        pid: i32,
+        bundle: [u8],
+        title: [u8],
+        as_win: [u8],
+    ) -> u64 = "bgcua_sys_tab_active_id";
+    fn build_bg_tab_create_script(
+        app: [u8],
+        as_win: [u8],
+        url: [u8],
+        is_chromium: i32,
+    ) -> u64 = "bgcua_sys_build_bg_tab_create_script";
     fn browser_open(
         url: [u8],
         browser: [u8],
