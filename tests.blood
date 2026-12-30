@@ -581,3 +581,123 @@ test "vcard vault zero plaintext on disk, biometric gate, merchant lock, spend l
         assert bio_av >= 0i32 && bio_av <= 2i32
     }
 }
+
+test "autoLaunch option parsing, should_auto_launch guards, and is_app_open_request" {
+    // Option parsing: omitted -> .None, true -> .Some(true), false -> .Some(false)
+    let v_omitted = std.json.Value.parse("{\"app\":\"Notes\"}")?
+    let r_omitted = bgcua.types.parse_action_request(v_omitted, .Some("text"))
+    assert r_omitted is .Some(ro) && ro.auto_launch.is_none()
+
+    let v_false = std.json.Value.parse("{\"app\":\"Notes\",\"autoLaunch\":false}")?
+    let r_false = bgcua.types.parse_action_request(v_false, .Some("text"))
+    assert r_false is .Some(rf) && rf.auto_launch == .Some(false)
+
+    let v_true = std.json.Value.parse("{\"app\":\"Notes\",\"autoLaunch\":true,\"timeoutMs\":3000}")?
+    let r_true = bgcua.types.parse_action_request(v_true, .Some("text"))
+    assert r_true is .Some(rt) && rt.auto_launch == .Some(true) && rt.timeout_ms == .Some(3000i64)
+
+    // should_auto_launch guards
+    let sel_app = bgcua.types.WindowSelector { app: .Some("Messages"), ..bgcua.types.WindowSelector.empty() }
+    assert bgcua.executor.should_auto_launch(sel_app, .None, "text")
+    assert bgcua.executor.should_auto_launch(sel_app, .None, "tree")
+    assert bgcua.executor.should_auto_launch(sel_app, .None, "press")
+    assert bgcua.executor.should_auto_launch(sel_app, .Some(true), "fill")
+    assert !bgcua.executor.should_auto_launch(sel_app, .Some(false), "text")
+    assert !bgcua.executor.should_auto_launch(sel_app, .None, "close")
+    assert !bgcua.executor.should_auto_launch(sel_app, .None, "open")
+    assert !bgcua.executor.should_auto_launch(sel_app, .None, "sleep")
+    assert !bgcua.executor.should_auto_launch(sel_app, .None, "navigate")
+
+    // Never auto-launch when wid or pid is explicitly specified, or when app is empty/missing
+    let sel_wid = bgcua.types.WindowSelector { wid: .Some(123u32), app: .Some("Messages"), ..bgcua.types.WindowSelector.empty() }
+    let sel_pid = bgcua.types.WindowSelector { pid: .Some(456i32), app: .Some("Messages"), ..bgcua.types.WindowSelector.empty() }
+    let sel_empty = bgcua.types.WindowSelector { app: .Some("   "), ..bgcua.types.WindowSelector.empty() }
+    assert !bgcua.executor.should_auto_launch(sel_wid, .None, "text")
+    assert !bgcua.executor.should_auto_launch(sel_pid, .None, "text")
+    assert !bgcua.executor.should_auto_launch(sel_empty, .None, "text")
+    assert !bgcua.executor.should_auto_launch(bgcua.types.WindowSelector.empty(), .None, "text")
+
+    // is_app_open_request routing
+    assert bgcua.executor.is_app_open_request(.None, .Some("Messages"), .None)
+    assert bgcua.executor.is_app_open_request(.Some(""), .Some("Mail"), .None)
+    assert !bgcua.executor.is_app_open_request(.Some("https://example.com"), .Some("Safari"), .None)
+    assert !bgcua.executor.is_app_open_request(.Some("https://example.com"), .None, .Some("Chrome"))
+    assert !bgcua.executor.is_app_open_request(.None, .None, .None)
+    assert !bgcua.executor.is_app_open_request(.None, .Some("Google Chrome"), .Some("Chrome"))
+}
+
+test "bg app resolution, missing-app clean error, autoLaunch=false opt-out, fg_lock, and MCP schema" {
+    provide { std.sys.Host, bgcua.macos.MacSys } {
+        // Re-entrant cross-process flock
+        assert bgcua.macos.MacSys.fg_lock_acquire() == 1i32
+        assert bgcua.macos.MacSys.fg_lock_acquire() == 1i32
+        bgcua.macos.MacSys.fg_lock_release()
+        bgcua.macos.MacSys.fg_lock_release()
+
+        // Resolving a built-in macOS app succeeds without launching it
+        let calc = bgcua.windows.resolve_app("Calculator")
+        assert calc.found
+        assert calc.bundle_id.contains("calculator") || bgcua.types.to_ascii_lower(calc.name).contains("calculator")
+
+        // Missing app returns found=false and clean APP_NOT_FOUND error
+        let fake = "NoSuchApp_bgcua_test_xyz"
+        let missing_res = bgcua.windows.resolve_app(fake)
+        assert !missing_res.found
+
+        let open_err = bgcua.windows.open_app(fake, 1000i64)
+        assert !open_err.ok
+        assert open_err.error.contains("Application not found: $fake")
+        assert open_err.error_code == .Some("APP_NOT_FOUND")
+
+        // bgcua_text, bgcua_tree, bgcua_open, bgcua_act, bgcua_batch propagate clean error when app missing
+        let state = bgcua.types.BridgeState.new()
+        let txt_missing = bgcua.mcp.dispatch_tool(mut state, "bgcua_text", std.json.Value.parse("{\"app\":\"$fake\"}")?)
+        assert txt_missing.contains("Application not found: $fake")
+        assert txt_missing.contains("APP_NOT_FOUND")
+
+        let tree_missing = bgcua.mcp.dispatch_tool(mut state, "bgcua_tree", std.json.Value.parse("{\"app\":\"$fake\"}")?)
+        assert tree_missing.contains("Application not found: $fake")
+        assert tree_missing.contains("APP_NOT_FOUND")
+
+        let open_missing = bgcua.mcp.dispatch_tool(mut state, "bgcua_open", std.json.Value.parse("{\"app\":\"$fake\"}")?)
+        assert open_missing.contains("Application not found: $fake")
+        assert open_missing.contains("APP_NOT_FOUND")
+
+        let open_empty = bgcua.mcp.dispatch_tool(mut state, "bgcua_open", std.json.Value.parse("{}")?)
+        assert open_empty.contains("url or app is required")
+
+        // autoLaunch=false skips launching and returns original "Window not found for selector"
+        let txt_opt_out = bgcua.mcp.dispatch_tool(mut state, "bgcua_text", std.json.Value.parse("{\"app\":\"$fake\",\"autoLaunch\":false}")?)
+        assert txt_opt_out.contains("Window not found for selector")
+        assert !txt_opt_out.contains("APP_NOT_FOUND")
+
+        let batch_opt_out = bgcua.mcp.dispatch_tool(mut state, "bgcua_batch", std.json.Value.parse("{\"app\":\"$fake\",\"autoLaunch\":false,\"steps\":[{\"op\":\"text\"}]}")?)
+        assert batch_opt_out.contains("Window not found for selector")
+        assert !batch_opt_out.contains("APP_NOT_FOUND")
+
+        let batch_missing = bgcua.mcp.dispatch_tool(mut state, "bgcua_batch", std.json.Value.parse("{\"app\":\"$fake\",\"steps\":[{\"op\":\"text\"}]}")?)
+        assert batch_missing.contains("Application not found: $fake")
+
+        // MCP schema exposes autoLaunch and app param on bgcua_open (without requiring url)
+        let schema = bgcua.mcp.compact_tools_schema()
+        assert schema.contains("\"autoLaunch\"")
+        let parsed = std.json.Value.parse(schema)?
+        assert parsed.is_array() && parsed.len() == 14u64
+        let open_ok = false
+        let i: u64 = 0u64
+        while i < parsed.len() {
+            if parsed.at_view(i) is .Some(t) {
+                if (bgcua.types.jstr(t, "name") ?? "") == "bgcua_open" {
+                    if t.get_view("inputSchema") is .Some(ins) {
+                        assert ins.get_view("required").is_none()
+                        if ins.get_view("properties") is .Some(props) {
+                            open_ok = props.get_view("app").is_some()
+                        }
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+        assert open_ok
+    }
+}
