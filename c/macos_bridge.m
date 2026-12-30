@@ -83,6 +83,7 @@ static NSSet<NSNumber *> *bg_wids_for_pid(pid_t pid);
 static void bg_demote_browser_wid(int32_t pid, uint32_t wid, uint32_t restore_prev_wid);
 
 static NSDictionary<NSNumber *, NSString *> *bg_chromium_wid_profiles(NSDictionary<NSNumber *, NSArray<NSString *> *> *appMeta);
+static NSDictionary<NSNumber *, NSDictionary *> *bg_chromium_wid_profile_info(NSDictionary<NSNumber *, NSArray<NSString *> *> *appMeta);
 
 // ============================================================================
 // 1. Opaque Handle-Based UTF-8 Result Buffers (Zero raw pointers in Blood)
@@ -2217,6 +2218,16 @@ static NSArray<NSDictionary *> *bg_read_chromium_profiles(const BgBrowserSpec *s
     NSFileManager *fm = [NSFileManager defaultManager];
     BOOL cdpAvail = [fm fileExistsAtPath:[udd stringByAppendingPathComponent:@"DevToolsActivePort"]];
 
+    NSMutableSet<NSString *> *lastActiveSet = [NSMutableSet set];
+    NSArray *lastActiveArr = [profileDict[@"last_active_profiles"] isKindOfClass:[NSArray class]]
+        ? (NSArray *)profileDict[@"last_active_profiles"]
+        : nil;
+    for (id item in lastActiveArr) {
+        if ([item isKindOfClass:[NSString class]]) {
+            [lastActiveSet addObject:(NSString *)item];
+        }
+    }
+
     NSMutableArray *out = [NSMutableArray array];
     NSArray<NSString *> *keys = [[infoCache allKeys] sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
         if ([a isEqualToString:@"Default"]) return NSOrderedAscending;
@@ -2228,6 +2239,7 @@ static NSArray<NSDictionary *> *bg_read_chromium_profiles(const BgBrowserSpec *s
         if (![meta isKindOfClass:[NSDictionary class]]) continue;
         NSString *name = [meta[@"name"] isKindOfClass:[NSString class]] ? meta[@"name"] : dir;
         NSString *gaia = [meta[@"gaia_name"] isKindOfClass:[NSString class]] ? meta[@"gaia_name"] : @"";
+        NSString *gaiaGiven = [meta[@"gaia_given_name"] isKindOfClass:[NSString class]] ? meta[@"gaia_given_name"] : @"";
         NSString *email = [meta[@"user_name"] isKindOfClass:[NSString class]] ? meta[@"user_name"] : @"";
 
         BOOL jsAllowed = NO;
@@ -2242,7 +2254,9 @@ static NSArray<NSDictionary *> *bg_read_chromium_profiles(const BgBrowserSpec *s
             @"profileDir": dir,
             @"name": name,
             @"gaiaName": gaia,
+            @"gaiaGivenName": gaiaGiven,
             @"email": email,
+            @"lastActive": @([lastActiveSet containsObject:dir]),
             @"jsAppleEvents": @(jsAllowed),
             @"cdpAvailable": @(cdpAvail),
         }];
@@ -2250,8 +2264,104 @@ static NSArray<NSDictionary *> *bg_read_chromium_profiles(const BgBrowserSpec *s
     return out;
 }
 
-static NSDictionary<NSNumber *, NSString *> *bg_chromium_wid_profiles(NSDictionary<NSNumber *, NSArray<NSString *> *> *appMeta) {
-    NSMutableDictionary<NSNumber *, NSString *> *out = [NSMutableDictionary dictionary];
+// Resolve a Chromium window title profile suffix (e.g. "Aditya" or "Aditya (Aditya (School))")
+// to a profile entry. Uses Local State's last_active_profiles to disambiguate colliding display
+// names, and reports ambiguous=true instead of guessing when multiple active profiles share a name.
+static NSDictionary *bg_resolve_profile_for_suffix(NSArray<NSDictionary *> *profiles, NSString *cand) {
+    if (!profiles || profiles.count == 0 || !cand || cand.length == 0) return nil;
+
+    NSMutableArray<NSDictionary *> *exactMatches = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *formattedMatches = [NSMutableArray array];
+    for (NSDictionary *p in profiles) {
+        NSString *pName = [p[@"name"] isKindOfClass:[NSString class]] ? p[@"name"] : @"";
+        NSString *pGiven = [p[@"gaiaGivenName"] isKindOfClass:[NSString class]] ? p[@"gaiaGivenName"] : @"";
+        NSString *pDir = [p[@"profileDir"] isKindOfClass:[NSString class]] ? p[@"profileDir"] : @"";
+        if (pName.length > 0 && [pName isEqualToString:cand]) {
+            [exactMatches addObject:p];
+        }
+        if (pName.length > 0 && pGiven.length > 0) {
+            NSString *fmt = [NSString stringWithFormat:@"%@ (%@)", pGiven, pName];
+            if ([fmt isEqualToString:cand]) {
+                [formattedMatches addObject:p];
+            }
+        }
+        if (pName.length > 0 && pDir.length > 0) {
+            NSString *dirFmt = [NSString stringWithFormat:@"%@ (%@)", pName, pDir];
+            if ([dirFmt isEqualToString:cand]) {
+                [formattedMatches addObject:p];
+            }
+        }
+    }
+
+    NSArray<NSDictionary *> *matches = (exactMatches.count > 0) ? exactMatches : formattedMatches;
+    if (matches.count == 0) return nil;
+
+    if (matches.count == 1) {
+        NSDictionary *m = matches[0];
+        NSString *dir = m[@"profileDir"] ?: @"";
+        NSString *name = m[@"name"] ?: cand;
+        return @{
+            @"matched": @YES,
+            @"ambiguous": @NO,
+            @"profileDir": dir,
+            @"name": name,
+            @"candidates": @[dir],
+        };
+    }
+
+    NSMutableArray<NSDictionary *> *activeMatches = [NSMutableArray array];
+    NSMutableArray<NSString *> *allDirs = [NSMutableArray array];
+    NSMutableArray<NSString *> *activeDirs = [NSMutableArray array];
+    for (NSDictionary *m in matches) {
+        NSString *dir = m[@"profileDir"] ?: @"";
+        [allDirs addObject:dir];
+        if ([m[@"lastActive"] boolValue]) {
+            [activeMatches addObject:m];
+            [activeDirs addObject:dir];
+        }
+    }
+    if (activeMatches.count == 1) {
+        NSDictionary *m = activeMatches[0];
+        NSString *dir = m[@"profileDir"] ?: @"";
+        NSString *name = m[@"name"] ?: cand;
+        return @{
+            @"matched": @YES,
+            @"ambiguous": @NO,
+            @"profileDir": dir,
+            @"name": name,
+            @"candidates": @[dir],
+        };
+    }
+
+    NSDictionary *first = (activeMatches.count > 0) ? activeMatches[0] : matches[0];
+    return @{
+        @"matched": @YES,
+        @"ambiguous": @YES,
+        @"profileDir": @"",
+        @"name": first[@"name"] ?: cand,
+        @"candidates": (activeDirs.count > 0) ? activeDirs : allDirs,
+    };
+}
+
+// Pure test hook exposing bg_resolve_profile_for_suffix to tests.blood.
+uint64_t bgcua_sys_resolve_profile_suffix(
+    const uint8_t *profiles_json_ptr, size_t profiles_json_len,
+    const uint8_t *suffix_ptr, size_t suffix_len
+) {
+    @autoreleasepool {
+        NSString *jsonStr = nsstr_from_slice(profiles_json_ptr, profiles_json_len);
+        NSString *suffix = nsstr_from_slice(suffix_ptr, suffix_len);
+        NSData *data = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data) return buf_store_json(@{ @"matched": @NO });
+        id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![parsed isKindOfClass:[NSArray class]]) return buf_store_json(@{ @"matched": @NO });
+        NSDictionary *res = bg_resolve_profile_for_suffix((NSArray<NSDictionary *> *)parsed, suffix);
+        return buf_store_json(res ?: @{ @"matched": @NO });
+    }
+}
+
+static NSDictionary<NSNumber *, NSDictionary *> *bg_chromium_wid_profile_info(NSDictionary<NSNumber *, NSArray<NSString *> *> *appMeta) {
+    NSMutableDictionary<NSNumber *, NSDictionary *> *out = [NSMutableDictionary dictionary];
     NSMutableSet<NSNumber *> *seenPids = [NSMutableSet set];
     for (NSNumber *pidNum in appMeta) {
         NSArray<NSString *> *meta = appMeta[pidNum];
@@ -2269,7 +2379,7 @@ static NSDictionary<NSNumber *, NSString *> *bg_chromium_wid_profiles(NSDictiona
         }
         NSString *browserMarker = [NSString stringWithFormat:@" - %s - ", spec->name];
         NSString *browserSuffix = [NSString stringWithFormat:@" - %s", spec->name];
-        NSString *singleProfileName = (profiles.count == 1) ? profiles[0][@"name"] : @"";
+        NSDictionary *singleProfile = (profiles.count == 1) ? profiles[0] : nil;
 
         AXUIElementRef appEl = AXUIElementCreateApplication([pidNum intValue]);
         if (!appEl) continue;
@@ -2285,7 +2395,18 @@ static NSDictionary<NSNumber *, NSString *> *bg_chromium_wid_profiles(NSDictiona
                 if (r.location != NSNotFound) {
                     NSString *cand = [axTitle substringFromIndex:(r.location + r.length)];
                     if (cand.length > 0) {
-                        out[@(wid)] = cand;
+                        NSDictionary *resolved = bg_resolve_profile_for_suffix(profiles, cand);
+                        if (resolved) {
+                            out[@(wid)] = resolved;
+                        } else {
+                            out[@(wid)] = @{
+                                @"matched": @YES,
+                                @"ambiguous": @NO,
+                                @"profileDir": @"",
+                                @"name": cand,
+                                @"candidates": @[],
+                            };
+                        }
                         continue;
                     }
                 }
@@ -2293,16 +2414,39 @@ static NSDictionary<NSNumber *, NSString *> *bg_chromium_wid_profiles(NSDictiona
                 for (NSString *pn in profileNames) {
                     NSString *suf = [NSString stringWithFormat:@" - %@", pn];
                     if ([axTitle hasSuffix:suf]) {
-                        out[@(wid)] = pn;
+                        NSDictionary *resolved = bg_resolve_profile_for_suffix(profiles, pn);
+                        if (resolved) out[@(wid)] = resolved;
                         break;
                     }
                 }
-                if (!out[@(wid)] && [axTitle hasSuffix:browserSuffix] && singleProfileName.length > 0) {
-                    out[@(wid)] = singleProfileName;
+                if (!out[@(wid)] && [axTitle hasSuffix:browserSuffix] && singleProfile) {
+                    NSString *sDir = singleProfile[@"profileDir"] ?: @"";
+                    NSString *sName = singleProfile[@"name"] ?: @"";
+                    if (sDir.length > 0 || sName.length > 0) {
+                        out[@(wid)] = @{
+                            @"matched": @YES,
+                            @"ambiguous": @NO,
+                            @"profileDir": sDir,
+                            @"name": sName,
+                            @"candidates": sDir.length > 0 ? @[sDir] : @[],
+                        };
+                    }
                 }
             }
         }
         CFRelease(appEl);
+    }
+    return out;
+}
+
+static NSDictionary<NSNumber *, NSString *> *bg_chromium_wid_profiles(NSDictionary<NSNumber *, NSArray<NSString *> *> *appMeta) {
+    NSDictionary<NSNumber *, NSDictionary *> *info = bg_chromium_wid_profile_info(appMeta);
+    NSMutableDictionary<NSNumber *, NSString *> *out = [NSMutableDictionary dictionaryWithCapacity:info.count];
+    for (NSNumber *widNum in info) {
+        NSString *name = info[widNum][@"name"];
+        if ([name isKindOfClass:[NSString class]] && name.length > 0) {
+            out[widNum] = name;
+        }
     }
     return out;
 }
@@ -3195,7 +3339,7 @@ uint64_t bgcua_sys_list_profiles(const uint8_t *browser_ptr, size_t browser_len)
         for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
             appMeta[@(app.processIdentifier)] = @[app.localizedName ?: @"", app.bundleIdentifier ?: @""];
         }
-        NSDictionary<NSNumber *, NSString *> *widProfiles = bg_chromium_wid_profiles(appMeta);
+        NSDictionary<NSNumber *, NSDictionary *> *widProfileInfo = bg_chromium_wid_profile_info(appMeta);
 
         NSMutableArray *results = [NSMutableArray array];
         for (size_t i = 0; i < g_browser_count; i++) {
@@ -3211,21 +3355,33 @@ uint64_t bgcua_sys_list_profiles(const uint8_t *browser_ptr, size_t browser_len)
             BOOL isRunning = (pid > 0);
 
             if (spec->is_chromium) {
+                NSArray<NSDictionary *> *cgWins = (pid > 0) ? bg_cg_windows_for_pid(pid) : @[];
                 NSArray<NSDictionary *> *profs = bg_read_chromium_profiles(spec);
                 for (NSDictionary *p in profs) {
+                    NSString *pDir = p[@"profileDir"];
                     NSString *pName = p[@"name"];
                     NSMutableArray<NSNumber *> *openWids = [NSMutableArray array];
+                    NSMutableArray<NSNumber *> *ambigWids = [NSMutableArray array];
                     if (pid > 0) {
-                        for (NSDictionary *cw in bg_cg_windows_for_pid(pid)) {
+                        for (NSDictionary *cw in cgWins) {
                             NSNumber *wn = cw[@"wid"];
-                            NSString *wp = widProfiles[wn];
-                            if (wp && [wp isEqualToString:pName]) [openWids addObject:wn];
+                            NSDictionary *info = widProfileInfo[wn];
+                            if (!info) continue;
+                            if ([info[@"ambiguous"] boolValue]) {
+                                NSArray<NSString *> *cands = [info[@"candidates"] isKindOfClass:[NSArray class]] ? info[@"candidates"] : @[];
+                                if ([cands containsObject:pDir]) [ambigWids addObject:wn];
+                            } else {
+                                NSString *wpDir = info[@"profileDir"];
+                                if (wpDir.length > 0 && [wpDir isEqualToString:pDir]) {
+                                    [openWids addObject:wn];
+                                }
+                            }
                         }
                     }
-                    [results addObject:@{
+                    NSMutableDictionary *entry = [@{
                         @"browser": bName,
                         @"bundleId": bId,
-                        @"profileDir": p[@"profileDir"],
+                        @"profileDir": pDir,
                         @"name": pName,
                         @"gaiaName": p[@"gaiaName"],
                         @"email": p[@"email"],
@@ -3234,7 +3390,11 @@ uint64_t bgcua_sys_list_profiles(const uint8_t *browser_ptr, size_t browser_len)
                         @"openWindows": openWids,
                         @"jsAppleEvents": p[@"jsAppleEvents"],
                         @"cdpAvailable": p[@"cdpAvailable"],
-                    }];
+                    } mutableCopy];
+                    if (ambigWids.count > 0) {
+                        entry[@"ambiguousOpenWindows"] = ambigWids;
+                    }
+                    [results addObject:entry];
                 }
             } else {
                 NSMutableArray<NSNumber *> *openWids = [NSMutableArray array];
@@ -4129,6 +4289,184 @@ uint64_t bgcua_sys_browser_close(
             return buf_store_json(@{ @"ok": @YES, @"method": closedMethod });
         }
         return buf_store_json(@{ @"ok": @NO, @"error": closeErr ?: @"Failed to close target window" });
+    }
+}
+
+// Switch the active tab in a browser window by tabId (and optionally windowId/wid).
+// When activate_window == 0, keeps the browser window in the background (zero focus steal).
+// When activate_window != 0, raises the window and activates the browser app for user handoff.
+uint64_t bgcua_sys_focus_tab(
+    uint32_t wid, int32_t pid,
+    const uint8_t *bundle_ptr, size_t bundle_len,
+    const uint8_t *title_ptr, size_t title_len,
+    const uint8_t *as_win_ptr, size_t as_win_len,
+    const uint8_t *tab_id_ptr, size_t tab_id_len,
+    int32_t activate_window
+) {
+    @autoreleasepool {
+        NSString *bundleId = nsstr_from_slice(bundle_ptr, bundle_len);
+        NSString *title = nsstr_from_slice(title_ptr, title_len);
+        NSString *asWinId = nsstr_from_slice(as_win_ptr, as_win_len);
+        NSString *tabId = nsstr_from_slice(tab_id_ptr, tab_id_len);
+        if (tabId.length == 0) {
+            return buf_store_json(@{ @"ok": @NO, @"error": @"tabId required" });
+        }
+
+        const BgBrowserSpec *spec = (bundleId.length > 0) ? bg_spec_for_bundle(bundleId) : NULL;
+        uint32_t targetWid = wid;
+        pid_t targetPid = (pid > 0) ? (pid_t)pid : 0;
+        NSString *targetAsWinId = asWinId;
+        int tabIndex = 0;
+        NSString *tabUrl = @"";
+        NSString *tabTitle = @"";
+        BOOL foundTab = NO;
+
+        NSMutableDictionary<NSNumber *, NSArray<NSString *> *> *appMeta = [NSMutableDictionary dictionary];
+        for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+            appMeta[@(app.processIdentifier)] = @[app.localizedName ?: @"", app.bundleIdentifier ?: @""];
+        }
+        NSDictionary<NSNumber *, NSString *> *widProfiles = bg_chromium_wid_profiles(appMeta);
+
+        if (spec && targetPid > 0) {
+            NSArray<NSDictionary *> *tabs = bg_as_list_browser_tabs(spec, targetPid, widProfiles);
+            for (NSDictionary *t in tabs) {
+                if (![(NSString *)t[@"tabId"] isEqualToString:tabId]) continue;
+                if (targetAsWinId.length > 0 && ![(NSString *)t[@"windowId"] isEqualToString:targetAsWinId]) continue;
+                if (targetAsWinId.length == 0 && targetWid > 0 && [t[@"wid"] unsignedIntValue] != targetWid) continue;
+                targetAsWinId = t[@"windowId"];
+                if (targetWid == 0) targetWid = [t[@"wid"] unsignedIntValue];
+                tabIndex = [t[@"tabIndex"] intValue];
+                tabUrl = t[@"url"] ?: @"";
+                tabTitle = t[@"title"] ?: @"";
+                bundleId = [NSString stringWithUTF8String:spec->bundle_id];
+                foundTab = YES;
+                break;
+            }
+        }
+
+        if (!foundTab) {
+            for (size_t i = 0; i < g_browser_count && !foundTab; i++) {
+                const BgBrowserSpec *candSpec = &g_browsers[i];
+                if (spec && candSpec != spec) continue;
+                NSString *candBundle = [NSString stringWithUTF8String:candSpec->bundle_id];
+                NSArray<NSRunningApplication *> *runningApps = [NSRunningApplication runningApplicationsWithBundleIdentifier:candBundle];
+                for (NSRunningApplication *running in runningApps) {
+                    if (targetPid > 0 && running.processIdentifier != targetPid) continue;
+                    NSArray<NSDictionary *> *tabs = bg_as_list_browser_tabs(candSpec, running.processIdentifier, widProfiles);
+                    for (NSDictionary *t in tabs) {
+                        if (![(NSString *)t[@"tabId"] isEqualToString:tabId]) continue;
+                        if (targetAsWinId.length > 0 && ![(NSString *)t[@"windowId"] isEqualToString:targetAsWinId]) continue;
+                        if (targetAsWinId.length == 0 && targetWid > 0 && [t[@"wid"] unsignedIntValue] != targetWid) continue;
+                        spec = candSpec;
+                        targetPid = running.processIdentifier;
+                        targetAsWinId = t[@"windowId"];
+                        if (targetWid == 0) targetWid = [t[@"wid"] unsignedIntValue];
+                        tabIndex = [t[@"tabIndex"] intValue];
+                        tabUrl = t[@"url"] ?: @"";
+                        tabTitle = t[@"title"] ?: @"";
+                        bundleId = candBundle;
+                        foundTab = YES;
+                        break;
+                    }
+                    if (foundTab) break;
+                }
+            }
+        }
+
+        if (!foundTab || !spec || targetPid <= 0 || targetAsWinId.length == 0) {
+            NSString *msg = (targetAsWinId.length > 0)
+                ? [NSString stringWithFormat:@"Tab %@ not found in window %@", tabId, targetAsWinId]
+                : (title.length > 0
+                    ? [NSString stringWithFormat:@"Tab %@ not found in window '%@'", tabId, title]
+                    : [NSString stringWithFormat:@"Tab %@ not found", tabId]);
+            return buf_store_json(@{ @"ok": @NO, @"error": msg });
+        }
+
+        NSString *appName = [NSString stringWithUTF8String:spec->name];
+        NSString *raiseLine = activate_window ? @"        set index of w to 1\n" : @"";
+        NSString *script = nil;
+        if (spec->is_chromium) {
+            script = [NSString stringWithFormat:
+                @"tell application \"%@\"\n"
+                @"  repeat with w in windows\n"
+                @"    if (id of w as text) is \"%@\" then\n"
+                @"      set tIdx to 0\n"
+                @"      repeat with t in tabs of w\n"
+                @"        set tIdx to tIdx + 1\n"
+                @"        if (id of t as text) is \"%@\" then\n"
+                @"          set active tab index of w to tIdx\n"
+                @"%@"
+                @"          return (tIdx as text)\n"
+                @"        end if\n"
+                @"      end repeat\n"
+                @"      return \"tab_not_found\"\n"
+                @"    end if\n"
+                @"  end repeat\n"
+                @"  return \"window_not_found\"\n"
+                @"end tell",
+                bg_as_escape(appName), bg_as_escape(targetAsWinId), bg_as_escape(tabId), raiseLine];
+        } else {
+            script = [NSString stringWithFormat:
+                @"tell application \"%@\"\n"
+                @"  repeat with w in windows\n"
+                @"    if (id of w as text) is \"%@\" then\n"
+                @"      repeat with t in tabs of w\n"
+                @"        if (index of t as text) is \"%@\" then\n"
+                @"          set current tab of w to t\n"
+                @"%@"
+                @"          return (index of t as text)\n"
+                @"        end if\n"
+                @"      end repeat\n"
+                @"      return \"tab_not_found\"\n"
+                @"    end if\n"
+                @"  end repeat\n"
+                @"  return \"window_not_found\"\n"
+                @"end tell",
+                bg_as_escape(appName), bg_as_escape(targetAsWinId), bg_as_escape(tabId), raiseLine];
+        }
+
+        NSString *err = nil;
+        NSAppleEventDescriptor *res = bg_run_applescript_for_pid(script, targetPid, &err);
+        NSString *val = res.stringValue ?: @"";
+        if (err) {
+            return buf_store_json(@{ @"ok": @NO, @"error": err });
+        }
+        if ([val isEqualToString:@"tab_not_found"]) {
+            return buf_store_json(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Tab %@ not found in window %@", tabId, targetAsWinId] });
+        }
+        if ([val isEqualToString:@"window_not_found"]) {
+            return buf_store_json(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Window %@ not found", targetAsWinId] });
+        }
+        int resolvedIdx = [val intValue] > 0 ? [val intValue] : tabIndex;
+
+        if (activate_window) {
+            BgFocusSnap snap;
+            memset(&snap, 0, sizeof(snap));
+            snap.pid = targetPid;
+            snap.wid = targetWid;
+            snap.valid = 1;
+            AXUIElementRef targetAx = (targetWid > 0) ? ax_find_window(targetWid, targetPid, @"") : NULL;
+            if (targetAx) AXUIElementSetMessagingTimeout(targetAx, 0.1f);
+            bg_focus_restore_fast(&snap, targetAx, 1);
+            if (targetAx) CFRelease(targetAx);
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:targetPid];
+            if (app) [app activateWithOptions:0];
+        }
+
+        return buf_store_json(@{
+            @"ok": @YES,
+            @"method": (activate_window ? @"apple_events_focus_tab_activate" : @"apple_events_focus_tab"),
+            @"wid": @(targetWid),
+            @"pid": @(targetPid),
+            @"browser": appName,
+            @"bundleId": bundleId ?: @"",
+            @"windowId": targetAsWinId,
+            @"tabId": tabId,
+            @"tabIndex": @(resolvedIdx),
+            @"activatedWindow": @(activate_window != 0),
+            @"url": tabUrl ?: @"",
+            @"title": tabTitle ?: @"",
+        });
     }
 }
 

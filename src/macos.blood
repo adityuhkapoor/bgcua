@@ -110,6 +110,7 @@ pub shareable extern service MacSys {
     fn capture(wid: u32, out_path: [u8], max_width: i32) -> u64 = "bgcua_sys_capture";
 
     // Native multi-browser, multi-profile & alternative-tab engine (zero extensions / zero BrowserMCP)
+    fn resolve_profile_suffix(profiles_json: [u8], suffix: [u8]) -> u64 = "bgcua_sys_resolve_profile_suffix";
     fn list_profiles(browser: [u8]) -> u64 = "bgcua_sys_list_profiles";
     fn list_tabs(
         browser: [u8],
@@ -148,6 +149,15 @@ pub shareable extern service MacSys {
         as_win: [u8],
         tab_id: [u8],
     ) -> u64 = "bgcua_sys_browser_close";
+    fn focus_tab(
+        wid: u32,
+        pid: i32,
+        bundle: [u8],
+        title: [u8],
+        as_win: [u8],
+        tab_id: [u8],
+        activate_window: i32,
+    ) -> u64 = "bgcua_sys_focus_tab";
     fn tab_read_text(
         wid: u32,
         pid: i32,

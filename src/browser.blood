@@ -325,6 +325,55 @@ pub fn navigate(
     }
 }
 
+pub struct FocusTabResult {
+    pub wid: u32,
+    pub pid: i32,
+    pub browser: str,
+    pub bundle_id: str,
+    pub window_id: str,
+    pub tab_id: str,
+    pub tab_index: i32,
+    pub activated_window: bool,
+    pub method: str,
+}
+
+pub fn focus_tab(
+    wid: u32,
+    pid: i32,
+    bundle_id: str,
+    title: str,
+    as_win_id: str,
+    tab_id: str,
+    activate_window: bool,
+) -> FocusTabResult needs { bgcua.macos.MacSys } fails { BrowserFailure } {
+    if tab_id.is_empty() {
+        fail BrowserFailure { message: "tabId required" }
+    }
+    let act_flag: i32 = if activate_window { 1i32 } else { 0i32 }
+    let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.focus_tab(
+        wid, pid, bundle_id, title, as_win_id, tab_id, act_flag,
+    )) else {
+        fail BrowserFailure { message: "Native focus_tab returned no result" }
+    }
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => {
+        fail BrowserFailure { message: "Native focus_tab returned invalid JSON" }
+    } }
+    if !(bgcua.types.jbool(parsed, "ok") ?? false) {
+        fail BrowserFailure { message: bgcua.types.jstr(parsed, "error") ?? "Failed to focus tab $tab_id" }
+    }
+    FocusTabResult {
+        wid: bgcua.types.ju32(parsed, "wid") ?? wid,
+        pid: bgcua.types.ji32(parsed, "pid") ?? pid,
+        browser: bgcua.types.jstr(parsed, "browser") ?? "",
+        bundle_id: bgcua.types.jstr(parsed, "bundleId") ?? bundle_id,
+        window_id: bgcua.types.jstr(parsed, "windowId") ?? as_win_id,
+        tab_id: bgcua.types.jstr(parsed, "tabId") ?? tab_id,
+        tab_index: bgcua.types.ji32(parsed, "tabIndex") ?? 0i32,
+        activated_window: bgcua.types.jbool(parsed, "activatedWindow") ?? activate_window,
+        method: bgcua.types.jstr(parsed, "method") ?? "apple_events_focus_tab",
+    }
+}
+
 pub fn close(
     win: bgcua.types.WindowInfo,
     tab_id: Option<str>,

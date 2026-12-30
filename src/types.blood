@@ -48,7 +48,9 @@ pub struct ActionRequest {
     pub app: Option<str>,
     pub browser: Option<str>,
     pub profile: Option<str>,
+    pub window_id: Option<str>,
     pub tab_id: Option<str>,
+    pub activate_window: Option<bool>,
     pub mode: Option<str>,
     pub title_contains: Option<str>,
     pub url_contains: Option<str>,
@@ -91,7 +93,9 @@ pub fn ActionRequest.new(op: str) -> ActionRequest {
         app: .None,
         browser: .None,
         profile: .None,
+        window_id: .None,
         tab_id: .None,
+        activate_window: .None,
         mode: .None,
         title_contains: .None,
         url_contains: .None,
@@ -479,7 +483,9 @@ pub fn parse_action_request(v: std.json.Value, forced_op: Option<str>) -> Option
     req.app = jstr(v, "app")
     req.browser = jstr(v, "browser")
     req.profile = jstr(v, "profile")
+    req.window_id = jstr(v, "windowId")
     req.tab_id = jstr(v, "tabId")
+    req.activate_window = jbool(v, "activateWindow")
     req.mode = jstr(v, "mode")
     req.title_contains = jstr(v, "titleContains")
     req.url_contains = jstr(v, "urlContains")

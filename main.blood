@@ -7,6 +7,14 @@ priv fn write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(out.view_of())?; true } catch { std.sys.IoError { .. } => false }
 }
 
+pub fn is_help_flag(cmd: str) -> bool {
+    cmd == "--help" || cmd == "-h" || cmd == "help"
+}
+
+pub fn usage_text() -> str {
+    "bgcua: macOS background Computer Use CLI and MCP server\n\nusage: bgcua <command> [json]\n\ncommands:\n  mcp         Run the MCP server over stdio\n  profiles    List browser profiles across Chromium browsers and Safari\n  tabs        List open tabs across running browser windows\n  open        Open a background browser window or tab\n  navigate    Navigate an owned window or tab to a URL\n  text        Read plain text from a window or tab\n  focus_tab   Activate a tab by tabId/windowId (activateWindow: true raises it)\n  close       Close an owned window or tab\n  windows     List macOS windows with wid, pid, app, profile, bounds\n  tree        Read a background window's Accessibility tree\n  capture     Capture a screenshot via ScreenCaptureKit\n  act         Run one action (press, select, fill, click_at, key, scroll, focus_tab)\n  wait        Poll for an element to appear (wait_for) or disappear (wait_gone)\n  batch       Run a multi-step sequence in one call\n  vcard_seal  Seal a virtual payment card into the encrypted vault\n  vcard_fill  Fill checkout fields from a sealed virtual card\n  help        Show this help text (-h, --help)"
+}
+
 pub fn cli_tool_name(cmd: str) -> Option<str> {
     match cmd {
         "profiles" => .Some("bgcua_profiles"),
@@ -14,6 +22,7 @@ pub fn cli_tool_name(cmd: str) -> Option<str> {
         "open" => .Some("bgcua_open"),
         "navigate" => .Some("bgcua_navigate"),
         "text" => .Some("bgcua_text"),
+        "focus_tab" => .Some("bgcua_focus_tab"),
         "close" => .Some("bgcua_close"),
         "windows" => .Some("bgcua_windows"),
         "tree" => .Some("bgcua_tree"),
@@ -31,6 +40,10 @@ priv fn run_cli(args: Vec<str>, mut state: bgcua.types.BridgeState) -> u8
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bgcua.macos.MacSys }
 {
     let cmd = args[0u64]
+    if is_help_flag(cmd) {
+        let _ = write_stdout_line(usage_text())
+        return 0u8
+    }
     if cmd == "mcp" {
         bgcua.mcp.run_stdio_server(mut state)
         return 0u8
@@ -38,6 +51,7 @@ priv fn run_cli(args: Vec<str>, mut state: bgcua.types.BridgeState) -> u8
 
     let .Some(tool_name) = cli_tool_name(cmd) else {
         std.sys.Stdio.eprintln("Unknown command: $cmd")
+        std.sys.Stdio.eprintln("Run 'bgcua --help' for usage.")
         return 1u8
     }
 
@@ -56,7 +70,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, bgcua.macos.MacSys } {
         let args = std.os.args()
         if args.is_empty() {
-            std.sys.Stdio.eprintln("bgcua: usage: bgcua <mcp | profiles | tabs | open | navigate | text | close | windows | tree | capture | act | wait | batch | vcard_seal | vcard_fill> [json]")
+            std.sys.Stdio.eprintln("bgcua: usage: bgcua <mcp | profiles | tabs | open | navigate | text | focus_tab | close | windows | tree | capture | act | wait | batch | vcard_seal | vcard_fill | help> [json]")
             return 1u8
         }
 

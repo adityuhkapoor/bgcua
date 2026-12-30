@@ -300,13 +300,109 @@ priv fn run_single_tracked(
         return (out, .None)
     }
 
-    let allow_fg = req.allow_foreground ?? false
+    let activate_win = req.op == "focus_tab" && (req.activate_window ?? false)
+    let allow_fg = (req.allow_foreground ?? false) || activate_win
     let guard_leak = !allow_fg && !is_read_only_op(req.op)
     let before_front: Option<bgcua.types.FrontInfo> = if guard_leak {
         bgcua.macos.MacSys.fg_guard_reset()
         snapshot_front()
     } else {
         .None
+    }
+
+    if req.op == "focus_tab" {
+        let def_wid: Option<u32> = match default_target { .Some(d) => d.wid, .None => .None }
+        let def_pid: Option<i32> = match default_target { .Some(d) => d.pid, .None => .None }
+        let def_app: Option<str> = match default_target { .Some(d) => d.app.clone(), .None => .None }
+        let def_prof: Option<str> = match default_target { .Some(d) => d.profile.clone(), .None => .None }
+        let def_title: Option<str> = match default_target { .Some(d) => d.title_contains.clone(), .None => .None }
+        let eff_app: Option<str> = if req.app.is_some() {
+            req.app.clone()
+        } else if req.browser.is_some() {
+            req.browser.clone()
+        } else {
+            def_app
+        }
+        let eff_wid: Option<u32> = if req.wid.is_some() { req.wid } else { def_wid }
+        let eff_pid: Option<i32> = if req.pid.is_some() { req.pid } else { def_pid }
+        let eff_prof: Option<str> = if req.profile.is_some() { req.profile.clone() } else { def_prof }
+        let eff_title: Option<str> = if req.title_contains.is_some() { req.title_contains.clone() } else { def_title }
+        let eff_tab_id: str = match req.tab_id {
+            .Some(t) if !t.is_empty() => t.clone(),
+            _ => match default_tab_id {
+                .Some(t) if !t.is_empty() => t.clone(),
+                _ => "",
+            }
+        }
+        let eff_as_win_id: str = req.window_id ?? ""
+        let sel = bgcua.types.WindowSelector {
+            wid: eff_wid,
+            pid: eff_pid,
+            app: eff_app,
+            profile: eff_prof,
+            title_contains: eff_title,
+        }
+        let resolved_win = bgcua.windows.resolve(sel)
+        if resolved_win is .Some(w) {
+            let tid_opt: Option<str> = if eff_tab_id.is_empty() { .None } else { .Some(eff_tab_id.clone()) }
+            if bgcua.browser.blocked(w, tid_opt, allow_fg) is .Some(why) {
+                return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), why), .None)
+            }
+        }
+        let f_wid = match resolved_win { .Some(w) => w.wid, .None => (eff_wid ?? 0u32) }
+        let f_pid = match resolved_win { .Some(w) => w.pid, .None => (eff_pid ?? 0i32) }
+        let f_bundle = match resolved_win { .Some(w) => w.bundle_id.clone(), .None => "" }
+        let f_title = match resolved_win { .Some(w) => w.title.clone(), .None => "" }
+        let f_as_win = if !eff_as_win_id.is_empty() {
+            eff_as_win_id
+        } else {
+            match resolved_win {
+                .Some(w) => bgcua.browser.as_window_id_for(w),
+                .None => "",
+            }
+        }
+        let outcome = try {
+            let fr = bgcua.browser.focus_tab(f_wid, f_pid, f_bundle, f_title, f_as_win, eff_tab_id, activate_win)?
+            let out_win: Option<bgcua.types.WindowInfo> = match bgcua.windows.resolve(bgcua.types.WindowSelector { wid: .Some(fr.wid), ..bgcua.types.WindowSelector.empty() }) {
+                .Some(w) => .Some(w),
+                .None => resolved_win,
+            }
+            let msg = if fr.activated_window {
+                "focused tab ${fr.tab_id} (windowId=${fr.window_id}, tabIndex=${fr.tab_index}, window activated)"
+            } else {
+                "focused tab ${fr.tab_id} (windowId=${fr.window_id}, tabIndex=${fr.tab_index})"
+            }
+            bgcua.types.ActionOutcome {
+                op: req.op.clone(),
+                ok: true,
+                elapsed_ms: elapsed_ms(timer),
+                method: .Some(fr.method),
+                message: .Some(msg),
+                node_json: .None,
+                tree_json: .None,
+                capture_json: .None,
+                window: out_win,
+                tab_id: .Some(fr.tab_id),
+                text: .None,
+                truncated: .None,
+                foreground_leak: .None,
+                error_code: .None,
+                leak_json: .None,
+            }
+        } catch {
+            bgcua.browser.BrowserFailure { message } => {
+                bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), message)
+            }
+        }
+        let target_pair: Option<(i32, u32)> = match outcome.window {
+            .Some(w) => .Some((w.pid, w.wid)),
+            .None => if f_pid > 0i32 { .Some((f_pid, f_wid)) } else { .None },
+        }
+        if target_pair is .Some((tpid, twid)) {
+            let checked = enforce_zero_foreground(req.op, before_front, tpid, twid, allow_fg, move outcome, timer)
+            return (checked, .None)
+        }
+        return (outcome, .None)
     }
 
     if req.op == "open" {
