@@ -39,11 +39,53 @@ pub fn classify_foreground_leak(
     .None
 }
 
+// Foreground leak classifier aware of same-window non-active background tabs.
+// When targeting a non-active background tabId (e.g. Chase behind TikTok in the SAME Chrome window),
+// the user staying in or switching into that window's active tab is NOT a leak as long as
+// the background tab was never activated and no popup window stole focus.
+pub fn classify_tab_foreground_leak(
+    before_pid: i32,
+    before_wid: u32,
+    after_pid: i32,
+    after_wid: u32,
+    target_pid: i32,
+    target_wid: u32,
+    target_above_before: bool,
+    target_is_non_active_tab: bool,
+    target_tab_id: str,
+    after_active_tab_id: str,
+    spawned_popup_wid: u32,
+) -> Option<str> {
+    if !target_is_non_active_tab {
+        return classify_foreground_leak(
+            before_pid, before_wid, after_pid, after_wid, target_pid, target_wid, target_above_before,
+        )
+    }
+    if !target_tab_id.is_empty() && !after_active_tab_id.is_empty() && after_active_tab_id == target_tab_id {
+        return .Some("background_tab_activated")
+    }
+    if spawned_popup_wid > 0u32 && after_pid == target_pid && after_wid == spawned_popup_wid {
+        return .Some("background_tab_popup_foregrounded")
+    }
+    .None
+}
+
+pub struct TabLeakContext {
+    pub is_non_active_tab: bool,
+    pub target_tab_id: str,
+    pub as_window_id: str,
+    pub bundle_id: str,
+    pub win_title: str,
+    pub after_active_tab_id: str,
+    pub spawned_popup_wid: u32,
+}
+
 pub struct PendingFgCheck {
     pub before: bgcua.types.FrontInfo,
     pub target_pid: i32,
     pub target_wid: u32,
     pub trigger_op: str,
+    pub tab_ctx: Option<TabLeakContext>,
 }
 
 pub fn should_check_pending_leak(op: str, has_pending: bool) -> bool {
@@ -69,6 +111,7 @@ priv fn enforce_zero_foreground_checked(
     move outcome: bgcua.types.ActionOutcome,
     timer: std.time.Timer,
     force_check: bool,
+    tab_ctx: Option<TabLeakContext>,
 ) -> bgcua.types.ActionOutcome needs { std.sys.Clock, bgcua.macos.MacSys } {
     if allow_fg || (!force_check && (is_read_only_op(op) || op == "sleep")) {
         return outcome
@@ -86,11 +129,27 @@ priv fn enforce_zero_foreground_checked(
     let target_above = target_above_i != 0i32
     let interventions = bgcua.macos.MacSys.fg_guard_interventions()
 
-    let leak_kind: Option<str> = match classify_foreground_leak(
-        before.pid, before.wid, after_pid, after_wid, target_pid, target_wid, target_above,
-    ) {
-        .Some(k) => .Some(k),
-        .None => if (mask & 2i32) != 0i32 { .Some("same_pid_window_raised") } else { .None },
+    let leak_kind: Option<str> = match tab_ctx {
+        .Some(tc) if tc.is_non_active_tab => {
+            let live_active: str = if !tc.after_active_tab_id.is_empty() && !force_check {
+                tc.after_active_tab_id.clone()
+            } else {
+                let queried = bgcua.macos.take_buf(bgcua.macos.MacSys.tab_active_id(
+                    target_wid, target_pid, tc.bundle_id, tc.win_title, tc.as_window_id,
+                )) ?? ""
+                if !queried.is_empty() { queried } else { tc.after_active_tab_id.clone() }
+            }
+            classify_tab_foreground_leak(
+                before.pid, before.wid, after_pid, after_wid, target_pid, target_wid, target_above,
+                true, tc.target_tab_id, live_active, tc.spawned_popup_wid,
+            )
+        }
+        _ => match classify_foreground_leak(
+            before.pid, before.wid, after_pid, after_wid, target_pid, target_wid, target_above,
+        ) {
+            .Some(k) => .Some(k),
+            .None => if (mask & 2i32) != 0i32 { .Some("same_pid_window_raised") } else { .None },
+        }
     }
     let .Some(kind) = leak_kind else { return outcome }
 
@@ -116,6 +175,8 @@ priv fn enforce_zero_foreground_checked(
         tab_id: outcome.tab_id,
         text: outcome.text,
         truncated: outcome.truncated,
+        has_shadow_dom: outcome.has_shadow_dom,
+        shadow_root_count: outcome.shadow_root_count,
         foreground_leak: .Some(true),
         error_code: .Some("FOREGROUND_LEAK_DETECTED"),
         leak_json: .Some(leak_json),
@@ -130,8 +191,9 @@ priv fn enforce_zero_foreground(
     allow_fg: bool,
     move outcome: bgcua.types.ActionOutcome,
     timer: std.time.Timer,
+    tab_ctx: Option<TabLeakContext>,
 ) -> bgcua.types.ActionOutcome needs { std.sys.Clock, bgcua.macos.MacSys } {
-    enforce_zero_foreground_checked(op, before_front, target_pid, target_wid, allow_fg, move outcome, timer, false)
+    enforce_zero_foreground_checked(op, before_front, target_pid, target_wid, allow_fg, move outcome, timer, false, tab_ctx)
 }
 
 pub fn is_blocked_cmd_n(key: str, modifiers: Vec<str>) -> bool {
@@ -209,14 +271,25 @@ priv fn landed_outcome(
         tab_id: tab_id.clone(),
         text: .None,
         truncated: .None,
+        has_shadow_dom: .None,
+        shadow_root_count: .None,
         foreground_leak: .None,
         error_code: .None,
         leak_json: .None,
     }
 }
 
+priv struct TabActResult {
+    ok: bool,
+    method: str,
+    err: str,
+    after_active_tab_id: str,
+    spawned_wid: u32,
+}
+
 priv fn try_tab_js_act(
     win: bgcua.types.WindowInfo,
+    as_win_override: str,
     tab_id: str,
     op: str,
     role: str,
@@ -229,21 +302,28 @@ priv fn try_tab_js_act(
     dx: i32,
     dy: i32,
     key: str,
-) -> (bool, str, str) needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } {
-    let as_win = bgcua.browser.as_window_id_for(win)
+) -> TabActResult needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } {
+    let as_win = if !as_win_override.is_empty() {
+        as_win_override.clone()
+    } else {
+        bgcua.browser.as_window_id_for(win)
+    }
     let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.tab_act(
         win.wid, win.pid, win.bundle_id, win.title, as_win, tab_id,
         op, role, text, exact, nth, val, vx, vy, dx, dy, key,
     )) else {
-        return (false, "", "No response from tab action")
+        return TabActResult { ok: false, method: "", err: "No response from tab action", after_active_tab_id: "", spawned_wid: 0u32 }
     }
     let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => {
-        return (false, "", "Invalid JSON from tab action")
+        return TabActResult { ok: false, method: "", err: "Invalid JSON from tab action", after_active_tab_id: "", spawned_wid: 0u32 }
     } }
-    let ok = bgcua.types.jbool(parsed, "ok") ?? false
-    let method = bgcua.types.jstr(parsed, "method") ?? "apple_events_js"
-    let err = bgcua.types.jstr(parsed, "error") ?? ""
-    (ok, method, err)
+    TabActResult {
+        ok: bgcua.types.jbool(parsed, "ok") ?? false,
+        method: bgcua.types.jstr(parsed, "method") ?? "apple_events_js",
+        err: bgcua.types.jstr(parsed, "error") ?? "",
+        after_active_tab_id: bgcua.types.jstr(parsed, "afterActiveTabId") ?? "",
+        spawned_wid: bgcua.types.ju32(parsed, "spawnedWid") ?? 0u32,
+    }
 }
 
 priv fn viewport_coords(win: bgcua.types.WindowInfo, gx: f64, gy: f64) -> Option<(f64, f64)> needs { bgcua.macos.MacSys } {
@@ -293,6 +373,8 @@ priv fn run_single_tracked(
             tab_id: .None,
             text: .None,
             truncated: .None,
+            has_shadow_dom: .None,
+            shadow_root_count: .None,
             foreground_leak: .None,
             error_code: .None,
             leak_json: .None,
@@ -336,10 +418,10 @@ priv fn run_single_tracked(
             .None => .None,
         }
         if open_target is .Some((wpid, wwid)) {
-            let checked = enforce_zero_foreground(req.op, before_front, wpid, wwid, allow_fg, move open_outcome, timer)
+            let checked = enforce_zero_foreground(req.op, before_front, wpid, wwid, allow_fg, move open_outcome, timer, .None)
             let pending: Option<PendingFgCheck> = if guard_leak && checked.foreground_leak != .Some(true) {
                 match before_front {
-                    .Some(bf) => .Some(PendingFgCheck { before: bf, target_pid: wpid, target_wid: wwid, trigger_op: req.op.clone() }),
+                    .Some(bf) => .Some(PendingFgCheck { before: bf, target_pid: wpid, target_wid: wwid, trigger_op: req.op.clone(), tab_ctx: .None }),
                     .None => .None,
                 }
             } else {
@@ -363,17 +445,8 @@ priv fn run_single_tracked(
     } else {
         def_app
     }
-
-    let sel = bgcua.types.WindowSelector {
-        wid: if req.wid.is_some() { req.wid } else { def_wid },
-        pid: if req.pid.is_some() { req.pid } else { def_pid },
-        app: eff_app,
-        profile: if req.profile.is_some() { req.profile.clone() } else { def_prof },
-        title_contains: if req.title_contains.is_some() { req.title_contains.clone() } else { def_title },
-    }
-    let .Some(win) = bgcua.windows.resolve(sel) else {
-        return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Window not found for selector"), .None)
-    }
+    let eff_prof: Option<str> = if req.profile.is_some() { req.profile.clone() } else { def_prof }
+    let eff_wid: Option<u32> = if req.wid.is_some() { req.wid } else { def_wid }
     let eff_tab_id: Option<str> = match req.tab_id {
         .Some(t) if !t.is_empty() => .Some(t.clone()),
         _ => match default_tab_id {
@@ -381,22 +454,87 @@ priv fn run_single_tracked(
             _ => .None,
         }
     }
+
+    let sel = bgcua.types.WindowSelector {
+        wid: eff_wid,
+        pid: if req.pid.is_some() { req.pid } else { def_pid },
+        app: eff_app.clone(),
+        profile: eff_prof.clone(),
+        title_contains: if req.title_contains.is_some() { req.title_contains.clone() } else { def_title },
+    }
+
+    // TabId-first window resolution: works even when wid is omitted, stale, or the window's active tab has dynamic emoji titles (e.g. TikTok).
+    let tab_res: Option<bgcua.windows.ResolvedTabWindow> = match eff_tab_id {
+        .Some(tid) => bgcua.windows.resolve_by_tab_id(tid, eff_app, eff_prof, eff_wid),
+        .None => .None,
+    }
+    let resolved_as_win: str = match tab_res {
+        .Some(rtw) => rtw.as_window_id.clone(),
+        .None => "",
+    }
+    let is_non_active_tab: bool = match tab_res {
+        .Some(rtw) => !rtw.active_tab_id.is_empty() && !rtw.is_active_tab,
+        .None => false,
+    }
+    let win_opt: Option<bgcua.types.WindowInfo> = match tab_res {
+        .Some(rtw) => .Some(rtw.win.clone()),
+        .None => bgcua.windows.resolve(sel),
+    }
+    let .Some(win) = win_opt else {
+        let msg = match eff_tab_id {
+            .Some(tid) => "Window/tab not found for tabId $tid",
+            .None => "Window not found for selector",
+        }
+        return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), msg), .None)
+    }
     let scope = req.scope ?? "content"
 
-    if !is_read_only_op(req.op) {
+    if !is_read_only_op(req.op) && !is_non_active_tab {
         if bgcua.browser.blocked(win, eff_tab_id, allow_fg) is .Some(why) {
             return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), why), .None)
         }
     }
 
-    let out = run_resolved(req, win, eff_tab_id, scope, timer)
-    let checked = enforce_zero_foreground(req.op, before_front, win.pid, win.wid, allow_fg, move out, timer)
+    let (out, after_active_tab_id, spawned_wid) = run_resolved(req, win, resolved_as_win, eff_tab_id, scope, timer)
+    let tab_ctx: Option<TabLeakContext> = if is_non_active_tab {
+        match eff_tab_id {
+            .Some(tid) => .Some(TabLeakContext {
+                is_non_active_tab: true,
+                target_tab_id: tid.clone(),
+                as_window_id: resolved_as_win.clone(),
+                bundle_id: win.bundle_id.clone(),
+                win_title: win.title.clone(),
+                after_active_tab_id: after_active_tab_id.clone(),
+                spawned_popup_wid: spawned_wid,
+            }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let tab_ctx_pending: Option<TabLeakContext> = if is_non_active_tab {
+        match eff_tab_id {
+            .Some(tid) => .Some(TabLeakContext {
+                is_non_active_tab: true,
+                target_tab_id: tid.clone(),
+                as_window_id: resolved_as_win.clone(),
+                bundle_id: win.bundle_id.clone(),
+                win_title: win.title.clone(),
+                after_active_tab_id: "",
+                spawned_popup_wid: spawned_wid,
+            }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let checked = enforce_zero_foreground(req.op, before_front, win.pid, win.wid, allow_fg, move out, timer, tab_ctx)
     let pending: Option<PendingFgCheck> = if guard_leak && checked.foreground_leak != .Some(true) {
         match before_front {
             .Some(bf) => {
                 // After a successful close, target_wid no longer exists so only check app-level foregrounding.
                 let twid: u32 = if req.op == "close" && checked.ok { 0u32 } else { win.wid }
-                .Some(PendingFgCheck { before: bf, target_pid: win.pid, target_wid: twid, trigger_op: req.op.clone() })
+                .Some(PendingFgCheck { before: bf, target_pid: win.pid, target_wid: twid, trigger_op: req.op.clone(), tab_ctx: tab_ctx_pending })
             }
             .None => .None,
         }
@@ -409,10 +547,11 @@ priv fn run_single_tracked(
 priv fn run_resolved(
     req: bgcua.types.ActionRequest,
     win: bgcua.types.WindowInfo,
+    resolved_as_win: str,
     eff_tab_id: Option<str>,
     scope: str,
     timer: std.time.Timer,
-) -> bgcua.types.ActionOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+) -> (bgcua.types.ActionOutcome, str, u32) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
 
     // Explicit tabId routing for alternative (non-active) tabs!
     if eff_tab_id is .Some(tid) {
@@ -420,31 +559,37 @@ priv fn run_resolved(
             match req.op {
                 "text" => {
                     let mc = std.num.max(1i32, req.max_chars ?? 20000i32)
-                    let as_win = bgcua.browser.as_window_id_for(win)
+                    let as_win = if !resolved_as_win.is_empty() {
+                        resolved_as_win.clone()
+                    } else {
+                        bgcua.browser.as_window_id_for(win)
+                    }
                     let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.tab_read_text(
                         win.wid, win.pid, win.bundle_id, win.title, as_win, tid, mc,
                     )) else {
-                        return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Failed to read text from tab $tid")
+                        return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Failed to read text from tab $tid"), "", 0u32)
                     }
                     let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => {
-                        return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Invalid JSON from tab text read")
+                        return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Invalid JSON from tab text read"), "", 0u32)
                     } }
                     if bgcua.types.jbool(parsed, "ok") ?? false {
-                        return bgcua.types.ActionOutcome {
+                        return (bgcua.types.ActionOutcome {
                             op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                             method: .Some("tab_js"), message: .None,
                             node_json: .None, tree_json: .None, capture_json: .None,
                             window: .None, tab_id: .Some(tid.clone()),
                             text: .Some(bgcua.redact.redact_sensitive_text(bgcua.types.jstr(parsed, "text") ?? "")),
                             truncated: .Some(bgcua.types.jbool(parsed, "truncated") ?? false),
+                            has_shadow_dom: bgcua.types.jbool(parsed, "hasShadowDom"),
+                            shadow_root_count: bgcua.types.ji64(parsed, "shadowRootCount"),
                             foreground_leak: .None, error_code: .None, leak_json: .None,
-                        }
+                        }, "", 0u32)
                     }
                     // If this tab is actually the active tab of the window, gracefully fall through to pure AX below!
                     let is_js_disabled = bgcua.types.jbool(parsed, "jsDisabled") ?? false
                     if !is_js_disabled {
                         let err = bgcua.types.jstr(parsed, "error") ?? "Failed to read tab $tid"
-                        return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err)
+                        return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err), "", 0u32)
                     }
                 }
                 "wait_for" | "wait_gone" => {
@@ -454,19 +599,19 @@ priv fn run_resolved(
                     let text = req.text ?? ""
                     let exact = req.exact_text ?? ""
                     let nth = req.nth ?? 0i32
-                    let (probe_ok, _m, probe_err) = try_tab_js_act(win, tid, "find", role, text, exact, nth, "", 0.0, 0.0, 0i32, 0i32, "")
-                    let js_unavailable = !probe_ok && (probe_err.contains("turned off") || probe_err.contains("Apple Events") || probe_err.contains("Allow JavaScript"))
+                    let probe = try_tab_js_act(win, resolved_as_win, tid, "find", role, text, exact, nth, "", 0.0, 0.0, 0i32, 0i32, "")
+                    let js_unavailable = !probe.ok && (probe.err.contains("turned off") || probe.err.contains("Apple Events") || probe.err.contains("Allow JavaScript"))
                     if !js_unavailable {
                         while true {
-                            let (found, _fm, _fe) = try_tab_js_act(win, tid, "find", role, text, exact, nth, "", 0.0, 0.0, 0i32, 0i32, "")
-                            if want_present && found {
-                                return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab_js_poll")
+                            let found = try_tab_js_act(win, resolved_as_win, tid, "find", role, text, exact, nth, "", 0.0, 0.0, 0i32, 0i32, "")
+                            if want_present && found.ok {
+                                return (bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab_js_poll"), "", 0u32)
                             }
-                            if !want_present && !found {
-                                return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab_js_poll")
+                            if !want_present && !found.ok {
+                                return (bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab_js_poll"), "", 0u32)
                             }
                             if timer.elapsed_ms().to_i64() >= timeout {
-                                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "timeout after ${timeout}ms")
+                                return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "timeout after ${timeout}ms"), "", 0u32)
                             }
                             std.time.sleep(std.time.millis(100i64))
                         }
@@ -476,33 +621,34 @@ priv fn run_resolved(
                     if req.op == "key" {
                         if req.key is .Some(k) {
                             if is_blocked_cmd_n(k, req.modifiers) {
-                                return bgcua.types.ActionOutcome.fail_msg(
+                                return (bgcua.types.ActionOutcome.fail_msg(
                                     req.op, elapsed_ms(timer),
                                     "cmd+n puts a new window in front of the user and takes their keyboard. Use op=open for a browser window",
-                                )
+                                ), "", 0u32)
                             }
                         }
                     }
                     let vx = req.x ?? 0.0
                     let vy = req.y ?? 0.0
-                    let (ok, method, err) = try_tab_js_act(
-                        win, tid, req.op,
+                    let tr = try_tab_js_act(
+                        win, resolved_as_win, tid, req.op,
                         req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
                         req.value ?? "", vx, vy, req.delta_x ?? 0i32, req.delta_y ?? -240i32, req.key ?? "",
                     )
-                    if ok {
-                        return bgcua.types.ActionOutcome {
+                    if tr.ok {
+                        return (bgcua.types.ActionOutcome {
                             op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                            method: .Some("tab:$method"), message: .None,
+                            method: .Some("tab:${tr.method}"), message: .None,
                             node_json: .None, tree_json: .None, capture_json: .None,
                             window: .None, tab_id: .Some(tid.clone()), text: .None, truncated: .None,
+                            has_shadow_dom: .None, shadow_root_count: .None,
                             foreground_leak: .None, error_code: .None, leak_json: .None,
-                        }
+                        }, tr.after_active_tab_id, tr.spawned_wid)
                     }
                     // If JS-AE is disabled on this profile, fall through to pure AX on active tab!
-                    let js_unavailable = err.contains("turned off") || err.contains("Apple Events") || err.contains("Allow JavaScript")
+                    let js_unavailable = tr.err.contains("turned off") || tr.err.contains("Apple Events") || tr.err.contains("Allow JavaScript")
                     if !js_unavailable {
-                        return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err)
+                        return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), tr.err), tr.after_active_tab_id, tr.spawned_wid)
                     }
                 }
                 _ => {}
@@ -517,7 +663,7 @@ priv fn run_resolved(
                 win.wid, win.pid, win.title, scope, io_flag, req.filter ?? "", 28i32, 400i32,
             ))
             match raw {
-                .Some(tree_json) => bgcua.types.ActionOutcome {
+                .Some(tree_json) => (bgcua.types.ActionOutcome {
                     op: req.op.clone(),
                     ok: true,
                     elapsed_ms: elapsed_ms(timer),
@@ -530,11 +676,13 @@ priv fn run_resolved(
                     tab_id: .None,
                     text: .None,
                     truncated: .None,
+                    has_shadow_dom: .None,
+                    shadow_root_count: .None,
                     foreground_leak: .None,
                     error_code: .None,
                     leak_json: .None,
-                },
-                .None => bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Failed to read AX tree for wid ${win.wid}"),
+                }, "", 0u32),
+                .None => (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Failed to read AX tree for wid ${win.wid}"), "", 0u32),
             }
         }
 
@@ -544,16 +692,16 @@ priv fn run_resolved(
                 win.wid, win.pid, win.title, scope, mc,
             ))
             let .Some(raw) = raw_opt else {
-                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Failed to read text for wid ${win.wid}")
+                return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Failed to read text for wid ${win.wid}"), "", 0u32)
             }
             let parsed = try {
                 std.json.Value.parse(raw)?
             } catch {
                 std.json.Bad { .. } => {
-                    return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Failed to read text for wid ${win.wid}")
+                    return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Failed to read text for wid ${win.wid}"), "", 0u32)
                 }
             }
-            bgcua.types.ActionOutcome {
+            (bgcua.types.ActionOutcome {
                 op: req.op.clone(),
                 ok: true,
                 elapsed_ms: elapsed_ms(timer),
@@ -566,19 +714,21 @@ priv fn run_resolved(
                 tab_id: .None,
                 text: .Some(bgcua.redact.redact_sensitive_text(bgcua.types.jstr(parsed, "text") ?? "")),
                 truncated: .Some(bgcua.types.jbool(parsed, "truncated") ?? false),
+                has_shadow_dom: .None,
+                shadow_root_count: .None,
                 foreground_leak: .None,
                 error_code: .None,
                 leak_json: .None,
-            }
+            }, "", 0u32)
         }
 
         "navigate" => {
             try {
                 let nav = bgcua.browser.navigate(win, eff_tab_id, req.url ?? "", req.timeout_ms ?? 15000i64)?
-                landed_outcome(req.op, win, eff_tab_id, nav.loaded, nav.method, timer)
+                (landed_outcome(req.op, win, eff_tab_id, nav.loaded, nav.method, timer), nav.after_active_tab_id, nav.spawned_wid)
             } catch {
                 bgcua.browser.BrowserFailure { message } => {
-                    bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), message)
+                    (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), message), "", 0u32)
                 }
             }
         }
@@ -586,10 +736,10 @@ priv fn run_resolved(
         "close" => {
             try {
                 let method = bgcua.browser.close(win, eff_tab_id)?
-                bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), method)
+                (bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), method), "", 0u32)
             } catch {
                 bgcua.browser.BrowserFailure { message } => {
-                    bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), message)
+                    (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), message), "", 0u32)
                 }
             }
         }
@@ -600,25 +750,25 @@ priv fn run_resolved(
             let max_w = req.max_width ?? 1280i32
             let raw_opt = bgcua.macos.take_buf(bgcua.macos.MacSys.capture(win.wid, out_path, max_w))
             let .Some(raw) = raw_opt else {
-                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Capture failed")
+                return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Capture failed"), "", 0u32)
             }
             let parsed = try {
                 std.json.Value.parse(raw)?
             } catch {
                 std.json.Bad { .. } => {
-                    return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Capture returned invalid JSON")
+                    return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Capture returned invalid JSON"), "", 0u32)
                 }
             }
             if !(bgcua.types.jbool(parsed, "ok") ?? false) {
                 let err_msg = bgcua.types.jstr(parsed, "error") ?? "Capture failed"
-                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err_msg)
+                return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err_msg), "", 0u32)
             }
             let cap_path = bgcua.types.jstr(parsed, "path") ?? out_path
             let cap_w = bgcua.types.ji64(parsed, "width") ?? 0i64
             let cap_h = bgcua.types.ji64(parsed, "height") ?? 0i64
             let cap_el = bgcua.types.jf64(parsed, "elapsedMs") ?? 0.0
             let cap_json = "{\"path\":${std.json.encode(cap_path)},\"wid\":${win.wid},\"width\":$cap_w,\"height\":$cap_h,\"elapsedMs\":${std.json.encode(cap_el)}}"
-            bgcua.types.ActionOutcome {
+            (bgcua.types.ActionOutcome {
                 op: req.op.clone(),
                 ok: true,
                 elapsed_ms: elapsed_ms(timer),
@@ -631,10 +781,12 @@ priv fn run_resolved(
                 tab_id: .None,
                 text: .None,
                 truncated: .None,
+                has_shadow_dom: .None,
+                shadow_root_count: .None,
                 foreground_leak: .None,
                 error_code: .None,
                 leak_json: .None,
-            }
+            }, "", 0u32)
         }
 
         "wait_for" | "wait_gone" => {
@@ -652,7 +804,7 @@ priv fn run_resolved(
                     .Some(hit) => {
                         bgcua.macos.MacSys.ax_release(hit.handle)
                         if want_present {
-                            return bgcua.types.ActionOutcome {
+                            return (bgcua.types.ActionOutcome {
                                 op: req.op.clone(),
                                 ok: true,
                                 elapsed_ms: elapsed_ms(timer),
@@ -665,15 +817,17 @@ priv fn run_resolved(
                                 tab_id: .None,
                                 text: .None,
                                 truncated: .None,
+                                has_shadow_dom: .None,
+                                shadow_root_count: .None,
                                 foreground_leak: .None,
                                 error_code: .None,
                                 leak_json: .None,
-                            }
+                            }, "", 0u32)
                         }
                     }
                     .None => {
                         if !want_present {
-                            return bgcua.types.ActionOutcome {
+                            return (bgcua.types.ActionOutcome {
                                 op: req.op.clone(),
                                 ok: true,
                                 elapsed_ms: elapsed_ms(timer),
@@ -686,24 +840,26 @@ priv fn run_resolved(
                                 tab_id: .None,
                                 text: .None,
                                 truncated: .None,
+                                has_shadow_dom: .None,
+                                shadow_root_count: .None,
                                 foreground_leak: .None,
                                 error_code: .None,
                                 leak_json: .None,
-                            }
+                            }, "", 0u32)
                         }
                     }
                 }
                 if timer.elapsed_ms().to_i64() >= timeout {
-                    return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "timeout after ${timeout}ms")
+                    return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "timeout after ${timeout}ms"), "", 0u32)
                 }
                 std.time.sleep(std.time.millis(100i64))
             }
-            bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "timeout")
+            (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "timeout"), "", 0u32)
         }
 
         "press" => {
             let .Some(hit) = resolve_target_element(win, scope, req) else {
-                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Element not found")
+                return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Element not found"), "", 0u32)
             }
             defer bgcua.macos.MacSys.ax_release(hit.handle)
 
@@ -714,18 +870,18 @@ priv fn run_resolved(
             if mode == "ax" || (mode == "auto" && !want_special_click) {
                 let (ok, act, err) = do_ax_press(hit.handle)
                 if ok {
-                    return bgcua.types.ActionOutcome {
+                    return (bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                         method: .Some("ax:$act"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
-                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-                    }
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+                    }, "", 0u32)
                 }
                 if mode == "ax" {
-                    return bgcua.types.ActionOutcome {
+                    return (bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                         method: .None, message: .Some("AXPress failed (code $err)"), node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
-                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-                    }
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+                    }, "", 0u32)
                 }
             }
 
@@ -739,30 +895,30 @@ priv fn run_resolved(
                 let occluded_same_pid = bgcua.macos.MacSys.is_occluded_by_same_pid(win.wid, win.pid, cx, cy) != 0i32
                 if occluded_same_pid && bgcua.browser.is_browser(win) {
                     if viewport_coords(win, cx, cy) is .Some((vx, vy)) {
-                        let (js_ok, js_m, _js_e) = try_tab_js_act(win, "", "click_at", "", "", "", 0i32, "", vx, vy, 0i32, 0i32, "")
-                        if js_ok {
-                            return bgcua.types.ActionOutcome {
+                        let tr = try_tab_js_act(win, resolved_as_win, "", "click_at", "", "", "", 0i32, "", vx, vy, 0i32, 0i32, "")
+                        if tr.ok {
+                            return (bgcua.types.ActionOutcome {
                                 op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                                method: .Some("tab:$js_m"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
-                                tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-                            }
+                                method: .Some("tab:${tr.method}"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
+                                tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+                            }, tr.after_active_tab_id, tr.spawned_wid)
                         }
                     }
                     // Try AXPress rather than risking a mouse event hitting another window of the same browser PID
                     let (ok, act, _err) = do_ax_press(hit.handle)
                     if ok {
-                        return bgcua.types.ActionOutcome {
+                        return (bgcua.types.ActionOutcome {
                             op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                             method: .Some("ax:$act"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
-                            tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-                        }
+                            tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+                        }, "", 0u32)
                     }
-                    return bgcua.types.ActionOutcome {
+                    return (bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                         method: .None, message: .Some("Refused raw pointer click on browser window occluded by another window of the same PID"),
                         node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
-                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-                    }
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+                    }, "", 0u32)
                 }
                 let el_pid = bgcua.macos.MacSys.ax_element_pid(hit.handle)
                 let target_pid = if el_pid > 0i32 { el_pid } else { win.pid }
@@ -771,25 +927,25 @@ priv fn run_resolved(
                 let ok = bgcua.macos.MacSys.click_at(target_pid, win.wid, cx, cy, right_i, dbl_i, 1i32) != 0i32
                 let icx = cx.to_i64()
                 let icy = cy.to_i64()
-                return bgcua.types.ActionOutcome {
+                return (bgcua.types.ActionOutcome {
                     op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                     method: .Some("cg_pid_click($icx,$icy,pid=$target_pid)"), message: .None,
                     node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
-                    tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-                }
+                    tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+                }, "", 0u32)
             }
 
-            bgcua.types.ActionOutcome {
+            (bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                 method: .None, message: .Some("AXPress failed and element has no rect"),
                 node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
-                tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-            }
+                tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+            }, "", 0u32)
         }
 
         "select" => {
             let .Some(hit) = resolve_target_element(win, scope, req) else {
-                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Element not found for select")
+                return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Element not found for select"), "", 0u32)
             }
             defer bgcua.macos.MacSys.ax_release(hit.handle)
 
@@ -798,26 +954,26 @@ priv fn run_resolved(
             if mode == "auto" || mode == "ax" {
                 let (ok, method, err) = do_ax_select(hit.handle, want_selected)
                 if ok {
-                    return bgcua.types.ActionOutcome {
+                    return (bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                         method: .Some(method.clone()), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
-                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-                    }
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+                    }, "", 0u32)
                 }
                 if mode == "ax" {
-                    return bgcua.types.ActionOutcome {
+                    return (bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                         method: .None, message: .Some("AXSelected failed (code $err)"), node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
-                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-                    }
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+                    }, "", 0u32)
                 }
                 let (pok, pact, _perr) = do_ax_press(hit.handle)
                 if pok {
-                    return bgcua.types.ActionOutcome {
+                    return (bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                         method: .Some("ax:$pact"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
-                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-                    }
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+                    }, "", 0u32)
                 }
             }
             let rect_opt = match bgcua.macos.element_rect(hit.handle) {
@@ -833,26 +989,26 @@ priv fn run_resolved(
                     let ok = bgcua.macos.MacSys.click_at(target_pid, win.wid, cx, cy, 0i32, 0i32, 1i32) != 0i32
                     let icx = cx.to_i64()
                     let icy = cy.to_i64()
-                    return bgcua.types.ActionOutcome {
+                    return (bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                         method: .Some("cg_pid_click($icx,$icy,pid=$target_pid)"), message: .None,
                         node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
-                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-                    }
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+                    }, "", 0u32)
                 }
             }
-            bgcua.types.ActionOutcome {
+            (bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                 method: .None, message: .Some("AXSelected failed for element"),
                 node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
-                tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-            }
+                tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+            }, "", 0u32)
         }
 
         "fill" => {
             let val = req.value ?? ""
             let .Some(hit) = resolve_target_element(win, scope, req) else {
-                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Element not found for fill")
+                return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Element not found for fill"), "", 0u32)
             }
             defer bgcua.macos.MacSys.ax_release(hit.handle)
 
@@ -863,27 +1019,27 @@ priv fn run_resolved(
                     let _ = bgcua.macos.MacSys.ax_focus_in_web(win.wid, win.pid, win.title, hit.handle)
                     std.time.sleep(std.time.millis(50i64))
                 }
-                return bgcua.types.ActionOutcome {
+                return (bgcua.types.ActionOutcome {
                     op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                     method: .Some("ax:AXSetValue"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
-                    tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-                }
+                    tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+                }, "", 0u32)
             }
 
             // Fallback 1: Browser JS-AE fill (React-compatible native value setter + input/change events)
             let mode = req.delivery ?? "auto"
             if mode != "ax" && bgcua.browser.is_browser(win) {
-                let (js_ok, js_m, _js_e) = try_tab_js_act(
-                    win, "", "fill",
+                let tr = try_tab_js_act(
+                    win, resolved_as_win, "", "fill",
                     req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
                     val, 0.0, 0.0, 0i32, 0i32, "",
                 )
-                if js_ok {
-                    return bgcua.types.ActionOutcome {
+                if tr.ok {
+                    return (bgcua.types.ActionOutcome {
                         op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
-                        method: .Some("tab:$js_m"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
-                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-                    }
+                        method: .Some("tab:${tr.method}"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+                    }, tr.after_active_tab_id, tr.spawned_wid)
                 }
             }
 
@@ -894,19 +1050,19 @@ priv fn run_resolved(
             let _ = bgcua.macos.MacSys.ax_focus(hit.handle)
             let _ = bgcua.macos.press_key_named(target_pid, win.wid, "a", ["cmd"])
             let ok = bgcua.macos.MacSys.type_text(target_pid, win.wid, val) != 0i32
-            bgcua.types.ActionOutcome {
+            (bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                 method: .Some("cg_pid_type(pid=$target_pid)"), message: .None, node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
-                tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-            }
+                tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+            }, "", 0u32)
         }
 
         "click_at" => {
             let .Some(rx) = req.x else {
-                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "x and y required (window-relative)")
+                return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "x and y required (window-relative)"), "", 0u32)
             }
             let .Some(ry) = req.y else {
-                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "x and y required (window-relative)")
+                return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "x and y required (window-relative)"), "", 0u32)
             }
             let gx = win.x + rx
             let gy = win.y + ry
@@ -920,7 +1076,7 @@ priv fn run_resolved(
                     if parsed_opt is .Some(pv) {
                         if bgcua.types.jbool(pv, "ok") ?? false {
                             let role = bgcua.types.jstr(pv, "role") ?? "AXElement"
-                            return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "ax_hit($role)")
+                            return (bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "ax_hit($role)"), "", 0u32)
                         }
                     }
                 }
@@ -929,15 +1085,15 @@ priv fn run_resolved(
             let occluded_same_pid = bgcua.macos.MacSys.is_occluded_by_same_pid(win.wid, win.pid, gx, gy) != 0i32
             if occluded_same_pid && bgcua.browser.is_browser(win) {
                 if viewport_coords(win, gx, gy) is .Some((vx, vy)) {
-                    let (js_ok, js_m, _js_e) = try_tab_js_act(win, "", "click_at", "", "", "", 0i32, "", vx, vy, 0i32, 0i32, "")
-                    if js_ok {
-                        return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab:$js_m")
+                    let tr = try_tab_js_act(win, resolved_as_win, "", "click_at", "", "", "", 0i32, "", vx, vy, 0i32, 0i32, "")
+                    if tr.ok {
+                        return (bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab:${tr.method}"), tr.after_active_tab_id, tr.spawned_wid)
                     }
                 }
-                return bgcua.types.ActionOutcome.fail_msg(
+                return (bgcua.types.ActionOutcome.fail_msg(
                     req.op, elapsed_ms(timer),
                     "Refused raw pointer click_at on browser window occluded by another window of the same PID; target an element via op=press",
-                )
+                ), "", 0u32)
             }
 
             let target_pid = bgcua.macos.MacSys.ax_pid_at_point(win.pid, gx, gy)
@@ -946,11 +1102,11 @@ priv fn run_resolved(
             let ok = bgcua.macos.MacSys.click_at(target_pid, win.wid, gx, gy, right_i, dbl_i, 1i32) != 0i32
             let igx = gx.to_i64()
             let igy = gy.to_i64()
-            bgcua.types.ActionOutcome {
+            (bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                 method: .Some("cg_pid_click($igx,$igy,pid=$target_pid)"), message: .None,
-                node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-            }
+                node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+            }, "", 0u32)
         }
 
         "scroll" => {
@@ -962,63 +1118,63 @@ priv fn run_resolved(
 
             if bgcua.browser.is_browser(win) && mode != "event" {
                 // Tier 1: Exact pixel JS scroll via Apple Events (0ms focus steal, works when occluded!)
-                let (js_ok, js_m, _js_e) = try_tab_js_act(win, "", "scroll", "", "", "", 0i32, "", 0.0, 0.0, dx, dy, "")
-                if js_ok {
-                    return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab:$js_m")
+                let tr = try_tab_js_act(win, resolved_as_win, "", "scroll", "", "", "", 0i32, "", 0.0, 0.0, dx, dy, "")
+                if tr.ok {
+                    return (bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab:${tr.method}"), tr.after_active_tab_id, tr.spawned_wid)
                 }
                 // Tier 2: Pure AXScrollToVisible (0ms focus steal, works on ALL Chrome profiles even with JS-AE OFF!)
                 if bgcua.macos.MacSys.ax_scroll(win.wid, win.pid, win.title, dy, dx) != 0i32 {
-                    return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "ax:AXScrollToVisible")
+                    return (bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "ax:AXScrollToVisible"), "", 0u32)
                 }
             }
 
             let target_pid = bgcua.macos.MacSys.ax_pid_at_point(win.pid, gx, gy)
             let ok = bgcua.macos.MacSys.scroll_at(target_pid, win.wid, gx, gy, dy, dx) != 0i32
-            bgcua.types.ActionOutcome {
+            (bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok, elapsed_ms: elapsed_ms(timer),
                 method: .Some("cg_pid_scroll(pid=$target_pid)"), message: .None,
-                node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-            }
+                node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+            }, "", 0u32)
         }
 
         "key" => {
             let .Some(k) = req.key else {
-                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "key required")
+                return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "key required"), "", 0u32)
             }
             if is_blocked_cmd_n(k, req.modifiers) {
-                return bgcua.types.ActionOutcome.fail_msg(
+                return (bgcua.types.ActionOutcome.fail_msg(
                     req.op, elapsed_ms(timer),
                     "cmd+n puts a new window in front of the user and takes their keyboard. Use op=open for a browser window",
-                )
+                ), "", 0u32)
             }
             // Background-safe key delivery to wid (saves/restores AXMain when app is backgrounded;
             // refuses disrupting the user if they are actively typing in another window of the same PID).
             let res = bgcua.macos.press_key_bg_named(win.pid, win.wid, win.title, k, req.modifiers)
             if res == 1i32 {
-                return bgcua.types.ActionOutcome {
+                return (bgcua.types.ActionOutcome {
                     op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                     method: .Some("cg_wid_key(wid=${win.wid})"), message: .None,
-                    node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-                }
+                    node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+                }, "", 0u32)
             }
             if res == -2i32 && bgcua.browser.is_browser(win) {
-                let (js_ok, js_m, _js_e) = try_tab_js_act(win, "", "key", "", "", "", 0i32, "", 0.0, 0.0, 0i32, 0i32, k)
-                if js_ok {
-                    return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab:$js_m")
+                let tr = try_tab_js_act(win, resolved_as_win, "", "key", "", "", "", 0i32, "", 0.0, 0.0, 0i32, 0i32, k)
+                if tr.ok {
+                    return (bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab:${tr.method}"), tr.after_active_tab_id, tr.spawned_wid)
                 }
-                return bgcua.types.ActionOutcome.fail_msg(
+                return (bgcua.types.ActionOutcome.fail_msg(
                     req.op, elapsed_ms(timer),
                     "Refused raw key event to background browser window while user is actively typing in another window of the same browser",
-                )
+                ), "", 0u32)
             }
-            bgcua.types.ActionOutcome {
+            (bgcua.types.ActionOutcome {
                 op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
                 method: .Some("cg_wid_key(wid=${win.wid})"), message: .Some("Failed to send key $k"),
-                node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
-            }
+                node_json: .None, tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+            }, "", 0u32)
         }
 
-        _ => bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Unknown op: ${req.op}"),
+        _ => (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Unknown op: ${req.op}"), "", 0u32),
     }
 }
 
@@ -1051,7 +1207,7 @@ pub fn run_batch(
                 .Some(p) => {
                     let check_label = "${step_op}(after=${p.trigger_op})"
                     let checked = enforce_zero_foreground_checked(
-                        check_label, .Some(p.before), p.target_pid, p.target_wid, false, move r0, step_timer, true,
+                        check_label, .Some(p.before), p.target_pid, p.target_wid, false, move r0, step_timer, true, p.tab_ctx,
                     )
                     if checked.foreground_leak == .Some(true) {
                         pending_fg = .None

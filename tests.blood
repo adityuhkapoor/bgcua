@@ -163,6 +163,8 @@ test "deterministic foreground leak classifier and loud outcome encoding" {
         tab_id: .None,
         text: .None,
         truncated: .None,
+        has_shadow_dom: .None,
+        shadow_root_count: .None,
         foreground_leak: .Some(true),
         error_code: .Some("FOREGROUND_LEAK_DETECTED"),
         leak_json: .Some("{\"kind\":\"same_pid_window_raised\",\"action\":\"FILE_BGCUA_PR\"}"),
@@ -580,4 +582,132 @@ test "vcard vault zero plaintext on disk, biometric gate, merchant lock, spend l
         let bio_av = bgcua.macos.biometric_available()
         assert bio_av >= 0i32 && bio_av <= 2i32
     }
+}
+
+test "tabId-only resolution, same-window TikTok coexistence vs leak, and shadow dom outcome metadata" {
+    // 1. tabId-only resolution parses cleanly even when active tab has dynamic emojis or wid is 0
+    let raw_no_wid = "{\"found\":true,\"wid\":0,\"pid\":4321,\"app\":\"Google Chrome\",\"bundleId\":\"com.google.Chrome\",\"profile\":\"Aditya\",\"title\":\"TikTok 🔊🔥 - Google Chrome\",\"windowId\":\"99001\",\"tabId\":\"861967991\",\"activeTabId\":\"861967111\",\"active\":false,\"x\":0,\"y\":33,\"w\":1200,\"h\":800,\"onScreen\":true,\"layer\":0}"
+    let rtw_opt = bgcua.windows.parse_resolved_tab_window(raw_no_wid)
+    assert rtw_opt is .Some(_)
+    if rtw_opt is .Some(rtw) {
+        assert rtw.win.wid == 0u32
+        assert rtw.win.pid == 4321i32
+        assert rtw.as_window_id == "99001"
+        assert rtw.active_tab_id == "861967111"
+        assert !rtw.is_active_tab
+    }
+
+    // With matched CGWindow ID and active=true
+    let raw_active = "{\"found\":true,\"wid\":43468,\"pid\":4321,\"app\":\"Google Chrome\",\"bundleId\":\"com.google.Chrome\",\"windowId\":\"99001\",\"tabId\":\"861967111\",\"activeTabId\":\"861967111\",\"active\":true}"
+    assert bgcua.windows.parse_resolved_tab_window(raw_active) is .Some(ra) && ra.win.wid == 43468u32 && ra.is_active_tab
+
+    // Missing / found=false / empty windowId rejected
+    assert bgcua.windows.parse_resolved_tab_window("{\"found\":false}").is_none()
+    assert bgcua.windows.parse_resolved_tab_window("{\"found\":true,\"pid\":4321,\"windowId\":\"\"}").is_none()
+    assert bgcua.windows.parse_resolved_tab_window("{\"found\":true,\"pid\":0,\"windowId\":\"99001\"}").is_none()
+
+    // 2. Same-window non-active background-tab coexistence (TikTok active = 861967111, target Chase = 861967991)
+    // User stayed in Terminal -> no leak
+    assert bgcua.executor.classify_tab_foreground_leak(
+        100i32, 10u32, 100i32, 10u32, 200i32, 43468u32, false,
+        true, "861967991", "861967111", 0u32,
+    ).is_none()
+
+    // User switched from Terminal INTO Chrome wid 43468 to watch TikTok (active tab still 861967111 != 861967991) -> ZERO false positive!
+    assert bgcua.executor.classify_tab_foreground_leak(
+        100i32, 10u32, 200i32, 43468u32, 200i32, 43468u32, true,
+        true, "861967991", "861967111", 0u32,
+    ).is_none()
+
+    // User switched from another Chrome window (wid 20) to TikTok window (wid 43468) -> ZERO false positive!
+    assert bgcua.executor.classify_tab_foreground_leak(
+        200i32, 20u32, 200i32, 43468u32, 200i32, 43468u32, true,
+        true, "861967991", "861967111", 0u32,
+    ).is_none()
+
+    // User was already in Chrome wid 43468 watching TikTok -> ZERO false positive!
+    assert bgcua.executor.classify_tab_foreground_leak(
+        200i32, 43468u32, 200i32, 43468u32, 200i32, 43468u32, false,
+        true, "861967991", "861967111", 0u32,
+    ).is_none()
+
+    // Harmless background popup window that did NOT steal foreground -> no leak
+    assert bgcua.executor.classify_tab_foreground_leak(
+        100i32, 10u32, 100i32, 10u32, 200i32, 43468u32, false,
+        true, "861967991", "861967111", 77777u32,
+    ).is_none()
+
+    // GENUINE LEAK 1: background tab stole active-tab status inside wid 43468!
+    let leak_tab = bgcua.executor.classify_tab_foreground_leak(
+        200i32, 43468u32, 200i32, 43468u32, 200i32, 43468u32, false,
+        true, "861967991", "861967991", 0u32,
+    )
+    assert leak_tab is .Some(k) && k == "background_tab_activated"
+
+    // GENUINE LEAK 2: background tab spawned a popup window that stole foreground!
+    let leak_popup = bgcua.executor.classify_tab_foreground_leak(
+        100i32, 10u32, 200i32, 77777u32, 200i32, 77777u32, true,
+        true, "861967991", "861967111", 77777u32,
+    )
+    assert leak_popup is .Some(k) && k == "background_tab_popup_foregrounded"
+
+    // Active-tab target still enforces strict foreground leak rules
+    let active_leak = bgcua.executor.classify_tab_foreground_leak(
+        100i32, 10u32, 200i32, 43468u32, 200i32, 43468u32, true,
+        false, "861967111", "861967111", 0u32,
+    )
+    assert active_leak is .Some(k) && k == "app_foregrounded"
+
+    // 3. ActionOutcome serializes hasShadowDom and shadowRootCount hints when present
+    let shadow_out = bgcua.types.ActionOutcome {
+        op: "text",
+        ok: true,
+        elapsed_ms: 8.2,
+        method: .Some("tab_js"),
+        message: .None,
+        node_json: .None,
+        tree_json: .None,
+        capture_json: .None,
+        window: .None,
+        tab_id: .Some("861967991"),
+        text: .Some("Chase Investments"),
+        truncated: .Some(false),
+        has_shadow_dom: .Some(true),
+        shadow_root_count: .Some(3i64),
+        foreground_leak: .None,
+        error_code: .None,
+        leak_json: .None,
+    }
+    let s_json = bgcua.types.encode_outcome_json(shadow_out)
+    let s_parsed = std.json.Value.parse(s_json)?
+    assert (bgcua.types.jbool(s_parsed, "hasShadowDom") ?? false) == true
+    assert (bgcua.types.ji64(s_parsed, "shadowRootCount") ?? 0i64) == 3i64
+    assert (bgcua.types.jstr(s_parsed, "tabId") ?? "") == "861967991"
+
+    // 4. MCP schemas allow wid-optional tabId-first targeting for navigate and close
+    let schema = bgcua.mcp.compact_tools_schema()
+    let sv = std.json.Value.parse(schema)?
+    assert sv.is_array()
+    let nav_has_wid_req = false
+    let close_has_wid_req = false
+    let i: u64 = 0u64
+    while i < sv.len() {
+        if sv.at_view(i) is .Some(tv) {
+            let tname = bgcua.types.jstr(tv, "name") ?? ""
+            if tname == "bgcua_navigate" || tname == "bgcua_close" {
+                if tv.get_view("inputSchema") is .Some(isv) {
+                    let reqs = bgcua.types.jstr_vec(isv, "required")
+                    for r in reqs {
+                        if r == "wid" {
+                            if tname == "bgcua_navigate" { nav_has_wid_req = true }
+                            if tname == "bgcua_close" { close_has_wid_req = true }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    assert !nav_has_wid_req
+    assert !close_has_wid_req
 }

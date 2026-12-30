@@ -3120,6 +3120,198 @@ static NSString *bg_resolve_as_win_id_for_cg_wid(const BgBrowserSpec *spec, pid_
     return nil;
 }
 
+// Directly locate the AppleScript window containing tabId using ONLY tab IDs
+// (zero dependence on active-tab titles, emojis, newlines, or CGWindow bounds).
+static NSDictionary *bg_find_tab_window_meta(const BgBrowserSpec *spec, pid_t pid, NSString *tabId) {
+    if (!spec || !spec->is_chromium || pid <= 0 || tabId.length == 0) return nil;
+    NSString *appName = [NSString stringWithUTF8String:spec->name];
+    NSString *script = [NSString stringWithFormat:
+        @"tell application \"%@\"\n"
+        @"  repeat with w in windows\n"
+        @"    try\n"
+        @"      set tIds to id of every tab of w\n"
+        @"      repeat with tid in tIds\n"
+        @"        if ((contents of tid) as text) is \"%@\" then\n"
+        @"          set wId to (id of w as text)\n"
+        @"          set aId to \"\"\n"
+        @"          try\n"
+        @"            set aId to (id of active tab of w as text)\n"
+        @"          end try\n"
+        @"          set bStr to \"0,0,0,0\"\n"
+        @"          try\n"
+        @"            set b to bounds of w\n"
+        @"            set bStr to ((item 1 of b as text) & \",\" & (item 2 of b as text) & \",\" & ((item 3 of b) - (item 1 of b) as text) & \",\" & ((item 4 of b) - (item 2 of b) as text))\n"
+        @"          end try\n"
+        @"          return wId & (ASCII character 9) & aId & (ASCII character 9) & bStr\n"
+        @"        end if\n"
+        @"      end repeat\n"
+        @"    end try\n"
+        @"  end repeat\n"
+        @"  return \"\"\n"
+        @"end tell",
+        bg_as_escape(appName), bg_as_escape(tabId)];
+    NSString *err = nil;
+    NSAppleEventDescriptor *desc = bg_run_applescript_for_pid(script, pid, &err);
+    if (err || !desc) return nil;
+    NSString *raw = [desc.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (raw.length == 0) return nil;
+    NSArray<NSString *> *cols = [raw componentsSeparatedByString:@"\t"];
+    if (cols.count < 3) return nil;
+    NSArray<NSString *> *bParts = [cols[2] componentsSeparatedByString:@","];
+    double bx = bParts.count >= 4 ? [bParts[0] doubleValue] : 0.0;
+    double by = bParts.count >= 4 ? [bParts[1] doubleValue] : 0.0;
+    double bw = bParts.count >= 4 ? [bParts[2] doubleValue] : 0.0;
+    double bh = bParts.count >= 4 ? [bParts[3] doubleValue] : 0.0;
+    return @{
+        @"windowId": cols[0],
+        @"activeTabId": cols[1],
+        @"bx": @(bx),
+        @"by": @(by),
+        @"bw": @(bw),
+        @"bh": @(bh),
+    };
+}
+
+static NSString *bg_resolve_as_win_id_for_tab_id(const BgBrowserSpec *spec, pid_t pid, NSString *tabId) {
+    NSDictionary *meta = bg_find_tab_window_meta(spec, pid, tabId);
+    return meta ? meta[@"windowId"] : nil;
+}
+
+// Fast read-only query of a browser window's active tab ID (0ms focus steal, immune to title changes).
+static NSString *bg_active_tab_id_for_window(const BgBrowserSpec *spec, pid_t pid, NSString *asWinId) {
+    if (!spec || pid <= 0 || asWinId.length == 0) return nil;
+    NSString *appName = [NSString stringWithUTF8String:spec->name];
+    NSString *script = spec->is_chromium
+        ? [NSString stringWithFormat:@"tell application \"%@\" to return (id of active tab of window id %@ as text)", bg_as_escape(appName), asWinId]
+        : [NSString stringWithFormat:@"tell application \"%@\" to return (index of current tab of window id %@ as text)", bg_as_escape(appName), asWinId];
+    NSString *err = nil;
+    NSAppleEventDescriptor *desc = bg_run_applescript_for_pid(script, pid, &err);
+    if (err || !desc) return nil;
+    NSString *val = [desc.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return val.length > 0 ? val : nil;
+}
+
+static uint32_t bg_find_spawned_wid(NSSet<NSNumber *> *beforeWids, pid_t pid) {
+    if (!beforeWids || pid <= 0) return 0;
+    NSSet<NSNumber *> *afterWids = bg_wids_for_pid(pid);
+    for (NSNumber *wn in afterWids) {
+        if (![beforeWids containsObject:wn]) {
+            return wn.unsignedIntValue;
+        }
+    }
+    return 0;
+}
+
+uint64_t bgcua_sys_tab_active_id(
+    uint32_t wid, int32_t pid,
+    const uint8_t *bundle_ptr, size_t bundle_len,
+    const uint8_t *title_ptr, size_t title_len,
+    const uint8_t *as_win_ptr, size_t as_win_len
+) {
+    @autoreleasepool {
+        NSString *bundleId = nsstr_from_slice(bundle_ptr, bundle_len);
+        NSString *title = nsstr_from_slice(title_ptr, title_len);
+        NSString *asWinId = nsstr_from_slice(as_win_ptr, as_win_len);
+        const BgBrowserSpec *spec = bg_spec_for_bundle(bundleId);
+        if (!spec || pid <= 0) return buf_store_bytes((const uint8_t *)"", 0);
+        if (asWinId.length == 0 && wid > 0) {
+            asWinId = bg_resolve_as_win_id_for_cg_wid(spec, pid, wid, title) ?: @"";
+        }
+        NSString *activeId = bg_active_tab_id_for_window(spec, pid, asWinId) ?: @"";
+        const char *utf8 = [activeId UTF8String] ?: "";
+        return buf_store_bytes((const uint8_t *)utf8, strlen(utf8));
+    }
+}
+
+uint64_t bgcua_sys_resolve_tab_window(
+    const uint8_t *tab_id_ptr, size_t tab_id_len,
+    const uint8_t *browser_ptr, size_t browser_len,
+    const uint8_t *profile_ptr, size_t profile_len,
+    uint32_t hint_wid
+) {
+    @autoreleasepool {
+        NSString *tabId = nsstr_from_slice(tab_id_ptr, tab_id_len);
+        NSString *bFilt = [nsstr_from_slice(browser_ptr, browser_len) lowercaseString];
+        NSString *pFilt = [nsstr_from_slice(profile_ptr, profile_len) lowercaseString];
+        if (tabId.length == 0) {
+            return buf_store_json(@{ @"found": @NO });
+        }
+
+        NSMutableDictionary<NSNumber *, NSArray<NSString *> *> *appMeta = [NSMutableDictionary dictionary];
+        for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+            appMeta[@(app.processIdentifier)] = @[app.localizedName ?: @"", app.bundleIdentifier ?: @""];
+        }
+        NSDictionary<NSNumber *, NSString *> *widProfiles = bg_chromium_wid_profiles(appMeta);
+
+        for (size_t i = 0; i < g_browser_count; i++) {
+            const BgBrowserSpec *spec = &g_browsers[i];
+            if (!spec->is_chromium) continue;
+            NSString *bName = [NSString stringWithUTF8String:spec->name];
+            NSString *bId = [NSString stringWithUTF8String:spec->bundle_id];
+            if (bFilt.length > 0 && ![[bName lowercaseString] containsString:bFilt] && ![[bId lowercaseString] containsString:bFilt]) {
+                continue;
+            }
+            NSArray<NSRunningApplication *> *runningApps = [NSRunningApplication runningApplicationsWithBundleIdentifier:bId];
+            for (NSRunningApplication *running in runningApps) {
+                pid_t pid = running.processIdentifier;
+                NSDictionary *meta = bg_find_tab_window_meta(spec, pid, tabId);
+                if (!meta) continue;
+                NSString *asWinId = meta[@"windowId"];
+                NSString *activeTabId = meta[@"activeTabId"] ?: @"";
+                double bx = [meta[@"bx"] doubleValue];
+                double by = [meta[@"by"] doubleValue];
+                double bw = [meta[@"bw"] doubleValue];
+                double bh = [meta[@"bh"] doubleValue];
+
+                NSArray<NSDictionary *> *cgWins = bg_cg_windows_for_pid(pid);
+                uint32_t cgWid = bg_match_cg_wid(cgWins, bx, by, bw, bh, @"");
+                if (cgWid == 0 && hint_wid > 0) {
+                    for (NSDictionary *cw in cgWins) {
+                        if ([cw[@"wid"] unsignedIntValue] == hint_wid) {
+                            cgWid = hint_wid;
+                            break;
+                        }
+                    }
+                }
+                NSDictionary *matchedCg = nil;
+                if (cgWid > 0) {
+                    for (NSDictionary *cw in cgWins) {
+                        if ([cw[@"wid"] unsignedIntValue] == cgWid) {
+                            matchedCg = cw;
+                            break;
+                        }
+                    }
+                }
+                NSString *prof = (cgWid > 0 && widProfiles[@(cgWid)]) ? widProfiles[@(cgWid)] : @"";
+                if (pFilt.length > 0 && prof.length > 0 && ![[prof lowercaseString] containsString:pFilt]) {
+                    continue;
+                }
+                BOOL isActive = (activeTabId.length > 0 && [activeTabId isEqualToString:tabId]);
+                return buf_store_json(@{
+                    @"found": @YES,
+                    @"wid": @(cgWid),
+                    @"pid": @(pid),
+                    @"app": bName,
+                    @"bundleId": bId,
+                    @"profile": prof,
+                    @"title": matchedCg ? (matchedCg[@"title"] ?: @"") : @"",
+                    @"windowId": asWinId,
+                    @"tabId": tabId,
+                    @"activeTabId": activeTabId,
+                    @"active": @(isActive),
+                    @"x": matchedCg ? (matchedCg[@"x"] ?: @(bx)) : @(bx),
+                    @"y": matchedCg ? (matchedCg[@"y"] ?: @(by)) : @(by),
+                    @"w": matchedCg ? (matchedCg[@"w"] ?: @(bw)) : @(bw),
+                    @"h": matchedCg ? (matchedCg[@"h"] ?: @(bh)) : @(bh),
+                    @"onScreen": matchedCg ? (matchedCg[@"onScreen"] ?: @NO) : @NO,
+                    @"layer": @0,
+                });
+            }
+        }
+        return buf_store_json(@{ @"found": @NO });
+    }
+}
+
 static BOOL bg_is_browser_pid(int32_t pid, NSString **outBundleId) {
     if (pid <= 0) return NO;
     NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
@@ -3864,18 +4056,31 @@ uint64_t bgcua_sys_browser_navigate(
         NSString *url = nsstr_from_slice(url_ptr, url_len);
 
         const BgBrowserSpec *spec = bg_spec_for_bundle(bundleId);
+        if (spec && tabId.length > 0 && asWinId.length == 0 && pid > 0) {
+            asWinId = bg_resolve_as_win_id_for_tab_id(spec, pid, tabId) ?: @"";
+        }
         if (spec && asWinId.length == 0 && wid > 0 && pid > 0) {
             asWinId = bg_resolve_as_win_id_for_cg_wid(spec, pid, wid, title) ?: @"";
         }
 
+        NSString *beforeActiveTabId = nil;
+        BOOL targetIsNonActiveTab = NO;
+        if (spec && tabId.length > 0 && asWinId.length > 0 && pid > 0) {
+            beforeActiveTabId = bg_active_tab_id_for_window(spec, pid, asWinId);
+            if (beforeActiveTabId.length > 0 && ![beforeActiveTabId isEqualToString:tabId]) {
+                targetIsNonActiveTab = YES;
+            }
+        }
+        NSSet<NSNumber *> *beforeWids = (targetIsNonActiveTab && pid > 0) ? bg_wids_for_pid(pid) : nil;
+
         BgFocusSnap prev = bg_focus_snapshot();
         NSString *prevAsWinId = nil;
-        if (spec && pid > 0 && prev.valid && prev.pid == pid && prev.wid > 0 && prev.wid != wid) {
+        if (!targetIsNonActiveTab && spec && pid > 0 && prev.valid && prev.pid == pid && prev.wid > 0 && prev.wid != wid) {
             prevAsWinId = bg_resolve_as_win_id_for_cg_wid(spec, pid, prev.wid, @"");
         }
         NSString *appName = spec ? [NSString stringWithUTF8String:spec->name] : @"";
         BgFocusGuard guard;
-        int guarding = (prev.valid && pid > 0 && prev.wid != wid);
+        int guarding = (prev.valid && pid > 0 && prev.wid != wid && !targetIsNonActiveTab);
         if (guarding) {
             bg_focus_guard_start(&guard, prev, pid, bundleId, nil, wid);
         }
@@ -3910,11 +4115,17 @@ uint64_t bgcua_sys_browser_navigate(
                         bg_finalize_guarded_browser_op(prev, pid, appName, wid, asWinId, prevAsWinId, &guard);
                         bg_focus_guard_stop(&guard);
                     }
-                    return buf_store_json(@{
+                    NSMutableDictionary *outDict = [@{
                         @"ok": @YES,
                         @"loaded": @(loaded),
                         @"method": @"apple_events_internal_url",
-                    });
+                        @"nonActiveTab": @(targetIsNonActiveTab),
+                    } mutableCopy];
+                    if (targetIsNonActiveTab) {
+                        outDict[@"afterActiveTabId"] = bg_active_tab_id_for_window(spec, pid, asWinId) ?: @"";
+                        outDict[@"spawnedWid"] = @(bg_find_spawned_wid(beforeWids, pid));
+                    }
+                    return buf_store_json(outDict);
                 }
             }
             NSString *js = [NSString stringWithFormat:@"window.location.assign(%@); 'ok'", bg_js_literal(url)];
@@ -3925,11 +4136,17 @@ uint64_t bgcua_sys_browser_navigate(
                     bg_finalize_guarded_browser_op(prev, pid, appName, wid, asWinId, prevAsWinId, &guard);
                     bg_focus_guard_stop(&guard);
                 }
-                return buf_store_json(@{
+                NSMutableDictionary *outDict = [@{
                     @"ok": @YES,
                     @"loaded": @(loaded),
                     @"method": @"apple_events_js",
-                });
+                    @"nonActiveTab": @(targetIsNonActiveTab),
+                } mutableCopy];
+                if (targetIsNonActiveTab) {
+                    outDict[@"afterActiveTabId"] = bg_active_tab_id_for_window(spec, pid, asWinId) ?: @"";
+                    outDict[@"spawnedWid"] = @(bg_find_spawned_wid(beforeWids, pid));
+                }
+                return buf_store_json(outDict);
             }
 
             // Tier 2 (PID-targeted exact URL via Apple Events — works on ALL profiles even with JS-AE OFF,
@@ -3947,22 +4164,33 @@ uint64_t bgcua_sys_browser_navigate(
             NSString *setErr = nil;
             (void)bg_run_applescript_for_pid(setSrc, pid, &setErr);
             if (!setErr) {
-                NSString *pushBack = [NSString stringWithFormat:
-                    @"tell application \"%@\" to try\n  set n to count of windows\n  if n > 1 then set index of window id %@ to n\nend try",
-                    bg_as_escape(appName), asWinId];
-                (void)bg_run_applescript_for_pid(pushBack, pid, nil);
+                if (!targetIsNonActiveTab) {
+                    NSString *pushBack = [NSString stringWithFormat:
+                        @"tell application \"%@\" to try\n  set n to count of windows\n  if n > 1 then set index of window id %@ to n\nend try",
+                        bg_as_escape(appName), asWinId];
+                    (void)bg_run_applescript_for_pid(pushBack, pid, nil);
+                }
                 BOOL loaded = bg_wait_for_load(spec, pid, wid, asWinId, tabId, timeout_ms);
                 if (guarding) {
                     bg_finalize_guarded_browser_op(prev, pid, appName, wid, asWinId, prevAsWinId, &guard);
                     bg_focus_guard_stop(&guard);
                 }
-                return buf_store_json(@{
+                NSMutableDictionary *outDict = [@{
                     @"ok": @YES,
                     @"loaded": @(loaded),
                     @"method": @"apple_events_url",
-                });
+                    @"nonActiveTab": @(targetIsNonActiveTab),
+                } mutableCopy];
+                if (targetIsNonActiveTab) {
+                    outDict[@"afterActiveTabId"] = bg_active_tab_id_for_window(spec, pid, asWinId) ?: @"";
+                    outDict[@"spawnedWid"] = @(bg_find_spawned_wid(beforeWids, pid));
+                }
+                return buf_store_json(outDict);
             }
             // If explicitly targeting a non-active tab and Apple Events failed, do NOT steal the user's active tab!
+            if (targetIsNonActiveTab) {
+                return buf_store_json(@{ @"ok": @NO, @"error": setErr ?: @"Failed to navigate non-active tab" });
+            }
             if (tabId.length > 0) {
                 NSArray<NSDictionary *> *tabs = bg_as_list_browser_tabs(spec, pid, @{});
                 for (NSDictionary *t in tabs) {
@@ -4079,14 +4307,26 @@ uint64_t bgcua_sys_browser_close(
         NSString *tabId = nsstr_from_slice(tab_id_ptr, tab_id_len);
         const BgBrowserSpec *spec = bg_spec_for_bundle(bundleId);
 
+        if (spec && tabId.length > 0 && asWinId.length == 0 && pid > 0) {
+            asWinId = bg_resolve_as_win_id_for_tab_id(spec, pid, tabId) ?: @"";
+        }
         if (spec && asWinId.length == 0 && wid > 0 && pid > 0) {
             asWinId = bg_resolve_as_win_id_for_cg_wid(spec, pid, wid, title) ?: @"";
         }
 
+        BOOL targetIsNonActiveTab = NO;
+        if (spec && tabId.length > 0 && asWinId.length > 0 && pid > 0) {
+            NSString *beforeActiveTabId = bg_active_tab_id_for_window(spec, pid, asWinId);
+            if (beforeActiveTabId.length > 0 && ![beforeActiveTabId isEqualToString:tabId]) {
+                targetIsNonActiveTab = YES;
+            }
+        }
+
         // Snapshot and guard foreground focus BEFORE closing — macOS/Chrome promotes its next window when a window closes!
+        // Closing a non-active background tab does not raise its window or switch the active tab.
         BgFocusSnap prev = bg_focus_snapshot();
         BgFocusGuard guard;
-        int guarding = (prev.valid && pid > 0 && prev.wid != wid);
+        int guarding = (prev.valid && pid > 0 && prev.wid != wid && !targetIsNonActiveTab);
         if (guarding) {
             bg_focus_guard_start(&guard, prev, pid, bundleId, nil, 0);
         }
@@ -4148,16 +4388,76 @@ uint64_t bgcua_sys_tab_read_text(
         NSString *tabId = nsstr_from_slice(tab_id_ptr, tab_id_len);
         const BgBrowserSpec *spec = bg_spec_for_bundle(bundleId);
         if (!spec) return buf_store_json(@{ @"ok": @NO, @"error": @"Not a scriptable browser" });
+        if (tabId.length > 0 && asWinId.length == 0 && pid > 0) {
+            asWinId = bg_resolve_as_win_id_for_tab_id(spec, pid, tabId) ?: @"";
+        }
         if (asWinId.length == 0 && wid > 0 && pid > 0) {
             asWinId = bg_resolve_as_win_id_for_cg_wid(spec, pid, wid, title) ?: @"";
         }
         if (max_chars < 1) max_chars = 20000;
         NSString *js = [NSString stringWithFormat:
             @"(() => {"
-            @"  const raw = (document.body ? document.body.innerText : '') || '';"
+            @"  const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','LINK','TITLE']);"
+            @"  const BLOCK = new Set(['ADDRESS','ARTICLE','ASIDE','BLOCKQUOTE','DD','DETAILS','DIALOG','DIV','DL','DT','FIELDSET','FIGCAPTION','FIGURE','FOOTER','FORM','H1','H2','H3','H4','H5','H6','HEADER','HGROUP','HR','LI','MAIN','NAV','OL','P','PRE','SECTION','TABLE','TBODY','TFOOT','THEAD','TR','UL']);"
+            @"  const isHidden = (el) => {"
+            @"    if (el.hidden === true) return true;"
+            @"    if (typeof getComputedStyle === 'function') {"
+            @"      const cs = getComputedStyle(el);"
+            @"      if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse')) return true;"
+            @"    }"
+            @"    return false;"
+            @"  };"
+            @"  let shadowRootCount = 0;"
+            @"  const chunks = [];"
+            @"  const nl = () => { if (chunks.length > 0 && chunks[chunks.length - 1] !== '\\n') chunks.push('\\n'); };"
+            @"  const walk = (node, inPre) => {"
+            @"    if (!node) return;"
+            @"    if (node.nodeType === 3) {"
+            @"      const raw = node.nodeValue || '';"
+            @"      if (!raw) return;"
+            @"      if (inPre) { chunks.push(raw); return; }"
+            @"      const norm = raw.replace(/\\s+/g, ' ');"
+            @"      if (norm.trim()) chunks.push(norm);"
+            @"      else if (chunks.length > 0 && chunks[chunks.length - 1] !== '\\n' && !/\\s$/.test(chunks[chunks.length - 1])) chunks.push(' ');"
+            @"      return;"
+            @"    }"
+            @"    if (node.nodeType !== 1) return;"
+            @"    const tag = (node.tagName || '').toUpperCase();"
+            @"    if (SKIP.has(tag) || isHidden(node)) return;"
+            @"    if (tag === 'BR') { nl(); return; }"
+            @"    if (tag === 'SLOT' && typeof node.assignedNodes === 'function') {"
+            @"      const assigned = node.assignedNodes({flatten: true});"
+            @"      const list = (assigned && assigned.length > 0) ? assigned : (node.childNodes || []);"
+            @"      for (let i = 0; i < list.length; i++) walk(list[i], inPre);"
+            @"      return;"
+            @"    }"
+            @"    const isBlk = BLOCK.has(tag);"
+            @"    const isCell = (tag === 'TD' || tag === 'TH');"
+            @"    if (isBlk) nl();"
+            @"    if (node.shadowRoot) {"
+            @"      shadowRootCount++;"
+            @"      const sc = node.shadowRoot.childNodes || [];"
+            @"      for (let i = 0; i < sc.length; i++) walk(sc[i], inPre || tag === 'PRE');"
+            @"    } else {"
+            @"      const ch = node.childNodes || [];"
+            @"      for (let i = 0; i < ch.length; i++) walk(ch[i], inPre || tag === 'PRE');"
+            @"    }"
+            @"    if (isCell) chunks.push('\\t');"
+            @"    else if (isBlk) nl();"
+            @"  };"
+            @"  const root = document.body || document.documentElement;"
+            @"  let raw = '';"
+            @"  if (root) {"
+            @"    walk(root, false);"
+            @"    if (shadowRootCount === 0) {"
+            @"      raw = (document.body ? document.body.innerText : '') || '';"
+            @"    } else {"
+            @"      raw = chunks.join('').split('\\n').map(l => l.replace(/[ \\f\\r\\v]+/g, ' ').replace(/\\t+/g, '\\t').trim()).filter(Boolean).join('\\n');"
+            @"    }"
+            @"  }"
             @"  const maxC = %d;"
             @"  const trunc = raw.length > maxC;"
-            @"  return JSON.stringify({ok: true, text: trunc ? raw.slice(0, maxC) : raw, truncated: trunc, title: document.title || '', url: location.href});"
+            @"  return JSON.stringify({ok: true, text: trunc ? raw.slice(0, maxC) : raw, truncated: trunc, hasShadowDom: shadowRootCount > 0, shadowRootCount, title: document.title || '', url: location.href});"
             @"})()", max_chars];
         NSDictionary *res = bg_exec_tab_js(spec, pid, asWinId, tabId, js);
         if (![res[@"ok"] boolValue]) {
@@ -4199,6 +4499,9 @@ uint64_t bgcua_sys_tab_act(
         NSString *tabId = nsstr_from_slice(tab_id_ptr, tab_id_len);
         const BgBrowserSpec *spec = bg_spec_for_bundle(bundleId);
         if (!spec) return buf_store_json(@{ @"ok": @NO, @"error": @"Not a scriptable browser" });
+        if (tabId.length > 0 && asWinId.length == 0 && pid > 0) {
+            asWinId = bg_resolve_as_win_id_for_tab_id(spec, pid, tabId) ?: @"";
+        }
         if (asWinId.length == 0 && wid > 0 && pid > 0) {
             asWinId = bg_resolve_as_win_id_for_cg_wid(spec, pid, wid, title) ?: @"";
         }
@@ -4273,25 +4576,52 @@ uint64_t bgcua_sys_tab_act(
             [op isEqualToString:@"select"] ||
             [op isEqualToString:@"click_at"] ||
             [op isEqualToString:@"key"];
+        BOOL targetIsNonActiveTab = NO;
+        if (tabId.length > 0 && asWinId.length > 0 && pid > 0) {
+            NSString *beforeActiveTabId = bg_active_tab_id_for_window(spec, pid, asWinId);
+            if (beforeActiveTabId.length > 0 && ![beforeActiveTabId isEqualToString:tabId]) {
+                targetIsNonActiveTab = YES;
+            }
+        }
         BgAxGuardScope scope;
         memset(&scope, 0, sizeof(scope));
-        if (isMutatingTabOp) {
+        NSSet<NSNumber *> *beforeWids = nil;
+        if (isMutatingTabOp && !targetIsNonActiveTab) {
             bg_ax_guard_begin_target(&scope, pid, wid);
+        } else if (isMutatingTabOp && targetIsNonActiveTab) {
+            // Non-active background tab coexistence: never fight the user inside the same browser window.
+            // Track existing window IDs so we still catch genuine popup windows spawned by the tab.
+            beforeWids = bg_wids_for_pid(pid);
         }
         NSDictionary *res = bg_exec_tab_js(spec, pid, asWinId, tabId, js);
-        if (isMutatingTabOp) {
+        NSString *afterActiveTabId = nil;
+        uint32_t spawnedWid = 0;
+        if (isMutatingTabOp && !targetIsNonActiveTab) {
             if ([res[@"ok"] boolValue]) {
                 bg_ax_guard_end_adaptive(&scope, 200000, 500000, 150000);
             } else {
                 bg_ax_guard_end(&scope, 10000);
             }
+        } else if (isMutatingTabOp && targetIsNonActiveTab) {
+            afterActiveTabId = bg_active_tab_id_for_window(spec, pid, asWinId);
+            spawnedWid = bg_find_spawned_wid(beforeWids, pid);
         }
         if (![res[@"ok"] boolValue]) return buf_store_json(res);
         NSString *valStr = res[@"value"] ?: @"";
         NSData *d = [valStr dataUsingEncoding:NSUTF8StringEncoding];
         if (d) {
             id parsed = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-            if ([parsed isKindOfClass:[NSDictionary class]]) return buf_store_json(parsed);
+            if ([parsed isKindOfClass:[NSDictionary class]]) {
+                NSMutableDictionary *outDict = [parsed mutableCopy];
+                if (targetIsNonActiveTab) {
+                    outDict[@"nonActiveTab"] = @YES;
+                    if (isMutatingTabOp) {
+                        outDict[@"afterActiveTabId"] = afterActiveTabId ?: @"";
+                        outDict[@"spawnedWid"] = @(spawnedWid);
+                    }
+                }
+                return buf_store_json(outDict);
+            }
         }
     return buf_store_json(@{ @"ok": @NO, @"error": @"Invalid JSON returned from tab action" });
     }
