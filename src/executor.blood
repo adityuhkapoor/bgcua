@@ -301,6 +301,9 @@ priv fn run_single_tracked(
     }
 
     let allow_fg = req.allow_foreground ?? false
+    if allow_fg {
+        bgcua.macos.MacSys.fg_guard_cancel_trailing()
+    }
     let guard_leak = !allow_fg && !is_read_only_op(req.op)
     let before_front: Option<bgcua.types.FrontInfo> = if guard_leak {
         bgcua.macos.MacSys.fg_guard_reset()
