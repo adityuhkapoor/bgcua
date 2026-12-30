@@ -596,7 +596,15 @@ priv fn run_resolved(
 
         "capture" => {
             let now_ms = std.time.wall_ns() / 1000000i64
-            let out_path = req.out_path ?? "/tmp/bgcua-${win.wid}-$now_ms.png"
+            let tmp_dir = match std.sys.Env.var("TEMP") {
+                .Some(t) if !t.is_empty() => t,
+                _ => match std.sys.Env.var("TMP") {
+                    .Some(t) if !t.is_empty() => t,
+                    _ => "/tmp",
+                }
+            }
+            let sep = if tmp_dir.contains("\\") { "\\" } else { "/" }
+            let out_path = req.out_path ?? "${tmp_dir}${sep}bgcua-${win.wid}-$now_ms.png"
             let max_w = req.max_width ?? 1280i32
             let raw_opt = bgcua.macos.take_buf(bgcua.macos.MacSys.capture(win.wid, out_path, max_w))
             let .Some(raw) = raw_opt else {
@@ -617,12 +625,13 @@ priv fn run_resolved(
             let cap_w = bgcua.types.ji64(parsed, "width") ?? 0i64
             let cap_h = bgcua.types.ji64(parsed, "height") ?? 0i64
             let cap_el = bgcua.types.jf64(parsed, "elapsedMs") ?? 0.0
+            let cap_method = bgcua.types.jstr(parsed, "method") ?? "screencapturekit"
             let cap_json = "{\"path\":${std.json.encode(cap_path)},\"wid\":${win.wid},\"width\":$cap_w,\"height\":$cap_h,\"elapsedMs\":${std.json.encode(cap_el)}}"
             bgcua.types.ActionOutcome {
                 op: req.op.clone(),
                 ok: true,
                 elapsed_ms: elapsed_ms(timer),
-                method: .Some("screencapturekit"),
+                method: .Some(cap_method),
                 message: .None,
                 node_json: .None,
                 tree_json: .None,

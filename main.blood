@@ -35,6 +35,10 @@ priv fn run_cli(args: Vec<str>, mut state: bgcua.types.BridgeState) -> u8
         bgcua.mcp.run_stdio_server(mut state)
         return 0u8
     }
+    if cmd == "--s1-daemon" || cmd == "s1_daemon" {
+        let rc = bgcua.macos.MacSys.win_daemon_run()
+        return if rc == 0i32 { 0u8 } else { 1u8 }
+    }
 
     let json_str = if args.len() > 1u64 { args[1u64] } else { "{}" }
     if cmd == "win_plan" {

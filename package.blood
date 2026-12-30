@@ -20,5 +20,27 @@ Package {
                 "Foundation"
             ]
         }
+        windows: Link {
+            lib_dirs: [".build/lib"]
+            libs: [
+                "bgcua_windows",
+                "ole32",
+                "oleaut32",
+                "uiautomationcore",
+                "user32",
+                "gdi32",
+                "gdiplus",
+                "advapi32",
+                "shell32",
+                "shlwapi",
+                "ws2_32",
+                "winhttp",
+                "wtsapi32",
+                "crypt32",
+                "dwmapi",
+                "psapi",
+                "bcrypt"
+            ]
+        }
     }
 }

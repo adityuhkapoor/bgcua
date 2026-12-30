@@ -9,6 +9,7 @@ pub shareable extern service MacSys {
     // Misc helpers
     fn is_executable(path: [u8]) -> i32 = "bgcua_sys_is_executable";
     fn uuid8() -> u64 = "bgcua_sys_uuid8";
+    fn win_daemon_run() -> i32 = "bgcua_sys_win_daemon_run";
 
     // Window discovery & front process
     fn list_windows() -> u64 = "bgcua_sys_list_windows";

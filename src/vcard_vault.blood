@@ -1032,8 +1032,11 @@ pub fn VaultState.from_disk_json(raw: str, default_profile: str) -> VaultState f
 }
 
 pub fn default_vault_path(profile: str) -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? "/tmp"
     let safe = sanitize_profile_name(profile)
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(la) && !la.is_empty() {
+        return "${la}\\bgcua\\vault\\${safe}.json"
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
     "${home}/Library/Application Support/bgcua/vault/${safe}.json"
 }
 
@@ -1042,8 +1045,9 @@ priv fn parent_dir(path: str) -> Option<str> {
     let i = n
     while i > 0u64 {
         i = i - 1u64
-        if path.byte(i) == 47u8 { // '/'
-            if i == 0u64 { return .Some("/") }
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 { // '/' or '\'
+            if i == 0u64 { return if b == 47u8 { .Some("/") } else { .Some("\\") } }
             let buf = std.bytes.Bytes.with_capacity(i)
             let k: u64 = 0u64
             while k < i {

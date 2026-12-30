@@ -34,23 +34,29 @@ pub struct NavResult {
 }
 
 priv fn owned_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(la) && !la.is_empty() {
+        return "$la\\bgcua\\windows"
+    }
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     "$home/Library/Caches/bgcua/windows"
 }
 
 priv fn owned_tabs_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(la) && !la.is_empty() {
+        return "$la\\bgcua\\tabs"
+    }
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     "$home/Library/Caches/bgcua/tabs"
 }
 
 priv fn owned_file(wid: u32) -> str needs { std.sys.Env } {
     let dir = owned_dir()
-    "$dir/$wid.json"
+    if dir.contains("\\") { "$dir\\$wid.json" } else { "$dir/$wid.json" }
 }
 
 priv fn owned_tab_file(tab_id: str) -> str needs { std.sys.Env } {
     let dir = owned_tabs_dir()
-    "$dir/$tab_id.json"
+    if dir.contains("\\") { "$dir\\$tab_id.json" } else { "$dir/$tab_id.json" }
 }
 
 pub fn read_owned(win: bgcua.types.WindowInfo) -> Option<OwnedRecord> needs { std.sys.Env, std.sys.Fs } {
