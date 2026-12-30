@@ -60,6 +60,23 @@ typedef struct {
 } BgFocusGuard;
 
 static _Atomic int32_t g_last_fg_guard_interventions = 0;
+static pthread_mutex_t g_fg_before_wids_mu = PTHREAD_MUTEX_INITIALIZER;
+static int32_t g_fg_before_pid = 0;
+static uint32_t *g_fg_before_wids_arr = NULL;
+static size_t g_fg_before_wids_count = 0;
+
+static void bg_fg_store_before_wids(int32_t pid, const uint32_t *arr, size_t count);
+static void bg_fg_store_before_wids_set(int32_t pid, NSSet<NSNumber *> *wids);
+static int bg_is_preexisting_other_win(
+    int32_t curPid,
+    uint32_t curWid,
+    int32_t targetPid,
+    uint32_t targetWid,
+    const uint32_t *beforeWidsArr,
+    size_t beforeWidsCount,
+    int targetAbovePrev,
+    int hasNewRaisedWin
+);
 
 static BgFocusSnap bg_focus_snapshot(void);
 static void bg_focus_restore(BgFocusSnap snap, pid_t browserPid, NSString *browserName, NSString *prevAsWinId);
@@ -1303,7 +1320,19 @@ static void bg_ax_guard_end_adaptive(BgAxGuardScope *s, useconds_t min_settle_us
     }
 
     int32_t selfPid = (int32_t)getpid();
-    int userSwitchedAway = (cur.valid && cur.pid > 0 && cur.pid != s->prev.pid && cur.pid != s->targetPid && cur.pid != selfPid);
+    int userSwitchedToOtherApp = (cur.valid && cur.pid > 0 && cur.pid != s->prev.pid && cur.pid != s->targetPid && cur.pid != selfPid);
+    int targetRaisedForCoexist = avoidAbove || (s->targetWid > 0 && topB != 0 && topB == s->targetWid);
+    int userSwitchedToOtherWin = bg_is_preexisting_other_win(
+        cur.valid ? cur.pid : 0,
+        cur.valid ? cur.wid : 0,
+        s->targetPid,
+        s->targetWid,
+        s->guard.beforeWidsArr,
+        s->guard.beforeWidsCount,
+        targetRaisedForCoexist,
+        newRaisedWid != 0
+    );
+    int userSwitchedAway = userSwitchedToOtherApp || userSwitchedToOtherWin;
     int shouldDemote = !userSwitchedAway && s->isBrowser && (
         avoidAbove ||
         newRaisedWid != 0 ||
@@ -2648,6 +2677,57 @@ static int bg_wid_in_array(uint32_t wid, const uint32_t *arr, size_t n) {
     return 0;
 }
 
+static int bg_is_preexisting_other_win(
+    int32_t curPid,
+    uint32_t curWid,
+    int32_t targetPid,
+    uint32_t targetWid,
+    const uint32_t *beforeWidsArr,
+    size_t beforeWidsCount,
+    int targetAbovePrev,
+    int hasNewRaisedWin
+) {
+    if (targetPid <= 0 || curPid != targetPid) return 0;
+    if (curWid == 0 || targetWid == 0 || curWid == targetWid) return 0;
+    if (targetAbovePrev || hasNewRaisedWin) return 0;
+    if (!beforeWidsArr || beforeWidsCount == 0) return 0;
+    return bg_wid_in_array(curWid, beforeWidsArr, beforeWidsCount);
+}
+
+static void bg_fg_store_before_wids(int32_t pid, const uint32_t *arr, size_t count) {
+    pthread_mutex_lock(&g_fg_before_wids_mu);
+    if (g_fg_before_wids_arr) {
+        free(g_fg_before_wids_arr);
+        g_fg_before_wids_arr = NULL;
+    }
+    g_fg_before_wids_count = 0;
+    g_fg_before_pid = (pid > 0) ? pid : 0;
+    if (pid > 0 && arr && count > 0) {
+        g_fg_before_wids_arr = (uint32_t *)malloc(count * sizeof(uint32_t));
+        if (g_fg_before_wids_arr) {
+            memcpy(g_fg_before_wids_arr, arr, count * sizeof(uint32_t));
+            g_fg_before_wids_count = count;
+        }
+    }
+    pthread_mutex_unlock(&g_fg_before_wids_mu);
+}
+
+static void bg_fg_store_before_wids_set(int32_t pid, NSSet<NSNumber *> *wids) {
+    if (pid <= 0 || wids.count == 0) {
+        bg_fg_store_before_wids(pid, NULL, 0);
+        return;
+    }
+    size_t n = wids.count;
+    uint32_t *tmp = (uint32_t *)calloc(n, sizeof(uint32_t));
+    if (!tmp) return;
+    size_t idx = 0;
+    for (NSNumber *num in wids) {
+        tmp[idx++] = num.unsignedIntValue;
+    }
+    bg_fg_store_before_wids(pid, tmp, idx);
+    free(tmp);
+}
+
 static void bg_inspect_window_order(
     pid_t bPid, uint32_t prevWid, uint32_t avoidWid,
     uint32_t *outTopBrowserWid, int *outAvoidAbovePrev
@@ -2709,11 +2789,49 @@ static void *bg_focus_guard_thread(void *ctx) {
 
             if (g->prev.valid && g->prev.pid > 0) {
                 if (g->prev.pid != bPid) {
-                    // Cross-app guard: keep user's foreground app & window on top whenever browser tries to activate
+                    // Cross-app guard: keep user's foreground app & window on top whenever target app tries to activate,
+                    // EXCEPT when the user deliberately switches to a DIFFERENT pre-existing window of the same browser PID.
                     if (bPid > 0 && curPid == bPid) {
-                        otherAppTicks = 0;
-                        bg_focus_restore_fast(&g->prev, g->prevAx, 0);
-                        atomic_fetch_add_explicit(&g->interventions, 1, memory_order_relaxed);
+                        BgFocusSnap curSnap = bg_focus_snapshot();
+                        uint32_t curWid = (curSnap.valid && curSnap.pid == bPid) ? curSnap.wid : 0;
+                        uint32_t topB = 0;
+                        int avoidAbove = 0;
+                        int newWinRaised = 0;
+                        if (g->prev.wid > 0) {
+                            bg_inspect_window_order(bPid, g->prev.wid, avoid, &topB, &avoidAbove);
+                            if (topB != 0 && g->beforeWidsCount > 0 && !bg_wid_in_array(topB, g->beforeWidsArr, g->beforeWidsCount)) {
+                                int topAbove = 0;
+                                bg_inspect_window_order(bPid, g->prev.wid, topB, NULL, &topAbove);
+                                newWinRaised = topAbove;
+                            }
+                        }
+                        int targetRaised = avoidAbove || (avoid > 0 && topB == avoid);
+                        int userSwitchedToOtherWin = bg_is_preexisting_other_win(
+                            curSnap.valid ? curSnap.pid : 0,
+                            curWid,
+                            bPid,
+                            avoid,
+                            g->beforeWidsArr,
+                            g->beforeWidsCount,
+                            targetRaised,
+                            newWinRaised
+                        );
+                        if (userSwitchedToOtherWin) {
+                            // User deliberately clicked another pre-existing Chrome window; adopt it after 2 ticks and do NOT fight them.
+                            if (++otherAppTicks >= 2) {
+                                if (g->prevAx) { CFRelease(g->prevAx); g->prevAx = NULL; }
+                                g->prev = curSnap;
+                                if (curSnap.wid > 0) {
+                                    g->prevAx = ax_find_window(curSnap.wid, curSnap.pid, @"");
+                                    if (g->prevAx) AXUIElementSetMessagingTimeout(g->prevAx, 0.05f);
+                                }
+                                otherAppTicks = 0;
+                            }
+                        } else {
+                            otherAppTicks = 0;
+                            bg_focus_restore_fast(&g->prev, g->prevAx, 0);
+                            atomic_fetch_add_explicit(&g->interventions, 1, memory_order_relaxed);
+                        }
                     } else if (curPid > 0 && curPid != g->prev.pid && curPid != bPid && curPid != selfPid) {
                         // User deliberately switched to a third app; adopt it so we never fight human input
                         if (++otherAppTicks >= 6) {
@@ -2816,6 +2934,14 @@ static void bg_focus_guard_start(
                 g->beforeWidsArr[idx++] = n.unsignedIntValue;
             }
             g->beforeWidsCount = idx;
+            if (browserPid > 0) {
+                pthread_mutex_lock(&g_fg_before_wids_mu);
+                int needRecord = (g_fg_before_pid != (int32_t)browserPid || g_fg_before_wids_count == 0);
+                pthread_mutex_unlock(&g_fg_before_wids_mu);
+                if (needRecord) {
+                    bg_fg_store_before_wids((int32_t)browserPid, g->beforeWidsArr, g->beforeWidsCount);
+                }
+            }
         }
     }
     if (pthread_create(&g->thread, NULL, bg_focus_guard_thread, g) == 0) {
@@ -2859,6 +2985,18 @@ static void bg_focus_guard_stop(BgFocusGuard *g) {
 
 void bgcua_sys_fg_guard_reset(void) {
     atomic_store_explicit(&g_last_fg_guard_interventions, 0, memory_order_relaxed);
+    bg_fg_store_before_wids(0, NULL, 0);
+}
+
+void bgcua_sys_fg_snapshot_wids(int32_t pid) {
+    @autoreleasepool {
+        if (pid <= 0) {
+            bg_fg_store_before_wids(0, NULL, 0);
+            return;
+        }
+        NSSet<NSNumber *> *wids = bg_wids_for_pid((pid_t)pid);
+        bg_fg_store_before_wids_set(pid, wids);
+    }
 }
 
 int32_t bgcua_sys_fg_guard_interventions(void) {
@@ -2870,7 +3008,8 @@ int32_t bgcua_sys_fg_guard_interventions(void) {
 int32_t bgcua_sys_fg_check(
     int32_t before_pid, uint32_t before_wid,
     int32_t target_pid, uint32_t target_wid,
-    int32_t *out_after_pid, uint32_t *out_after_wid, int32_t *out_target_above
+    int32_t *out_after_pid, uint32_t *out_after_wid,
+    int32_t *out_target_above, int32_t *out_after_wid_is_new
 ) {
     @autoreleasepool {
         BgFocusSnap after = bg_focus_snapshot();
@@ -2881,13 +3020,29 @@ int32_t bgcua_sys_fg_check(
         if (target_pid > 0 && target_wid > 0 && before_wid > 0 && before_wid != target_wid) {
             bg_inspect_window_order(target_pid, before_wid, target_wid, &topTargetWid, &targetAbove);
         }
+        int afterWidIsNew = 0;
+        if (target_pid > 0 && afterPid == target_pid && afterWid > 0 && afterWid != target_wid) {
+            pthread_mutex_lock(&g_fg_before_wids_mu);
+            if (g_fg_before_pid == target_pid && g_fg_before_wids_count > 0 && g_fg_before_wids_arr) {
+                afterWidIsNew = bg_wid_in_array(afterWid, g_fg_before_wids_arr, g_fg_before_wids_count) ? 0 : 1;
+            } else {
+                // No pre-op window snapshot for target_pid; stay conservative and treat unknown wid as new.
+                afterWidIsNew = 1;
+            }
+            pthread_mutex_unlock(&g_fg_before_wids_mu);
+        }
         if (out_after_pid) *out_after_pid = afterPid;
         if (out_after_wid) *out_after_wid = afterWid;
         if (out_target_above) *out_target_above = targetAbove ? 1 : 0;
+        if (out_after_wid_is_new) *out_after_wid_is_new = afterWidIsNew ? 1 : 0;
 
         int32_t mask = 0;
         if (before_pid > 0 && target_pid > 0 && before_pid != target_pid && afterPid == target_pid) {
-            mask |= 1;
+            int unrelatedPreexisting = (afterWid > 0 && target_wid > 0 && afterWid != target_wid &&
+                !targetAbove && !afterWidIsNew);
+            if (!unrelatedPreexisting) {
+                mask |= 1;
+            }
         }
         if (before_pid > 0 && before_pid == target_pid && before_wid > 0 && target_wid > 0 && before_wid != target_wid) {
             if ((afterPid == target_pid && afterWid == target_wid) || topTargetWid == target_wid || targetAbove) {
@@ -3392,10 +3547,29 @@ static void bg_finalize_guarded_browser_op(
     }
     int sameApp = (prevFocus.pid == browserPid);
     int32_t selfPid = (int32_t)getpid();
-    int userSwitchedAway = (cur.valid && cur.pid > 0 && cur.pid != prevFocus.pid && cur.pid != browserPid && cur.pid != selfPid);
+    int newWinRaised = 0;
+    if (topB != 0 && guard && guard->beforeWidsCount > 0 && prevFocus.wid > 0 && topB != prevFocus.wid &&
+        !bg_wid_in_array(topB, guard->beforeWidsArr, guard->beforeWidsCount)) {
+        int topAbove = 0;
+        bg_inspect_window_order(browserPid, prevFocus.wid, topB, NULL, &topAbove);
+        newWinRaised = topAbove;
+    }
     int targetWinOnTop = (targetWid > 0 && topB != 0 && topB == targetWid);
+    int userSwitchedToOtherApp = (cur.valid && cur.pid > 0 && cur.pid != prevFocus.pid && cur.pid != browserPid && cur.pid != selfPid);
+    int userSwitchedToOtherWin = bg_is_preexisting_other_win(
+        cur.valid ? cur.pid : 0,
+        cur.valid ? cur.wid : 0,
+        browserPid,
+        targetWid,
+        guard ? guard->beforeWidsArr : NULL,
+        guard ? guard->beforeWidsCount : 0,
+        avoidAbove || targetWinOnTop,
+        newWinRaised
+    );
+    int userSwitchedAway = userSwitchedToOtherApp || userSwitchedToOtherWin;
     int leaked = !userSwitchedAway && ((!sameApp && cur.valid && cur.pid == browserPid) ||
         avoidAbove ||
+        newWinRaised ||
         (sameApp && targetWinOnTop));
     int needDemote = !userSwitchedAway && (leaked || guardHits > 0 || (prevFocus.wid == 0 && targetWinOnTop));
     if (needDemote) {
@@ -3499,7 +3673,8 @@ uint64_t bgcua_sys_browser_open(
                 return buf_store_json(@{ @"ok": @NO, @"error": @"No target browser window found for mode='tab'" });
             }
             BgFocusGuard guard;
-            bg_focus_guard_start(&guard, prevFocus, browserPid, bundleId, nil, (prevFocus.wid != target_wid) ? target_wid : 0);
+            NSSet<NSNumber *> *tabBeforeWids = bg_wids_for_pid(browserPid);
+            bg_focus_guard_start(&guard, prevFocus, browserPid, bundleId, tabBeforeWids, (prevFocus.wid != target_wid) ? target_wid : 0);
 
             NSString *err = nil;
             NSString *src = nil;
@@ -3877,7 +4052,8 @@ uint64_t bgcua_sys_browser_navigate(
         BgFocusGuard guard;
         int guarding = (prev.valid && pid > 0 && prev.wid != wid);
         if (guarding) {
-            bg_focus_guard_start(&guard, prev, pid, bundleId, nil, wid);
+            NSSet<NSNumber *> *navBeforeWids = bg_wids_for_pid((pid_t)pid);
+            bg_focus_guard_start(&guard, prev, pid, bundleId, navBeforeWids, wid);
         }
 
         // Tier 1 (0ms focus steal, works on active AND non-active tabs!):
@@ -4088,7 +4264,8 @@ uint64_t bgcua_sys_browser_close(
         BgFocusGuard guard;
         int guarding = (prev.valid && pid > 0 && prev.wid != wid);
         if (guarding) {
-            bg_focus_guard_start(&guard, prev, pid, bundleId, nil, 0);
+            NSSet<NSNumber *> *closeBeforeWids = bg_wids_for_pid((pid_t)pid);
+            bg_focus_guard_start(&guard, prev, pid, bundleId, closeBeforeWids, 0);
         }
 
         NSString *closedMethod = nil;

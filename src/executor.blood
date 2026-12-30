@@ -11,7 +11,8 @@ pub fn is_read_only_op(op: str) -> bool {
 
 // Pure deterministic classifier for foreground / window z-order leaks.
 // Returns .Some(kind) only when the target app or window actually stole focus or rose above the user's front window.
-// Zero false positives when the user deliberately switches to a third app or when targeting the already-front window.
+// Zero false positives when the user deliberately switches to a third app, switches to a different pre-existing window
+// of the same browser PID while target_wid stays behind, or when targeting the already-front window.
 pub fn classify_foreground_leak(
     before_pid: i32,
     before_wid: u32,
@@ -20,12 +21,21 @@ pub fn classify_foreground_leak(
     target_pid: i32,
     target_wid: u32,
     target_above_before: bool,
+    after_wid_is_new: bool,
 ) -> Option<str> {
     if before_pid <= 0i32 || target_pid <= 0i32 { return .None }
     if before_pid == target_pid && before_wid > 0u32 && before_wid == target_wid {
         return .None
     }
     if before_pid != target_pid && after_pid == target_pid {
+        let unrelated_preexisting_win = after_wid > 0u32
+            && target_wid > 0u32
+            && after_wid != target_wid
+            && !target_above_before
+            && !after_wid_is_new
+        if unrelated_preexisting_win {
+            return .None
+        }
         return .Some("app_foregrounded")
     }
     if before_pid == target_pid && before_wid > 0u32 && target_wid > 0u32 && before_wid != target_wid {
@@ -79,15 +89,17 @@ priv fn enforce_zero_foreground_checked(
     let after_pid: i32 = 0i32
     let after_wid: u32 = 0u32
     let target_above_i: i32 = 0i32
+    let after_wid_is_new_i: i32 = 0i32
     let mask = bgcua.macos.MacSys.fg_check(
         before.pid, before.wid, target_pid, target_wid,
-        mut after_pid, mut after_wid, mut target_above_i,
+        mut after_pid, mut after_wid, mut target_above_i, mut after_wid_is_new_i,
     )
     let target_above = target_above_i != 0i32
+    let after_wid_is_new = after_wid_is_new_i != 0i32
     let interventions = bgcua.macos.MacSys.fg_guard_interventions()
 
     let leak_kind: Option<str> = match classify_foreground_leak(
-        before.pid, before.wid, after_pid, after_wid, target_pid, target_wid, target_above,
+        before.pid, before.wid, after_pid, after_wid, target_pid, target_wid, target_above, after_wid_is_new,
     ) {
         .Some(k) => .Some(k),
         .None => if (mask & 2i32) != 0i32 { .Some("same_pid_window_raised") } else { .None },
@@ -100,7 +112,7 @@ priv fn enforce_zero_foreground_checked(
         .Some(m) => m.clone(),
         .None => "unknown",
     }
-    let leak_json = "{\"kind\":${std.json.encode(kind)},\"op\":${std.json.encode(op)},\"method\":${std.json.encode(method_str)},\"beforePid\":${before.pid},\"beforeWid\":${before.wid},\"afterPid\":$after_pid,\"afterWid\":$after_wid,\"targetPid\":$target_pid,\"targetWid\":$target_wid,\"targetAboveBefore\":$target_above,\"guardInterventions\":$interventions,\"restored\":$restored,\"action\":\"FILE_BGCUA_PR\"}"
+    let leak_json = "{\"kind\":${std.json.encode(kind)},\"op\":${std.json.encode(op)},\"method\":${std.json.encode(method_str)},\"beforePid\":${before.pid},\"beforeWid\":${before.wid},\"afterPid\":$after_pid,\"afterWid\":$after_wid,\"targetPid\":$target_pid,\"targetWid\":$target_wid,\"targetAboveBefore\":$target_above,\"afterWidIsNew\":$after_wid_is_new,\"guardInterventions\":$interventions,\"restored\":$restored,\"action\":\"FILE_BGCUA_PR\"}"
     let msg = "FOREGROUND_LEAK_DETECTED ($kind) during op=$op (method=$method_str, before=pid:${before.pid}/wid:${before.wid}, after=pid:$after_pid/wid:$after_wid, target=pid:$target_pid/wid:$target_wid, restored=$restored). Focus was restored, but this bgcua codepath leaked foreground; file a PR on bgcua to guard it."
 
     bgcua.types.ActionOutcome {
@@ -387,6 +399,9 @@ priv fn run_single_tracked(
         if bgcua.browser.blocked(win, eff_tab_id, allow_fg) is .Some(why) {
             return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), why), .None)
         }
+    }
+    if guard_leak {
+        bgcua.macos.MacSys.fg_snapshot_wids(win.pid)
     }
 
     let out = run_resolved(req, win, eff_tab_id, scope, timer)
