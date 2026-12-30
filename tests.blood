@@ -124,30 +124,58 @@ test "executor safety guards and read-only ops" {
 }
 
 test "deterministic foreground leak classifier and loud outcome encoding" {
-    // 1. Cross-app focus steal: user in PID 100 (wid 10), background op targets PID 200 (wid 20) -> PID 200 takes front
-    let cross = bgcua.executor.classify_foreground_leak(100i32, 10u32, 200i32, 20u32, 200i32, 20u32, true)
+    // 1. Cross-app focus steal: user in PID 100 (wid 10), background op targets PID 200 (wid 20) -> PID 200 wid 20 takes front
+    let cross = bgcua.executor.classify_foreground_leak(100i32, 10u32, 200i32, 20u32, 200i32, 20u32, true, false)
     assert cross is .Some(k) && k == "app_foregrounded"
 
+    // 1b. Cross-app focus steal via exact target_wid even when target_above_before is false
+    let cross_exact = bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 4845i32, 46739u32, 4845i32, 46739u32, false, false)
+    assert cross_exact is .Some(k) && k == "app_foregrounded"
+
+    // 1c. Genuine leak when a NEW popup window opens (after_wid not in beforeWids -> after_wid_is_new == true)
+    let popup_leak = bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 4845i32, 99999u32, 4845i32, 46739u32, false, true)
+    assert popup_leak is .Some(k) && k == "app_foregrounded"
+
+    // 1d. Genuine leak when after_wid == 0 or target_wid == 0 (cannot prove unrelated pre-existing window)
+    let unknown_after = bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 4845i32, 0u32, 4845i32, 46739u32, false, false)
+    assert unknown_after is .Some(k) && k == "app_foregrounded"
+    let unknown_target = bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 4845i32, 43468u32, 4845i32, 0u32, false, false)
+    assert unknown_target is .Some(k) && k == "app_foregrounded"
+
+    // 1e. ZERO false positive when user clicks a different pre-existing window of the same Chrome PID while target stays behind
+    assert bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 4845i32, 43468u32, 4845i32, 46739u32, false, false).is_none()
+
+    // 1f. Still a leak if user is on pre-existing Chrome window 43468 BUT target_wid 46739 rose above before_wid
+    let coexist_but_raised = bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 4845i32, 43468u32, 4845i32, 46739u32, true, false)
+    assert coexist_but_raised is .Some(k) && k == "app_foregrounded"
+
     // 2. Same-PID browser window jump: user in Chrome wid 10, bg op targets Chrome wid 20 -> wid 20 raised
-    let same_pid_front = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 20u32, 100i32, 20u32, false)
+    let same_pid_front = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 20u32, 100i32, 20u32, false, false)
     assert same_pid_front is .Some(k) && k == "same_pid_window_raised"
 
-    let same_pid_z = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 20u32, true)
+    let same_pid_z = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 20u32, true, false)
     assert same_pid_z is .Some(k) && k == "same_pid_window_raised"
 
+    // 2b. Same-PID user switch to a third pre-existing Chrome window without target rising: zero false positive
+    assert bgcua.executor.classify_foreground_leak(4845i32, 43468u32, 4845i32, 55555u32, 4845i32, 46739u32, false, false).is_none()
+
+    // 2c. Genuine same_pid_window_raised when target_wid rises above the user's Chrome window
+    let chrome_raised = bgcua.executor.classify_foreground_leak(4845i32, 43468u32, 4845i32, 43468u32, 4845i32, 46739u32, true, false)
+    assert chrome_raised is .Some(k) && k == "same_pid_window_raised"
+
     // 3. Cross-PID window raised above user's front window even if app didn't become frontmost
-    let raised = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, true)
+    let raised = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, true, false)
     assert raised is .Some(k) && k == "window_raised_above_front"
 
     // 4. Clean background op: user stayed in PID 100 wid 10 and target wid 20 stayed behind
-    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, false).is_none()
-    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 20u32, false).is_none()
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, false, false).is_none()
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 20u32, false, false).is_none()
 
     // 5. Deliberate user switch to a third app (PID 300) without target rising: zero false positive
-    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 300i32, 30u32, 200i32, 20u32, false).is_none()
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 300i32, 30u32, 200i32, 20u32, false, false).is_none()
 
     // 6. Targeting the window the user is already in: not a leak
-    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 10u32, false).is_none()
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 10u32, false, false).is_none()
 
     // 7. Loud outcome JSON serialization carries foregroundLeak, errorCode, and leak object
     let o = bgcua.types.ActionOutcome {
@@ -163,6 +191,8 @@ test "deterministic foreground leak classifier and loud outcome encoding" {
         tab_id: .None,
         text: .None,
         truncated: .None,
+        has_shadow_dom: .None,
+        shadow_root_count: .None,
         foreground_leak: .Some(true),
         error_code: .Some("FOREGROUND_LEAK_DETECTED"),
         leak_json: .Some("{\"kind\":\"same_pid_window_raised\",\"action\":\"FILE_BGCUA_PR\"}"),
@@ -175,8 +205,8 @@ test "deterministic foreground leak classifier and loud outcome encoding" {
     assert encoded.contains("\"action\":\"FILE_BGCUA_PR\"")
 }
 
-test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" {
-    provide { std.sys.Host, bgcua.macos.MacSys } {
+test "mcp json-rpc initialize, ping, tools/list (16 tools), and unknown method" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bgcua.macos.MacSys } {
         let state = bgcua.types.BridgeState.new()
         let init_resp = bgcua.mcp.handle_rpc_line(
             mut state,
@@ -198,6 +228,8 @@ test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" 
         let list_str = list ?? ""
         assert list_str.contains("bgcua_profiles")
         assert list_str.contains("bgcua_tabs")
+        assert list_str.contains("bgcua_parallel")
+        assert list_str.contains("bgcua_fanout")
         assert list_str.contains("bgcua_vcard_seal")
         assert list_str.contains("bgcua_vcard_fill")
         assert !list_str.contains("BrowserMCP")
@@ -209,9 +241,234 @@ test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" 
             },
             .None => 0u64,
         }
-        assert tools_len == 14u64
+        assert tools_len == 16u64
+        assert bgcua.cli_tool_name("parallel") is .Some(np) && np == "bgcua_parallel"
+        assert bgcua.cli_tool_name("fanout") is .Some(nf) && nf == "bgcua_fanout"
         assert bgcua.cli_tool_name("vcard_seal") is .Some(n1) && n1 == "bgcua_vcard_seal"
         assert bgcua.cli_tool_name("vcard_fill") is .Some(n2) && n2 == "bgcua_vcard_fill"
+    }
+}
+
+test "parallel task resource keying gives same-window different-tabId and open ops distinct lanes" {
+    let tasks_json = r#"{
+        "tasks": [
+            {"id": "ro1", "wid": 100, "op": "tree"},
+            {"id": "ro2", "wid": 100, "op": "text"},
+            {"id": "slp", "op": "sleep", "ms": 10},
+            {"id": "m_w10_ta_1", "wid": 10, "tabId": "tA", "op": "press", "text": "Go"},
+            {"id": "m_w10_tb",   "wid": 10, "tabId": "tB", "op": "press", "text": "Go"},
+            {"id": "m_w10_ta_2", "wid": 10, "tabId": "tA", "steps": [{"op": "fill", "value": "hi"}]},
+            {"id": "m_w10_tc",   "wid": 10, "tabId": "tC", "op": "navigate", "url": "https://example.com"},
+            {"id": "m_w20_act1", "wid": 20, "op": "press", "text": "OK"},
+            {"id": "m_w20_act2", "wid": 20, "op": "press", "text": "Save"},
+            {"id": "open_win1", "browser": "Chrome", "profile": "Default", "op": "open", "url": "https://example.com"},
+            {"id": "open_tab1", "wid": 10, "mode": "tab", "op": "open", "url": "https://example.org"},
+            {"id": "sel_p1", "app": "Chrome", "profile": "Default", "op": "press", "text": "OK"},
+            {"id": "sel_p2", "app": "Chrome", "profile": "Order", "op": "press", "text": "OK"}
+        ]
+    }"#
+    let v = std.json.Value.parse(tasks_json)?
+    let .Some(tasks) = bgcua.types.parse_parallel_tasks(v, true) else { assert false; return }
+    assert tasks.len() == 13u64
+
+    // Read-only, sleep, open(mode='window'), and open(mode='tab') are lock-free (empty key)
+    assert bgcua.executor.task_resource_key(tasks[0u64]) == ""
+    assert bgcua.executor.task_resource_key(tasks[1u64]) == ""
+    assert bgcua.executor.task_resource_key(tasks[2u64]) == ""
+    assert bgcua.executor.task_resource_key(tasks[9u64]) == ""
+    assert bgcua.executor.task_resource_key(tasks[10u64]) == ""
+
+    // Same window (wid=10) with DIFFERENT tabIds (tA, tB, tC) get DISTINCT parallel lanes!
+    assert bgcua.executor.task_resource_key(tasks[3u64]) == "wid:10:tab:tA"
+    assert bgcua.executor.task_resource_key(tasks[4u64]) == "wid:10:tab:tB"
+    assert bgcua.executor.task_resource_key(tasks[5u64]) == "wid:10:tab:tA"
+    assert bgcua.executor.task_resource_key(tasks[6u64]) == "wid:10:tab:tC"
+    assert bgcua.executor.task_resource_key(tasks[7u64]) == "wid:20:active"
+    assert bgcua.executor.task_resource_key(tasks[8u64]) == "wid:20:active"
+
+    // Different profiles get distinct selector keys
+    let sk1 = bgcua.executor.task_resource_key(tasks[11u64])
+    let sk2 = bgcua.executor.task_resource_key(tasks[12u64])
+    assert sk1 != sk2 && !sk1.is_empty() && !sk2.is_empty()
+
+    // Grouping 13 tasks produces 11 lanes: [3, 5] merged (wid:10:tab:tA) and [7, 8] merged (wid:20:active)
+    let lanes = bgcua.executor.group_parallel_lanes(tasks)
+    assert lanes.len() == 11u64
+    assert lanes[3u64].len() == 2u64 && lanes[3u64][0u64] == 3u64 && lanes[3u64][1u64] == 5u64
+    assert lanes[4u64].len() == 1u64 && lanes[4u64][0u64] == 4u64
+    assert lanes[5u64].len() == 1u64 && lanes[5u64][0u64] == 6u64
+    assert lanes[6u64].len() == 2u64 && lanes[6u64][0u64] == 7u64 && lanes[6u64][1u64] == 8u64
+}
+
+test "bgcua_parallel 16-way concurrent sleep achieves speedup and preserves input order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bgcua.macos.MacSys } {
+        let state = bgcua.types.BridgeState.new()
+        let args_json = r#"{
+            "maxConcurrency": 16,
+            "tasks": [
+                {"id": "p0", "op": "sleep", "ms": 100},
+                {"id": "p1", "steps": [{"op": "sleep", "ms": 100}]},
+                {"id": "p2", "op": "sleep", "ms": 100},
+                {"id": "p3", "op": "sleep", "ms": 100},
+                {"id": "p4", "op": "sleep", "ms": 100},
+                {"id": "p5", "op": "sleep", "ms": 100},
+                {"id": "p6", "op": "sleep", "ms": 100},
+                {"id": "p7", "op": "sleep", "ms": 100},
+                {"id": "p8", "op": "sleep", "ms": 100},
+                {"id": "p9", "op": "sleep", "ms": 100},
+                {"id": "p10", "op": "sleep", "ms": 100},
+                {"id": "p11", "op": "sleep", "ms": 100},
+                {"id": "p12", "op": "sleep", "ms": 100},
+                {"id": "p13", "op": "sleep", "ms": 100},
+                {"id": "p14", "op": "sleep", "ms": 100},
+                {"id": "p15", "op": "sleep", "ms": 100}
+            ]
+        }"#
+        let args = std.json.Value.parse(args_json)?
+        let out_str = bgcua.mcp.dispatch_tool(mut state, "bgcua_parallel", args)
+        let parsed = std.json.Value.parse(out_str)?
+        assert (bgcua.types.jbool(parsed, "ok") ?? false) == true
+        let elapsed = bgcua.types.jf64(parsed, "elapsedMs") ?? 99999.0
+        let speedup = bgcua.types.jf64(parsed, "speedup") ?? 0.0
+        let sum_ms = bgcua.types.jf64(parsed, "sumTaskMs") ?? 0.0
+        let max_conc = bgcua.types.ji64(parsed, "maxConcurrency") ?? 0i64
+        let lane_count = bgcua.types.ji64(parsed, "laneCount") ?? 0i64
+        assert max_conc == 16i64
+        assert lane_count == 16i64
+        assert elapsed < 450.0
+        assert sum_ms >= 1400.0
+        assert speedup >= 4.0
+        match parsed.get_view("results") {
+            .Some(rv) => {
+                assert rv.len() == 16u64
+                let idx: u64 = 0u64
+                while idx < 16u64 {
+                    let row = rv.at_view(idx) ?? std.json.Value.Null
+                    assert (bgcua.types.jstr(row, "id") ?? "") == "p$idx"
+                    assert (bgcua.types.jbool(row, "ok") ?? false) == true
+                    idx = idx + 1u64
+                }
+                assert (rv.at_view(0u64) ?? std.json.Value.Null).get_view("result").is_some()
+                assert (rv.at_view(1u64) ?? std.json.Value.Null).get_view("outcomes").is_some()
+            }
+            .None => { assert false }
+        }
+    }
+}
+
+test "bgcua_fanout parameter parsing, defaults, clamping, and empty dispatch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bgcua.macos.MacSys } {
+        let min_json = r#"{"urls": ["https://a.example", "https://b.example"]}"#
+        let .Some(p_min) = bgcua.types.parse_fanout_plan(std.json.Value.parse(min_json)?) else { assert false; return }
+        assert p_min.urls.len() == 2u64
+        assert p_min.mode == "tab"
+        assert p_min.extract == "text"
+        assert p_min.close_after == true
+        assert p_min.max_concurrency == 16i64
+        assert p_min.max_chars == 20000i32
+        assert p_min.timeout_ms == 15000i64
+        assert p_min.steps.len() == 0u64
+
+        let full_json = r#"{
+            "urls": ["https://a.example", "https://b.example", "https://c.example"],
+            "browser": "Google Chrome",
+            "profile": "Order",
+            "wid": 42,
+            "mode": "window",
+            "extract": "tree",
+            "closeAfter": false,
+            "maxConcurrency": 999,
+            "maxChars": 4096,
+            "timeoutMs": 9000,
+            "steps": [{"op": "sleep", "ms": 25}]
+        }"#
+        let .Some(p_full) = bgcua.types.parse_fanout_plan(std.json.Value.parse(full_json)?) else { assert false; return }
+        assert p_full.urls.len() == 3u64
+        assert (p_full.browser ?? "") == "Google Chrome"
+        assert (p_full.profile ?? "") == "Order"
+        assert p_full.wid is .Some(w) && w == 42u32
+        assert p_full.mode == "window"
+        assert p_full.extract == "tree"
+        assert p_full.close_after == false
+        assert p_full.max_concurrency == 32i64
+        assert p_full.max_chars == 4096i32
+        assert p_full.timeout_ms == 9000i64
+        assert p_full.steps.len() == 1u64
+
+        let low_conc_json = r#"{"urls": ["https://a.example"], "maxConcurrency": 0}"#
+        let .Some(p_low) = bgcua.types.parse_fanout_plan(std.json.Value.parse(low_conc_json)?) else { assert false; return }
+        assert p_low.max_concurrency == 1i64
+
+        assert bgcua.types.parse_fanout_plan(std.json.Value.parse(r#"{}"#)?).is_none()
+        assert bgcua.types.parse_fanout_plan(std.json.Value.parse(r#"{"urls": ["https://a.example"], "mode": "popup"}"#)?).is_none()
+        assert bgcua.types.parse_fanout_plan(std.json.Value.parse(r#"{"urls": ["https://a.example"], "extract": "pdf"}"#)?).is_none()
+
+        let state = bgcua.types.BridgeState.new()
+        let out_str = bgcua.mcp.dispatch_tool(mut state, "bgcua_fanout", std.json.Value.parse(r#"{"urls": []}"#)?)
+        let parsed = std.json.Value.parse(out_str)?
+        assert (bgcua.types.jbool(parsed, "ok") ?? false) == true
+        assert (bgcua.types.jstr(parsed, "mode") ?? "") == "tab"
+        assert (bgcua.types.jstr(parsed, "extract") ?? "") == "text"
+        assert (bgcua.types.jbool(parsed, "closeAfter") ?? false) == true
+        assert (bgcua.types.ji64(parsed, "maxConcurrency") ?? 0i64) == 16i64
+        assert (bgcua.types.jbool(parsed, "hostWindowCreated") ?? true) == false
+        assert (parsed.get_view("results") ?? std.json.Value.Null).len() == 0u64
+
+        assert bgcua.types.compute_speedup(1600.0, 200.0) == 8.0
+        assert bgcua.types.compute_speedup(100.0, 0.0) == 1.0
+    }
+}
+
+test "bgcua_parallel isolates task errors without cancelling siblings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bgcua.macos.MacSys } {
+        let state = bgcua.types.BridgeState.new()
+        let args_json = r#"{
+            "tasks": [
+                {"id": "ok_before", "op": "sleep", "ms": 20},
+                {"id": "fail_mid", "wid": 999999999, "op": "press", "text": "Nope"},
+                {"id": "ok_after", "op": "sleep", "ms": 20}
+            ]
+        }"#
+        let args = std.json.Value.parse(args_json)?
+        let out_str = bgcua.mcp.dispatch_tool(mut state, "bgcua_parallel", args)
+        let parsed = std.json.Value.parse(out_str)?
+        assert (bgcua.types.jbool(parsed, "ok") ?? true) == false
+        match parsed.get_view("results") {
+            .Some(rv) => {
+                assert rv.len() == 3u64
+                let r0 = rv.at_view(0u64) ?? std.json.Value.Null
+                let r1 = rv.at_view(1u64) ?? std.json.Value.Null
+                let r2 = rv.at_view(2u64) ?? std.json.Value.Null
+                assert (bgcua.types.jstr(r0, "id") ?? "") == "ok_before"
+                assert (bgcua.types.jbool(r0, "ok") ?? false) == true
+                assert (bgcua.types.jstr(r1, "id") ?? "") == "fail_mid"
+                assert (bgcua.types.jbool(r1, "ok") ?? true) == false
+                assert (bgcua.types.jstr(r2, "id") ?? "") == "ok_after"
+                assert (bgcua.types.jbool(r2, "ok") ?? false) == true
+            }
+            .None => { assert false }
+        }
+    }
+}
+
+test "16-thread macos bridge uuid8, ax_lookup, and fg_guard tls stress test" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bgcua.macos.MacSys } {
+        let oks: Vec<bool> = std.tasks.for_n_bounded(16u64, 16u64, |_idx: u64| -> bool {
+            let i: i32 = 0i32
+            while i < 20i32 {
+                bgcua.macos.MacSys.fg_guard_reset()
+                let _ = bgcua.macos.take_buf(bgcua.macos.MacSys.ax_lookup("missing_snap", "e1"))
+                let tok = bgcua.macos.random_token8()
+                if tok.len() != 8u64 { return false }
+                if bgcua.macos.MacSys.fg_guard_interventions() != 0i32 { return false }
+                i = i + 1i32
+            }
+            true
+        })
+        assert oks.len() == 16u64
+        for ok in oks {
+            assert ok
+        }
     }
 }
 
@@ -579,5 +836,432 @@ test "vcard vault zero plaintext on disk, biometric gate, merchant lock, spend l
         // 14. Biometric availability probe does not prompt UI and returns valid status code (0, 1, or 2)
         let bio_av = bgcua.macos.biometric_available()
         assert bio_av >= 0i32 && bio_av <= 2i32
+    }
+}
+
+test "trailing async focus guard cancellation, third-app stop rule, and new-window link settle boost" {
+    provide { bgcua.macos.MacSys } {
+        // 1. Atomic generation token advances monotonically on cancel (used by allowForeground & new ops)
+        let g0 = bgcua.macos.MacSys.fg_guard_trailing_gen()
+        bgcua.macos.MacSys.fg_guard_cancel_trailing()
+        let g1 = bgcua.macos.MacSys.fg_guard_trailing_gen()
+        bgcua.macos.MacSys.fg_guard_cancel_trailing()
+        let g2 = bgcua.macos.MacSys.fg_guard_trailing_gen()
+        assert g1 > g0
+        assert g2 > g1
+
+        // 2. Trailing guard stops immediately ONLY when user intentionally switches to a 3rd app
+        assert bgcua.macos.MacSys.trailing_should_stop(300i32, 100i32, 200i32, 999i32) == 1i32
+        assert bgcua.macos.MacSys.trailing_should_stop(300i32, 200i32, 200i32, 999i32) == 1i32
+        assert bgcua.macos.MacSys.trailing_should_stop(100i32, 100i32, 200i32, 999i32) == 0i32
+        assert bgcua.macos.MacSys.trailing_should_stop(200i32, 100i32, 200i32, 999i32) == 0i32
+        assert bgcua.macos.MacSys.trailing_should_stop(999i32, 100i32, 200i32, 999i32) == 0i32
+        assert bgcua.macos.MacSys.trailing_should_stop(0i32, 100i32, 200i32, 999i32) == 0i32
+
+        // 3. AXLink new-window / new-tab / PDF detector boosts synchronous settle before trailing handoff
+        assert bgcua.macos.MacSys.ax_label_opens_new_window(
+            "AXLink",
+            "2025 Return Transcript PDF will open in a new window",
+            "",
+        ) == 1i32
+        assert bgcua.macos.MacSys.ax_label_opens_new_window("AXLink", "View Statement", "Opens in a new tab") == 1i32
+        assert bgcua.macos.MacSys.ax_label_opens_new_window("AXLink", "Download 1099 PDF", "") == 1i32
+        assert bgcua.macos.MacSys.ax_label_opens_new_window("AXLink", "Account Overview", "") == 0i32
+        assert bgcua.macos.MacSys.ax_label_opens_new_window("AXButton", "Download PDF", "") == 0i32
+        assert bgcua.macos.MacSys.ax_label_opens_new_window("AXStaticText", "Opens in a new window", "") == 0i32
+    }
+}
+
+test "executor extracts openedPopupUrl and openInBgTabUrl cleanly" {
+    let p_blank = std.json.Value.parse("{\"ok\":true,\"method\":\"js_click\",\"openInBgTabUrl\":\"https://sa.www4.irs.gov/transcript/2025.pdf\"}")?
+    assert bgcua.executor.extract_bg_tab_url(p_blank) is .Some(u1) && u1 == "https://sa.www4.irs.gov/transcript/2025.pdf"
+
+    let p_popup = std.json.Value.parse("{\"ok\":true,\"method\":\"js_click\",\"openedPopupUrl\":\"https://sa.www4.irs.gov/popup.pdf\"}")?
+    assert bgcua.executor.extract_bg_tab_url(p_popup) is .Some(u2) && u2 == "https://sa.www4.irs.gov/popup.pdf"
+
+    let p_both = std.json.Value.parse("{\"ok\":true,\"openedPopupUrl\":\"https://example.com/dyn\",\"openInBgTabUrl\":\"https://example.com/static\"}")?
+    assert bgcua.executor.extract_bg_tab_url(p_both) is .Some(u3) && u3 == "https://example.com/dyn"
+
+    let p_empty = std.json.Value.parse("{\"ok\":true,\"openedPopupUrl\":\"\",\"openInBgTabUrl\":\"\"}")?
+    assert bgcua.executor.extract_bg_tab_url(p_empty).is_none()
+
+    let p_none = std.json.Value.parse("{\"ok\":true,\"method\":\"js_click\"}")?
+    assert bgcua.executor.extract_bg_tab_url(p_none).is_none()
+}
+
+test "cached as_window_id lookup prefers matching tab record and guards pid" {
+    let win = bgcua.types.WindowInfo {
+        wid: 43468u32, pid: 500i32, app: "Google Chrome", bundle_id: "com.google.Chrome",
+        profile: "Work", title: "", x: 0.0, y: 25.0, w: 1200.0, h: 800.0, on_screen: true, layer: 0i64,
+    }
+    // Prefers matching tab record over window record
+    let own_win1 = bgcua.browser.OwnedRecord {
+        wid: 43468u32, pid: 500i32, as_window_id: "111", tab_id: "10", browser: "Google Chrome", profile: "Work",
+    }
+    let own_tab1 = bgcua.browser.OwnedTabRecord {
+        tab_id: "861967846", wid: 43468u32, pid: 500i32, as_window_id: "222",
+    }
+    assert bgcua.browser.pick_cached_as_window_id(win, .Some("861967846"), .Some(own_win1), .Some(own_tab1)) == "222"
+    // Falls back to window record when tab record is missing
+    let own_win2 = bgcua.browser.OwnedRecord {
+        wid: 43468u32, pid: 500i32, as_window_id: "111", tab_id: "10", browser: "Google Chrome", profile: "Work",
+    }
+    assert bgcua.browser.pick_cached_as_window_id(win, .Some("861967839"), .Some(own_win2), .None) == "111"
+    // Falls back to tab record when window record is absent or has empty as_window_id
+    let empty_win = bgcua.browser.OwnedRecord {
+        wid: 43468u32, pid: 500i32, as_window_id: "", tab_id: "10", browser: "Google Chrome", profile: "Work",
+    }
+    let own_tab2 = bgcua.browser.OwnedTabRecord {
+        tab_id: "861967846", wid: 43468u32, pid: 500i32, as_window_id: "222",
+    }
+    assert bgcua.browser.pick_cached_as_window_id(win, .Some("861967846"), .Some(empty_win), .Some(own_tab2)) == "222"
+    // Ignores stale pid records
+    let wrong_pid_tab1 = bgcua.browser.OwnedTabRecord {
+        tab_id: "861967846", wid: 43468u32, pid: 999i32, as_window_id: "333",
+    }
+    assert bgcua.browser.pick_cached_as_window_id(win, .Some("861967846"), .None, .Some(wrong_pid_tab1)) == ""
+    let own_win3 = bgcua.browser.OwnedRecord {
+        wid: 43468u32, pid: 500i32, as_window_id: "111", tab_id: "10", browser: "Google Chrome", profile: "Work",
+    }
+    let wrong_pid_tab2 = bgcua.browser.OwnedTabRecord {
+        tab_id: "861967846", wid: 43468u32, pid: 999i32, as_window_id: "333",
+    }
+    assert bgcua.browser.pick_cached_as_window_id(win, .Some("861967846"), .Some(own_win3), .Some(wrong_pid_tab2)) == "111"
+}
+
+test "tabId-direct AppleScript builder and bounds/title window matcher handle empty and changed titles" {
+    provide { bgcua.macos.MacSys } {
+        // 1. Numeric Chromium tabId lookup script uses id of every tab of w and never reads title/name/bounds/URL
+        let num_script = bgcua.macos.take_buf(bgcua.macos.MacSys.build_tab_lookup_script("Google Chrome", "861967846")) ?? ""
+        assert num_script.contains("id of every tab of w")
+        assert num_script.contains("set targetNum to 861967846")
+        assert num_script.contains("if tids contains targetNum then return (id of w as text)")
+        assert num_script.contains("(t as text) is targetStr")
+        assert !num_script.contains("title of")
+        assert !num_script.contains("name of")
+        assert !num_script.contains("bounds of")
+        assert !num_script.contains("URL of")
+
+        // 2. Non-numeric (e.g., Arc UUID) tabId uses string comparison without targetNum
+        let str_script = bgcua.macos.take_buf(bgcua.macos.MacSys.build_tab_lookup_script("Arc", "tab-uuid-abc-123")) ?? ""
+        assert str_script.contains("set targetStr to \"tab-uuid-abc-123\"")
+        assert !str_script.contains("targetNum")
+
+        // 3. Empty tabId yields empty script
+        let empty_script = bgcua.macos.take_buf(bgcua.macos.MacSys.build_tab_lookup_script("Google Chrome", "   ")) ?? ""
+        assert empty_script == ""
+
+        // 4. Empty active tab title matches exact {x, y, x+w, y+h} bounds across multiple Chrome windows
+        let as_wins = "[{\"windowId\":\"1001\",\"x\":0,\"y\":25,\"w\":1200,\"h\":800,\"name\":\"\",\"activeTitle\":\"\"},{\"windowId\":\"1002\",\"x\":100,\"y\":80,\"w\":900,\"h\":700,\"name\":\"Other\",\"activeTitle\":\"Other\"}]"
+        let cg_wins = "[{\"wid\":43468,\"x\":0,\"y\":25,\"w\":1200,\"h\":800,\"title\":\"\"},{\"wid\":43469,\"x\":100,\"y\":80,\"w\":900,\"h\":700,\"title\":\"Other\"}]"
+        let hit_empty = bgcua.macos.take_buf(bgcua.macos.MacSys.match_as_win_id_json(as_wins, cg_wins, 43468u32, "")) ?? ""
+        assert hit_empty == "1001"
+
+        // 5. Changed active tab title still matches by exact bounds even when old title disagrees
+        let as_changed = "[{\"windowId\":\"1001\",\"x\":0,\"y\":25,\"w\":1200,\"h\":800,\"name\":\"New Tab\",\"activeTitle\":\"New Tab\"},{\"windowId\":\"1002\",\"x\":100,\"y\":80,\"w\":900,\"h\":700,\"name\":\"Mail\",\"activeTitle\":\"Mail\"}]"
+        let hit_changed = bgcua.macos.take_buf(bgcua.macos.MacSys.match_as_win_id_json(as_changed, cg_wins, 43468u32, "Old Page Title")) ?? ""
+        assert hit_changed == "1001"
+
+        // 6. Tolerant bounds match picks closest edge fit when multiple candidates are within 16px
+        let as_close = "[{\"windowId\":\"2001\",\"x\":10,\"y\":35,\"w\":1200,\"h\":800,\"name\":\"\",\"activeTitle\":\"\"},{\"windowId\":\"2002\",\"x\":2,\"y\":27,\"w\":1200,\"h\":800,\"name\":\"\",\"activeTitle\":\"\"}]"
+        let hit_closest = bgcua.macos.take_buf(bgcua.macos.MacSys.match_as_win_id_json(as_close, cg_wins, 43468u32, "")) ?? ""
+        assert hit_closest == "2002"
+
+        // 7. Identical stacked bounds disambiguate using title
+        let as_stacked = "[{\"windowId\":\"3001\",\"x\":0,\"y\":25,\"w\":1200,\"h\":800,\"name\":\"Docs\",\"activeTitle\":\"Docs\"},{\"windowId\":\"3002\",\"x\":0,\"y\":25,\"w\":1200,\"h\":800,\"name\":\"Checkout\",\"activeTitle\":\"Checkout\"}]"
+        let hit_stacked = bgcua.macos.take_buf(bgcua.macos.MacSys.match_as_win_id_json(as_stacked, cg_wins, 43468u32, "Checkout")) ?? ""
+        assert hit_stacked == "3002"
+
+        // 8. Single-window fast path succeeds even with empty title AND bounds drift > 100px
+        let as_single = "[{\"windowId\":\"4001\",\"x\":300,\"y\":200,\"w\":800,\"h\":600,\"name\":\"\",\"activeTitle\":\"\"}]"
+        let cg_single = "[{\"wid\":43468,\"x\":0,\"y\":25,\"w\":1200,\"h\":800,\"title\":\"\"}]"
+        let hit_single = bgcua.macos.take_buf(bgcua.macos.MacSys.match_as_win_id_json(as_single, cg_single, 43468u32, "")) ?? ""
+        assert hit_single == "4001"
+
+        // 9. Non-active tab title fallback resolves uniquely when bounds drifted > 16px after user switched tabs
+        let as_tabs = "[{\"windowId\":\"5001\",\"x\":400,\"y\":300,\"w\":800,\"h\":600,\"name\":\"Inbox\",\"activeTitle\":\"Inbox\",\"tabTitles\":[\"Inbox\",\"Target Dashboard\"]},{\"windowId\":\"5002\",\"x\":500,\"y\":350,\"w\":800,\"h\":600,\"name\":\"Docs\",\"activeTitle\":\"Docs\",\"tabTitles\":[\"Docs\",\"Calendar\"]}]"
+        let hit_tab_fallback = bgcua.macos.take_buf(bgcua.macos.MacSys.match_as_win_id_json(as_tabs, cg_wins, 43468u32, "Target Dashboard")) ?? ""
+        assert hit_tab_fallback == "5001"
+
+        // 10. Ambiguous non-active tab title across 2 windows with drifted bounds returns empty (never guesses wrong window)
+        let as_ambig = "[{\"windowId\":\"5001\",\"x\":400,\"y\":300,\"w\":800,\"h\":600,\"name\":\"A\",\"activeTitle\":\"A\",\"tabTitles\":[\"Shared Title\"]},{\"windowId\":\"5002\",\"x\":500,\"y\":350,\"w\":800,\"h\":600,\"name\":\"B\",\"activeTitle\":\"B\",\"tabTitles\":[\"Shared Title\"]}]"
+        let hit_ambig = bgcua.macos.take_buf(bgcua.macos.MacSys.match_as_win_id_json(as_ambig, cg_wins, 43468u32, "Shared Title")) ?? ""
+        assert hit_ambig == ""
+
+        // 11. Missing-target AppleScript error classifier handles curly & straight apostrophes and excludes JS-disabled errors
+        assert bgcua.macos.MacSys.as_error_is_missing_target("Google Chrome got an error: Can\u{2019}t get tab id 861967846 of window id 12345.") == 1i32
+        assert bgcua.macos.MacSys.as_error_is_missing_target("Can't get window id 999") == 1i32
+        assert bgcua.macos.MacSys.as_error_is_missing_target("missing browser window id") == 1i32
+        assert bgcua.macos.MacSys.as_error_is_missing_target("Executing JavaScript through AppleScript is turned off.") == 0i32
+    }
+}
+
+test "tabId-only resolution, same-window coexistence vs leak, and shadow dom outcome metadata" {
+    // 1. tabId-only resolution parses cleanly even when active tab has dynamic emojis or wid is 0
+    let raw_no_wid = "{\"found\":true,\"wid\":0,\"pid\":4321,\"app\":\"Google Chrome\",\"bundleId\":\"com.google.Chrome\",\"profile\":\"Aditya\",\"title\":\"TikTok 🔊🔥 - Google Chrome\",\"windowId\":\"99001\",\"tabId\":\"861967991\",\"activeTabId\":\"861967111\",\"active\":false,\"x\":0,\"y\":33,\"w\":1200,\"h\":800,\"onScreen\":true,\"layer\":0}"
+    let rtw_opt = bgcua.windows.parse_resolved_tab_window(raw_no_wid)
+    assert rtw_opt is .Some(_)
+    if rtw_opt is .Some(rtw) {
+        assert rtw.win.wid == 0u32
+        assert rtw.win.pid == 4321i32
+        assert rtw.as_window_id == "99001"
+        assert rtw.active_tab_id == "861967111"
+        assert !rtw.is_active_tab
+    }
+
+    let raw_active = "{\"found\":true,\"wid\":43468,\"pid\":4321,\"app\":\"Google Chrome\",\"bundleId\":\"com.google.Chrome\",\"windowId\":\"99001\",\"tabId\":\"861967111\",\"activeTabId\":\"861967111\",\"active\":true}"
+    assert bgcua.windows.parse_resolved_tab_window(raw_active) is .Some(ra) && ra.win.wid == 43468u32 && ra.is_active_tab
+
+    assert bgcua.windows.parse_resolved_tab_window("{\"found\":false}").is_none()
+    assert bgcua.windows.parse_resolved_tab_window("{\"found\":true,\"pid\":4321,\"windowId\":\"\"}").is_none()
+    assert bgcua.windows.parse_resolved_tab_window("{\"found\":true,\"pid\":0,\"windowId\":\"99001\"}").is_none()
+
+    // 2. Same-window non-active background-tab coexistence (TikTok active = 861967111, target Chase/IRS = 861967991)
+    assert bgcua.executor.classify_tab_foreground_leak(
+        100i32, 10u32, 100i32, 10u32, 200i32, 43468u32, false, false,
+        true, "861967991", "861967111", 0u32,
+    ).is_none()
+    assert bgcua.executor.classify_tab_foreground_leak(
+        100i32, 10u32, 200i32, 43468u32, 200i32, 43468u32, true, false,
+        true, "861967991", "861967111", 0u32,
+    ).is_none()
+    assert bgcua.executor.classify_tab_foreground_leak(
+        200i32, 20u32, 200i32, 43468u32, 200i32, 43468u32, true, false,
+        true, "861967991", "861967111", 0u32,
+    ).is_none()
+    assert bgcua.executor.classify_tab_foreground_leak(
+        200i32, 43468u32, 200i32, 43468u32, 200i32, 43468u32, false, false,
+        true, "861967991", "861967111", 0u32,
+    ).is_none()
+    assert bgcua.executor.classify_tab_foreground_leak(
+        100i32, 10u32, 100i32, 10u32, 200i32, 43468u32, false, false,
+        true, "861967991", "861967111", 77777u32,
+    ).is_none()
+
+    // Genuine leaks still fail loudly
+    let leak_tab = bgcua.executor.classify_tab_foreground_leak(
+        200i32, 43468u32, 200i32, 43468u32, 200i32, 43468u32, false, false,
+        true, "861967991", "861967991", 0u32,
+    )
+    assert leak_tab is .Some(k) && k == "background_tab_activated"
+
+    let leak_popup = bgcua.executor.classify_tab_foreground_leak(
+        100i32, 10u32, 200i32, 77777u32, 200i32, 77777u32, true, true,
+        true, "861967991", "861967111", 77777u32,
+    )
+    assert leak_popup is .Some(k) && k == "background_tab_popup_foregrounded"
+
+    let active_leak = bgcua.executor.classify_tab_foreground_leak(
+        100i32, 10u32, 200i32, 43468u32, 200i32, 43468u32, true, true,
+        false, "861967111", "861967111", 0u32,
+    )
+    assert active_leak is .Some(k) && k == "app_foregrounded"
+
+    // 3. ActionOutcome serializes hasShadowDom and shadowRootCount hints when present
+    let shadow_out = bgcua.types.ActionOutcome {
+        op: "text",
+        ok: true,
+        elapsed_ms: 8.2,
+        method: .Some("tab_js"),
+        message: .None,
+        node_json: .None,
+        tree_json: .None,
+        capture_json: .None,
+        window: .None,
+        tab_id: .Some("861967991"),
+        text: .Some("Chase Investments"),
+        truncated: .Some(false),
+        has_shadow_dom: .Some(true),
+        shadow_root_count: .Some(3i64),
+        foreground_leak: .None,
+        error_code: .None,
+        leak_json: .None,
+    }
+    let s_json = bgcua.types.encode_outcome_json(shadow_out)
+    let s_parsed = std.json.Value.parse(s_json)?
+    assert (bgcua.types.jbool(s_parsed, "hasShadowDom") ?? false) == true
+    assert (bgcua.types.ji64(s_parsed, "shadowRootCount") ?? 0i64) == 3i64
+    assert (bgcua.types.jstr(s_parsed, "tabId") ?? "") == "861967991"
+
+    // 4. MCP schemas allow wid-optional tabId-first targeting for navigate and close
+    let schema = bgcua.mcp.compact_tools_schema()
+    let sv = std.json.Value.parse(schema)?
+    assert sv.is_array()
+    let nav_has_wid_req = false
+    let close_has_wid_req = false
+    let i: u64 = 0u64
+    while i < sv.len() {
+        if sv.at_view(i) is .Some(tv) {
+            let tname = bgcua.types.jstr(tv, "name") ?? ""
+            if tname == "bgcua_navigate" || tname == "bgcua_close" {
+                if tv.get_view("inputSchema") is .Some(isv) {
+                    let reqs = bgcua.types.jstr_vec(isv, "required")
+                    for r in reqs {
+                        if r == "wid" {
+                            if tname == "bgcua_navigate" { nav_has_wid_req = true }
+                            if tname == "bgcua_close" { close_has_wid_req = true }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    assert !nav_has_wid_req
+    assert !close_has_wid_req
+}
+
+test "active-tab immutability script and zero-disruption fanout host selection" {
+    provide { bgcua.macos.MacSys } {
+        // 1. Chromium background tab creation script captures & restores active tab by tab ID (never fragile index alone)
+        //    and avoids clobbering z-order when origWinIdx is 1 (frontmost window).
+        let ch_script = bgcua.macos.take_buf(bgcua.macos.MacSys.build_bg_tab_create_script("Google Chrome", "99001", "https://sa.www4.irs.gov/", 1i32)) ?? ""
+        assert ch_script.contains("set prevTabId to (id of active tab of w as text)")
+        assert ch_script.contains("if (id of tab prevIdx of w as text) is prevTabId then")
+        assert ch_script.contains("if (id of cand as text) is prevTabId then")
+        assert ch_script.contains("set afterTabId to (id of active tab of w as text)")
+        assert ch_script.contains("if origWinIdx > 1 then")
+        assert ch_script.contains("if (index of w) < origWinIdx then set index of w to origWinIdx")
+        assert ch_script.contains("return tid & (ASCII character 9) & prevTabId & (ASCII character 9) & afterTabId")
+
+        // 2. Safari background tab creation script restores prevTab and guards z-order
+        let sf_script = bgcua.macos.take_buf(bgcua.macos.MacSys.build_bg_tab_create_script("Safari", "42", "https://example.com/", 0i32)) ?? ""
+        assert sf_script.contains("set prevTab to current tab of w")
+        assert sf_script.contains("set current tab of w to prevTab")
+        assert sf_script.contains("if origWinIdx > 1 then")
+
+        // 3. select_fanout_host_wid prefers non-frontmost owned window, then non-frontmost unowned,
+        //    and returns None when only the user's frontmost window exists (triggers Dock-tucked host window!).
+        let w_front = bgcua.types.WindowInfo {
+            wid: 10u32, pid: 100i32, app: "Google Chrome", bundle_id: "com.google.Chrome",
+            profile: "Default", title: "TikTok", x: 0.0, y: 25.0, w: 1200.0, h: 800.0, on_screen: true, layer: 0i64,
+        }
+        let w_unowned_bg = bgcua.types.WindowInfo {
+            wid: 20u32, pid: 100i32, app: "Google Chrome", bundle_id: "com.google.Chrome",
+            profile: "Default", title: "Docs", x: 0.0, y: 25.0, w: 1200.0, h: 800.0, on_screen: true, layer: 0i64,
+        }
+        let w_owned_bg = bgcua.types.WindowInfo {
+            wid: 30u32, pid: 100i32, app: "Google Chrome", bundle_id: "com.google.Chrome",
+            profile: "Default", title: "bgcua", x: 0.0, y: 800.0, w: 1200.0, h: 800.0, on_screen: true, layer: 0i64,
+        }
+        // Only frontmost window exists -> must return None (NEVER flash user's frontmost window!)
+        assert bgcua.executor.select_fanout_host_wid([w_front.clone()], [10u32], 10u32).is_none()
+        // Prefers non-frontmost owned window over unowned background window
+        assert bgcua.executor.select_fanout_host_wid([w_front.clone(), w_unowned_bg.clone(), w_owned_bg.clone()], [30u32], 10u32) is .Some(hw1) && hw1 == 30u32
+        // Falls back to non-frontmost unowned window when no owned background window exists
+        assert bgcua.executor.select_fanout_host_wid([w_front.clone(), w_unowned_bg.clone()], [10u32], 10u32) is .Some(hw2) && hw2 == 20u32
+    }
+}
+
+test "cli flag parsing parity for --tab-id/--tabId/--wid and multi-pid osa fail-closed guard" {
+    provide { bgcua.macos.MacSys } {
+        // 1. --tab-id alone (wid optional) produces string tabId
+        let j1 = bgcua.parse_cli_args_to_json(["--tab-id", "861967900"])
+        let p1 = std.json.Value.parse(j1)?
+        assert (bgcua.types.jstr(p1, "tabId") ?? "") == "861967900"
+        assert bgcua.types.ju32(p1, "wid").is_none()
+
+        // 2. --wid + --tab-id + --max-chars + boolean flags
+        let j2 = bgcua.parse_cli_args_to_json(["--wid", "43468", "--tab-id", "861967900", "--max-chars=1500", "--interactive-only", "--no-close-after"])
+        let p2 = std.json.Value.parse(j2)?
+        assert (bgcua.types.ju32(p2, "wid") ?? 0u32) == 43468u32
+        assert (bgcua.types.jstr(p2, "tabId") ?? "") == "861967900"
+        assert (bgcua.types.ji32(p2, "maxChars") ?? 0i32) == 1500i32
+        assert (bgcua.types.jbool(p2, "interactiveOnly") ?? false) == true
+        assert (bgcua.types.jbool(p2, "closeAfter") ?? true) == false
+
+        // 3. camelCase --tabId works identically to --tab-id
+        let j3 = bgcua.parse_cli_args_to_json(["--tabId=861967901", "--profile", "Work"])
+        let p3 = std.json.Value.parse(j3)?
+        assert (bgcua.types.jstr(p3, "tabId") ?? "") == "861967901"
+        assert (bgcua.types.jstr(p3, "profile") ?? "") == "Work"
+
+        // 4. Raw JSON object passes through untouched
+        let j4 = bgcua.parse_cli_args_to_json(["{\"wid\":43468,\"tabId\":\"861967900\"}"])
+        let p4 = std.json.Value.parse(j4)?
+        assert (bgcua.types.ju32(p4, "wid") ?? 0u32) == 43468u32
+        assert (bgcua.types.jstr(p4, "tabId") ?? "") == "861967900"
+
+        // 5. Empty args yields {}
+        assert bgcua.parse_cli_args_to_json([]) == "{}"
+
+        // 6. Multi-PID OSA guard fails closed (-1) instead of sending unpatched AppleEvent to wrong Chrome PID!
+        assert bgcua.macos.MacSys.osa_pid_guard_decision(1i32, 4845i32, 0i32) == 0i32   // local scripting addition allowed
+        assert bgcua.macos.MacSys.osa_pid_guard_decision(0i32, 0i32, 0i32) == 0i32      // untargeted script allowed
+        assert bgcua.macos.MacSys.osa_pid_guard_decision(0i32, 45648i32, 1i32) == 1i32  // patched to exact PID allowed
+        assert bgcua.macos.MacSys.osa_pid_guard_decision(0i32, 45648i32, 0i32) == -1i32 // patch failure MUST fail closed!
+
+        // 7. Cross-app open(mode="tab", wid=N) guard is NEVER skipped when user is in T3 Code / non-Chrome app
+        assert bgcua.macos.MacSys.should_guard_browser_open_tab(1i32, 7000i32, 100u32, 4845i32, 43468u32) == 1i32
+        // Cross-app even when prev_wid == 0 (e.g. minimized / other Space): MUST still guard!
+        assert bgcua.macos.MacSys.should_guard_browser_open_tab(1i32, 7000i32, 0u32, 4845i32, 43468u32) == 1i32
+        // Same-app different window (e.g. user in Chrome 47631, open tab in Chrome 43468): MUST guard!
+        assert bgcua.macos.MacSys.should_guard_browser_open_tab(1i32, 4845i32, 47631u32, 4845i32, 43468u32) == 1i32
+        // Same-app EXACT same window (user actively viewing Chrome 43468): do NOT fight/demote user's window
+        assert bgcua.macos.MacSys.should_guard_browser_open_tab(1i32, 4845i32, 43468u32, 4845i32, 43468u32) == 0i32
+        // Invalid snapshot: no guard
+        assert bgcua.macos.MacSys.should_guard_browser_open_tab(0i32, 7000i32, 100u32, 4845i32, 43468u32) == 0i32
+
+        // 8. Strict open leak detector catches Chrome popping over T3 Code even when a DIFFERENT pre-existing
+        //    Chrome window (47631) surfaced in front instead of target_wid (43468)!
+        let t3_leak = bgcua.executor.classify_open_foreground_leak(
+            7000i32, 100u32, 4845i32, 47631u32, 4845i32, 43468u32, false, false,
+        )
+        assert t3_leak is .Some(k) && k == "app_foregrounded"
+        // Clean open where user stayed in T3 Code (7000) -> no leak
+        assert bgcua.executor.classify_open_foreground_leak(
+            7000i32, 100u32, 7000i32, 100u32, 4845i32, 43468u32, false, false,
+        ).is_none()
+        // Same-app open(mode="tab") where Chrome 43468 rose over user's Chrome 47631 -> leak!
+        let same_pid_leak = bgcua.executor.classify_open_foreground_leak(
+            4845i32, 47631u32, 4845i32, 43468u32, 4845i32, 43468u32, false, false,
+        )
+        assert same_pid_leak is .Some(k2) && k2 == "same_pid_window_raised"
+    }
+}
+
+test "AXPopUpButton/AXShowMenu background browser block and flock-safe concurrent ownership ledger" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bgcua.macos.MacSys } {
+        // 1. Native AppKit popup menus are blocked on background browser windows
+        assert bgcua.macos.MacSys.should_block_ax_popup_menu(1i32, 1i32, "AXPopUpButton", "AXPress") == 1i32
+        assert bgcua.macos.MacSys.should_block_ax_popup_menu(1i32, 1i32, "AXButton", "AXShowMenu") == 1i32
+        assert bgcua.macos.MacSys.should_block_ax_popup_menu(1i32, 1i32, "AXButton", "AXPress") == 0i32
+        assert bgcua.macos.MacSys.should_block_ax_popup_menu(1i32, 0i32, "AXPopUpButton", "AXPress") == 0i32
+        assert bgcua.macos.MacSys.should_block_ax_popup_menu(0i32, 1i32, "AXPopUpButton", "AXPress") == 0i32
+
+        // 2. Executor popup role detection matches both explicit role and AX node JSON
+        assert bgcua.executor.is_popup_button_role("AXPopUpButton", "{}") == true
+        assert bgcua.executor.is_popup_button_role("popupbutton", "{}") == true
+        assert bgcua.executor.is_popup_button_role("", "{\"id\":\"e7\",\"role\":\"AXPopUpButton\",\"title\":\"Select state\"}") == true
+        assert bgcua.executor.is_popup_button_role("", "{\"id\":\"e8\",\"role\": \"AXPopUpButton\"}") == true
+        assert bgcua.executor.is_popup_button_role("AXButton", "{\"id\":\"e9\",\"role\":\"AXButton\",\"title\":\"Submit\"}") == false
+
+        // 3. 16-thread concurrent flock-safe ownership write/read/remove never loses or corrupts records
+        let home = std.sys.Env.var("HOME") ?? "/tmp"
+        let tok = bgcua.macos.random_token8()
+        let test_dir = "$home/Library/Caches/bgcua/test-owned-$tok"
+        let oks: Vec<bool> = std.tasks.for_n_bounded(16u64, 16u64, |idx: u64| -> bool {
+            let wid = 900000u32 + idx.to_u32()
+            let path = "$test_dir/$wid.json"
+            let iter: i32 = 0i32
+            while iter < 10i32 {
+                let payload = "{\"wid\":$wid,\"pid\":4845,\"iter\":$iter,\"asWindowId\":\"100$idx\"}"
+                if bgcua.macos.MacSys.owned_write_atomic(path, payload) == 0i32 { return false }
+                let .Some(read_back) = bgcua.macos.take_buf(bgcua.macos.MacSys.owned_read(path)) else { return false }
+                if read_back != payload { return false }
+                let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(read_back)?) } catch { std.json.Bad { .. } => Option.None }
+                let .Some(pv) = parsed_opt else { return false }
+                if (bgcua.types.ju32(pv, "wid") ?? 0u32) != wid { return false }
+                iter = iter + 1i32
+            }
+            if bgcua.macos.MacSys.owned_remove(path) == 0i32 { return false }
+            if bgcua.macos.MacSys.owned_read(path) != 0u64 { return false }
+            true
+        })
+        assert oks.len() == 16u64
+        for ok in oks {
+            assert ok
+        }
+        let _ = try { std.sys.Fs.remove_tree(test_dir)?; true } catch { std.sys.IoError { .. } => false }
     }
 }

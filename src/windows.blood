@@ -120,3 +120,53 @@ pub fn resolve(sel: bgcua.types.WindowSelector) -> Option<bgcua.types.WindowInfo
     let all = list_all_raw()
     resolve_from_list(all, sel)
 }
+
+pub struct ResolvedTabWindow {
+    pub win: bgcua.types.WindowInfo,
+    pub as_window_id: str,
+    pub active_tab_id: str,
+    pub is_active_tab: bool,
+}
+
+pub fn parse_resolved_tab_window(raw: str) -> Option<ResolvedTabWindow> {
+    let v = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => { return .None } }
+    if !(bgcua.types.jbool(v, "found") ?? false) { return .None }
+    let .Some(pid) = bgcua.types.ji32(v, "pid") else { return .None }
+    if pid <= 0i32 { return .None }
+    let as_window_id = bgcua.types.jstr(v, "windowId") ?? ""
+    if as_window_id.is_empty() { return .None }
+    let active_tab_id = bgcua.types.jstr(v, "activeTabId") ?? ""
+    let is_active_tab = bgcua.types.jbool(v, "active") ?? false
+    let win = bgcua.types.WindowInfo {
+        wid: bgcua.types.ju32(v, "wid") ?? 0u32,
+        pid,
+        app: bgcua.types.jstr(v, "app") ?? "",
+        bundle_id: bgcua.types.jstr(v, "bundleId") ?? "",
+        profile: bgcua.types.jstr(v, "profile") ?? "",
+        title: bgcua.types.jstr(v, "title") ?? "",
+        x: bgcua.types.jf64(v, "x") ?? 0.0,
+        y: bgcua.types.jf64(v, "y") ?? 0.0,
+        w: bgcua.types.jf64(v, "w") ?? 0.0,
+        h: bgcua.types.jf64(v, "h") ?? 0.0,
+        on_screen: bgcua.types.jbool(v, "onScreen") ?? false,
+        layer: bgcua.types.ji64(v, "layer") ?? 0i64,
+    }
+    .Some(ResolvedTabWindow { win, as_window_id, active_tab_id, is_active_tab })
+}
+
+// Resolve a browser window directly from a tabId (zero dependence on CGWindow title or active tab).
+pub fn resolve_by_tab_id(
+    tab_id: str,
+    browser: Option<str>,
+    profile: Option<str>,
+    hint_wid: Option<u32>,
+) -> Option<ResolvedTabWindow> needs { bgcua.macos.MacSys } {
+    if tab_id.is_empty() { return .None }
+    let bf = browser ?? ""
+    let pf = profile ?? ""
+    let hw = hint_wid ?? 0u32
+    let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.resolve_tab_window(tab_id, bf, pf, hw)) else {
+        return .None
+    }
+    parse_resolved_tab_window(raw)
+}

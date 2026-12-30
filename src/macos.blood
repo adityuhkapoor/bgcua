@@ -16,7 +16,12 @@ pub shareable extern service MacSys {
     fn front_window(mut out_pid: i32, mut out_wid: u32) -> i32 = "bgcua_sys_front_window";
     fn dock_frame(mut out_x: f64, mut out_y: f64, mut out_w: f64, mut out_h: f64) -> i32 = "bgcua_sys_dock_frame";
     fn fg_guard_reset() = "bgcua_sys_fg_guard_reset";
+    fn fg_snapshot_wids(pid: i32) = "bgcua_sys_fg_snapshot_wids";
     fn fg_guard_interventions() -> i32 = "bgcua_sys_fg_guard_interventions";
+    fn fg_guard_cancel_trailing() = "bgcua_sys_fg_guard_cancel_trailing";
+    fn fg_guard_trailing_gen() -> u64 = "bgcua_sys_fg_guard_trailing_gen";
+    fn trailing_should_stop(cur_pid: i32, prev_pid: i32, target_pid: i32, self_pid: i32) -> i32 = "bgcua_sys_trailing_should_stop";
+    fn ax_label_opens_new_window(role: [u8], title: [u8], desc: [u8]) -> i32 = "bgcua_sys_ax_label_opens_new_window";
     fn fg_check(
         before_pid: i32,
         before_wid: u32,
@@ -25,6 +30,7 @@ pub shareable extern service MacSys {
         mut out_after_pid: i32,
         mut out_after_wid: u32,
         mut out_target_above: i32,
+        mut out_after_wid_is_new: i32,
     ) -> i32 = "bgcua_sys_fg_check";
     fn fg_restore(before_pid: i32, before_wid: u32, target_pid: i32) -> i32 = "bgcua_sys_fg_restore";
 
@@ -118,6 +124,25 @@ pub shareable extern service MacSys {
         title_filter: [u8],
         url_filter: [u8],
     ) -> u64 = "bgcua_sys_list_tabs";
+    fn resolve_tab_window(
+        tab_id: [u8],
+        browser: [u8],
+        profile: [u8],
+        hint_wid: u32,
+    ) -> u64 = "bgcua_sys_resolve_tab_window";
+    fn tab_active_id(
+        wid: u32,
+        pid: i32,
+        bundle: [u8],
+        title: [u8],
+        as_win: [u8],
+    ) -> u64 = "bgcua_sys_tab_active_id";
+    fn build_bg_tab_create_script(
+        app: [u8],
+        as_win: [u8],
+        url: [u8],
+        is_chromium: i32,
+    ) -> u64 = "bgcua_sys_build_bg_tab_create_script";
     fn browser_open(
         url: [u8],
         browser: [u8],
@@ -210,6 +235,33 @@ pub shareable extern service MacSys {
         cvv: [u8],
         name: [u8],
     ) -> u64 = "bgcua_sys_tab_vcard_fill";
+
+    // Pure deterministic AppleScript window/tab ID resolution helpers
+    fn build_tab_lookup_script(app: [u8], tab_id: [u8]) -> u64 = "bgcua_sys_build_tab_lookup_script";
+    fn match_as_win_id_json(
+        as_wins_json: [u8],
+        cg_wins_json: [u8],
+        target_wid: u32,
+        title: [u8],
+    ) -> u64 = "bgcua_sys_match_as_win_id_json";
+    fn as_error_is_missing_target(err: [u8]) -> i32 = "bgcua_sys_as_error_is_missing_target";
+    fn osa_pid_guard_decision(is_self: i32, target_pid: i32, patch_ok: i32) -> i32 = "bgcua_sys_osa_pid_guard_decision";
+    fn should_guard_browser_open_tab(
+        prev_valid: i32,
+        prev_pid: i32,
+        prev_wid: u32,
+        browser_pid: i32,
+        target_wid: u32,
+    ) -> i32 = "bgcua_sys_should_guard_browser_open_tab";
+    fn should_block_ax_popup_menu(
+        is_browser: i32,
+        is_background: i32,
+        role: [u8],
+        action: [u8],
+    ) -> i32 = "bgcua_sys_should_block_ax_popup_menu";
+    fn owned_write_atomic(path: [u8], data: [u8]) -> i32 = "bgcua_sys_owned_write_atomic";
+    fn owned_read(path: [u8]) -> u64 = "bgcua_sys_owned_read";
+    fn owned_remove(path: [u8]) -> i32 = "bgcua_sys_owned_remove";
 }
 
 pub const BIO_UNAVAILABLE: i32 = 0i32

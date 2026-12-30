@@ -3,7 +3,7 @@ namespace bgcua.mcp
 pub const SERVER_NAME: str = "bgcua"
 pub const SERVER_VERSION: str = "2.0.0"
 
-// 14-tool zero-extension MCP tools/list schema (multi-browser, multi-profile, alternative-tab, zero-leak vcard vault)
+// 16-tool zero-extension MCP tools/list schema (multi-browser, multi-profile, tabId-first isolation, massive-parallel swarm & zero-disruption fan-out, zero-leak vcard vault)
 pub const TOOLS_SCHEMA_JSON: str = r#"[
   {
     "name": "bgcua_profiles",
@@ -49,13 +49,13 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_navigate",
-    "description": "Load another URL in a window or tab opened by bgcua_open and wait for it (zero extensions; uses zero-focus-steal JS-AE or pure AX omnibox). Refuses unowned windows and any owned window the user has moved into unless targeting an owned background tab.",
+    "description": "Load another URL in a window or tab opened by bgcua_open and wait for it (zero extensions; uses zero-focus-steal JS-AE or pure AX omnibox). Refuses unowned windows and any owned window the user has moved into unless targeting an owned background tab. Pass tabId alone (wid optional) to resolve the window directly by tab ID.",
     "inputSchema": {
       "type": "object",
-      "required": ["wid", "url"],
+      "required": ["url"],
       "properties": {
-        "wid": {"type": "integer"},
-        "tabId": {"type": "string", "description": "Optional specific tab ID (for alternative-tab navigation)"},
+        "wid": {"type": "integer", "description": "Window ID (optional when tabId is provided)"},
+        "tabId": {"type": "string", "description": "Specific tab ID (resolves window directly without wid, immune to dynamic active-tab titles)"},
         "url": {"type": "string"},
         "timeoutMs": {"type": "integer", "description": "Default 15000"},
         "allowForeground": {"type": "boolean"}
@@ -64,7 +64,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_text",
-    "description": "Read a window's or alternative tab's content as plain text, one line per block (zero focus change). Pass tabId to read a non-active tab without switching the user's active tab.",
+    "description": "Read a window's or alternative tab's content as plain text, one line per block (zero focus change). Pass tabId (wid optional) to read a non-active tab across light DOM, open Shadow DOM, and same-origin iframes without switching the user's active tab.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -74,7 +74,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "browser": {"type": "string"},
         "profile": {"type": "string"},
         "titleContains": {"type": "string"},
-        "tabId": {"type": "string", "description": "Optional tab ID to read a specific (including non-active) tab"},
+        "tabId": {"type": "string", "description": "Optional tab ID to read a specific (including non-active) tab; resolves window directly without wid"},
         "scope": {"type": "string", "enum": ["content", "window"]},
         "maxChars": {"type": "integer", "description": "Default 20000"}
       }
@@ -82,13 +82,12 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_close",
-    "description": "Close a window or tab opened by bgcua_open (zero focus change). Refuses unowned windows/tabs.",
+    "description": "Close a window or tab opened by bgcua_open (zero focus change). Refuses unowned windows/tabs. Pass tabId alone (wid optional) to close a specific tab directly.",
     "inputSchema": {
       "type": "object",
-      "required": ["wid"],
       "properties": {
-        "wid": {"type": "integer"},
-        "tabId": {"type": "string", "description": "Optional specific tab ID to close without closing the window"}
+        "wid": {"type": "integer", "description": "Window ID (optional when tabId is provided)"},
+        "tabId": {"type": "string", "description": "Optional specific tab ID to close without closing the window (resolves window directly without wid)"}
       }
     }
   },
@@ -155,7 +154,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "browser": {"type": "string"},
         "profile": {"type": "string"},
         "titleContains": {"type": "string"},
-        "tabId": {"type": "string", "description": "Optional tab ID to act on a non-active/alternative tab without switching active tab"},
+        "tabId": {"type": "string", "description": "Optional tab ID to act on a non-active/alternative tab without switching active tab; resolves window directly without wid"},
         "allowForeground": {"type": "boolean"},
         "scope": {"type": "string", "enum": ["content", "window"]},
         "snapshotId": {"type": "string"},
@@ -180,7 +179,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_wait",
-    "description": "Poll a background window's live AX tree (or an alternative tab when tabId is given) every 100ms until an element appears (wait_for) or disappears (wait_gone).",
+    "description": "Poll a background window's live AX tree (or an alternative tab when tabId is given, wid optional) every 100ms until an element appears (wait_for) or disappears (wait_gone).",
     "inputSchema": {
       "type": "object",
       "required": ["op"],
@@ -202,7 +201,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_batch",
-    "description": "Execute a deterministic multi-step background UI sequence (open, navigate, text, close, press, select, fill, wait_for, wait_gone, tree, capture, key, scroll, click_at, sleep) in ONE tool call with zero LLM round trips and zero cursor/focus stealing. Steps after an open automatically target the window (and tabId in mode='tab') it created.",
+    "description": "Execute a deterministic multi-step background UI sequence (open, navigate, text, close, press, select, fill, wait_for, wait_gone, tree, capture, key, scroll, click_at, sleep) in ONE tool call with zero LLM round trips and zero cursor/focus stealing. Steps after an open automatically target the window (and tabId in mode='tab') it created. Pass tabId alone (wid optional) to target a specific tab directly.",
     "inputSchema": {
       "type": "object",
       "required": ["steps"],
@@ -218,6 +217,60 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
           "type": "array",
           "items": {"type": "object"}
         }
+      }
+    }
+  },
+  {
+    "name": "bgcua_parallel",
+    "description": "Execute arbitrary heterogeneous multi-step background UI tasks concurrently across different tabs in the SAME Chrome window, multiple Chrome profiles, Incognito windows, Safari, and other browsers. Configurable maxConcurrency (default 16, max 32). Read-only, sleep, and open ops run lock-free in parallel; mutating tasks serialize FIFO ONLY when sharing the exact same (wid, tabId). Returns results in input order with per-task elapsedMs, aggregate sumTaskMs, speedup, maxConcurrency, laneCount, and strict per-task error isolation.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["tasks"],
+      "properties": {
+        "maxConcurrency": {"type": "integer", "description": "Maximum concurrent lanes (default 16, clamped to 1..32)"},
+        "stopOnError": {"type": "boolean", "description": "Default per-task stopOnError for steps inside a task (default true; never cancels sibling tasks)"},
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {"type": "string", "description": "Optional task identifier"},
+              "wid": {"type": "integer"},
+              "pid": {"type": "integer"},
+              "app": {"type": "string"},
+              "browser": {"type": "string"},
+              "profile": {"type": "string"},
+              "titleContains": {"type": "string"},
+              "tabId": {"type": "string"},
+              "stopOnError": {"type": "boolean"},
+              "op": {"type": "string", "description": "Single-op mode if steps is omitted"},
+              "steps": {"type": "array", "items": {"type": "object"}}
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "bgcua_fanout",
+    "description": "Open N silent non-active background tabs (mode='tab', default) or Dock-tucked windows (mode='window') for a list of URLs, wait for all N loads in parallel, execute optional steps and extraction ('text'|'tree'|'none') concurrently across all N tabs, auto-close opened tabs/host window when closeAfter=true (default), and return all N results in input order with per-tab elapsedMs and aggregate speedup metrics. When mode='tab' and wid is omitted, prefers an owned or non-frontmost window and otherwise spawns a single Dock-tucked background host window so the user's active window/tab is never flashed.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["urls"],
+      "properties": {
+        "urls": {"type": "array", "items": {"type": "string"}, "description": "List of http(s) or browser-internal URLs to open and process concurrently"},
+        "browser": {"type": "string", "description": "Optional browser name or bundle ID (e.g. 'Google Chrome', 'Brave', 'Safari')"},
+        "profile": {"type": "string", "description": "Optional browser profile directory, display name, or email"},
+        "wid": {"type": "integer", "description": "Optional target window ID for mode='tab'"},
+        "mode": {"type": "string", "enum": ["tab", "window"], "description": "tab (default, silent non-active background tabs) or window (Dock-tucked background windows)"},
+        "extract": {"type": "string", "enum": ["text", "tree", "none"], "description": "Content extraction per URL (default 'text')"},
+        "steps": {"type": "array", "items": {"type": "object"}, "description": "Optional steps executed on each tab after load and before extraction"},
+        "closeAfter": {"type": "boolean", "description": "Auto-close opened tabs/windows after extraction (default true)"},
+        "maxChars": {"type": "integer", "description": "Max text characters per tab when extract='text' (default 20000)"},
+        "timeoutMs": {"type": "integer", "description": "Page load timeout per URL in ms (default 15000)"},
+        "maxConcurrency": {"type": "integer", "description": "Maximum concurrent tabs (default 16, clamped to 1..32)"},
+        "stopOnError": {"type": "boolean", "description": "Skip extract if a step fails on that tab (default true; never cancels sibling URLs)"},
+        "allowForeground": {"type": "boolean", "description": "Default false"}
       }
     }
   },
@@ -292,7 +345,7 @@ pub fn dispatch_tool(
     mut state: bgcua.types.BridgeState,
     name: str,
     args: std.json.Value,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bgcua.macos.MacSys } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, bgcua.macos.MacSys } {
     match name {
         "bgcua_profiles" => {
             let browser = bgcua.types.jstr(args, "browser")
@@ -397,6 +450,24 @@ pub fn dispatch_tool(
             bgcua.types.encode_outcomes_json(outcomes)
         }
 
+        "bgcua_parallel" => {
+            let stop_on_error = bgcua.types.jbool(args, "stopOnError") ?? true
+            let max_conc = bgcua.types.ji64(args, "maxConcurrency") ?? bgcua.types.DEFAULT_MAX_CONCURRENCY
+            let .Some(tasks) = bgcua.types.parse_parallel_tasks(args, stop_on_error) else {
+                return "{\"ok\":false,\"error\":\"Invalid tasks array\"}"
+            }
+            let par_res = bgcua.executor.run_parallel(tasks, max_conc)
+            bgcua.types.encode_parallel_result_json(par_res)
+        }
+
+        "bgcua_fanout" => {
+            let .Some(plan) = bgcua.types.parse_fanout_plan(args) else {
+                return "{\"ok\":false,\"error\":\"Invalid fanout arguments (expected urls array, optional mode='tab'|'window', extract='text'|'tree'|'none')\"}"
+            }
+            let fan_res = bgcua.executor.run_fanout(plan)
+            bgcua.types.encode_fanout_result_json(fan_res)
+        }
+
         "bgcua_vcard_seal" => bgcua.vcard_vault.mcp_vcard_seal(args),
 
         "bgcua_vcard_fill" => bgcua.vcard_vault.mcp_vcard_fill(args),
@@ -408,7 +479,7 @@ pub fn dispatch_tool(
 pub fn handle_rpc_line(
     mut state: bgcua.types.BridgeState,
     line: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bgcua.macos.MacSys } {
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, bgcua.macos.MacSys } {
     let trimmed = line.trim()
     if trimmed.is_empty() || trimmed.starts_with("Content-Length:") {
         return .None
@@ -485,7 +556,7 @@ priv fn bytes_to_str_opt(b: std.bytes.Bytes) -> Option<str> {
     try { Option.Some(b.to_str()?) } catch { std.Malformed { .. } => Option.None }
 }
 
-pub fn run_stdio_server(mut state: bgcua.types.BridgeState) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bgcua.macos.MacSys } {
+pub fn run_stdio_server(mut state: bgcua.types.BridgeState) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, bgcua.macos.MacSys } {
     let pending = std.bytes.Bytes.with_capacity(4096u64)
     let chunk = std.bytes.Bytes.with_capacity(4096u64)
 
