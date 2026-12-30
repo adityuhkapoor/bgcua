@@ -642,3 +642,20 @@ test "trailing async focus guard cancellation, third-app stop rule, and new-wind
         assert bgcua.macos.MacSys.ax_label_opens_new_window("AXStaticText", "Opens in a new window", "") == 0i32
     }
 }
+
+test "executor extracts openedPopupUrl and openInBgTabUrl cleanly" {
+    let p_blank = std.json.Value.parse("{\"ok\":true,\"method\":\"js_click\",\"openInBgTabUrl\":\"https://sa.www4.irs.gov/transcript/2025.pdf\"}")?
+    assert bgcua.executor.extract_bg_tab_url(p_blank) is .Some(u1) && u1 == "https://sa.www4.irs.gov/transcript/2025.pdf"
+
+    let p_popup = std.json.Value.parse("{\"ok\":true,\"method\":\"js_click\",\"openedPopupUrl\":\"https://sa.www4.irs.gov/popup.pdf\"}")?
+    assert bgcua.executor.extract_bg_tab_url(p_popup) is .Some(u2) && u2 == "https://sa.www4.irs.gov/popup.pdf"
+
+    let p_both = std.json.Value.parse("{\"ok\":true,\"openedPopupUrl\":\"https://example.com/dyn\",\"openInBgTabUrl\":\"https://example.com/static\"}")?
+    assert bgcua.executor.extract_bg_tab_url(p_both) is .Some(u3) && u3 == "https://example.com/dyn"
+
+    let p_empty = std.json.Value.parse("{\"ok\":true,\"openedPopupUrl\":\"\",\"openInBgTabUrl\":\"\"}")?
+    assert bgcua.executor.extract_bg_tab_url(p_empty).is_none()
+
+    let p_none = std.json.Value.parse("{\"ok\":true,\"method\":\"js_click\"}")?
+    assert bgcua.executor.extract_bg_tab_url(p_none).is_none()
+}
