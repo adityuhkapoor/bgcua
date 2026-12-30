@@ -4209,9 +4209,45 @@ uint64_t bgcua_sys_tab_act(
         NSString *val = nsstr_from_slice(val_ptr, val_len);
         NSString *keyName = nsstr_from_slice(key_ptr, key_len);
 
+        // For op=upload, read local file paths on the host and pass base64 payloads into DataTransfer.
+        NSString *uploadJson = @"[]";
+        if ([op isEqualToString:@"upload"]) {
+            NSArray<NSString *> *paths = [val componentsSeparatedByString:@"\n"];
+            NSMutableArray *items = [NSMutableArray array];
+            for (NSString *rawPath in paths) {
+                NSString *p = [rawPath stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (p.length == 0) continue;
+                NSData *data = [NSData dataWithContentsOfFile:p];
+                if (!data) {
+                    return buf_store_json(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Failed to read file: %@", p] });
+                }
+                NSString *ext = p.pathExtension.lowercaseString ?: @"";
+                NSString *mime = @"application/octet-stream";
+                if ([ext isEqualToString:@"jpg"] || [ext isEqualToString:@"jpeg"]) mime = @"image/jpeg";
+                else if ([ext isEqualToString:@"png"]) mime = @"image/png";
+                else if ([ext isEqualToString:@"webp"]) mime = @"image/webp";
+                else if ([ext isEqualToString:@"gif"]) mime = @"image/gif";
+                else if ([ext isEqualToString:@"heic"]) mime = @"image/heic";
+                else if ([ext isEqualToString:@"heif"]) mime = @"image/heif";
+                else if ([ext isEqualToString:@"pdf"]) mime = @"application/pdf";
+                else if ([ext isEqualToString:@"txt"]) mime = @"text/plain";
+                else if ([ext isEqualToString:@"csv"]) mime = @"text/csv";
+                [items addObject:@{
+                    @"name": p.lastPathComponent ?: @"upload.bin",
+                    @"mime": mime,
+                    @"b64": [data base64EncodedStringWithOptions:0],
+                }];
+            }
+            if (items.count == 0) {
+                return buf_store_json(@{ @"ok": @NO, @"error": @"No file paths provided for op=upload" });
+            }
+            NSData *jd = [NSJSONSerialization dataWithJSONObject:items options:0 error:nil];
+            if (jd) uploadJson = [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] ?: @"[]";
+        }
+
         NSString *js = [NSString stringWithFormat:
-            @"(() => {"
-            @"  const op = %@, wantRole = %@.toLowerCase(), wantText = %@.toLowerCase(), wantExact = %@.toLowerCase(), nth = %d, val = %@, vx = %f, vy = %f, dx = %d, dy = %d, keyName = %@;"
+            @"(() => { try {"
+            @"  const op = %@, wantRole = %@.toLowerCase(), wantText = %@.toLowerCase(), wantExact = %@.toLowerCase(), nth = %d, val = %@, vx = %f, vy = %f, dx = %d, dy = %d, keyName = %@, uploadFiles = %@;"
             @"  const roleOf = (el) => {"
             @"    const r = (el.getAttribute('role') || '').toLowerCase();"
             @"    if (r) return 'ax' + r;"
@@ -4224,19 +4260,89 @@ uint64_t bgcua_sys_tab_act(
             @"    return 'ax' + tag;"
             @"  };"
             @"  const labelOf = (el) => ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.innerText || el.textContent || '') + ' ' + (el.value || '')).trim();"
-            @"  const findTarget = () => {"
-            @"    const parts = wantText.includes('|') ? wantText.split('|').filter(Boolean) : [];"
-            @"    const all = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role],[tabindex],h1,h2,h3,div,span,p,li,td,th,label'));"
-            @"    let idx = 0;"
-            @"    for (const el of all) {"
-            @"      if (wantRole) { const er = roleOf(el); if (!er.includes(wantRole.replace(/^ax/, ''))) continue; }"
-            @"      const lbl = labelOf(el).toLowerCase();"
-            @"      if (wantExact && lbl !== wantExact && (el.getAttribute('aria-label')||'').toLowerCase() !== wantExact && (el.innerText||'').trim().toLowerCase() !== wantExact) continue;"
-            @"      if (wantText) { const hit = lbl.includes(wantText) || (parts.length > 1 && parts.some(p => lbl.includes(p))); if (!hit) continue; }"
-            @"      if (idx === nth) return el;"
-            @"      idx++;"
+            @"  const isEditable = (el) => {"
+            @"    if (!el) return false;"
+            @"    if (el.isContentEditable) return true;"
+            @"    if (el.tagName === 'TEXTAREA') return true;"
+            @"    if (el.tagName === 'INPUT' && !['hidden','checkbox','radio','submit','button','file'].includes((el.type||'text').toLowerCase())) return true;"
+            @"    return false;"
+            @"  };"
+            @"  const editableSel = 'input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=submit]):not([type=button]):not([type=file]), textarea, [contenteditable=\"true\"]';"
+            @"  const resolveEditable = (el) => {"
+            @"    if (!el) return null;"
+            @"    if (isEditable(el)) return el;"
+            @"    if (el.tagName === 'LABEL') {"
+            @"      if (el.control && isEditable(el.control)) return el.control;"
+            @"      if (el.htmlFor) { const f = document.getElementById(el.htmlFor); if (isEditable(f)) return f; }"
+            @"    }"
+            @"    const inner = el.querySelector?.(editableSel);"
+            @"    if (inner) return inner;"
+            @"    let cur = el.parentElement;"
+            @"    for (let depth = 0; cur && depth < 4; depth++, cur = cur.parentElement) {"
+            @"      const sib = cur.querySelector?.(editableSel);"
+            @"      if (sib) return sib;"
             @"    }"
             @"    return null;"
+            @"  };"
+            @"  const findFillTarget = () => {"
+            @"    const parts = wantText.includes('|') ? wantText.split('|').filter(Boolean) : [];"
+            @"    const matches = (s) => {"
+            @"      const low = (s || '').trim().toLowerCase();"
+            @"      if (!low) return false;"
+            @"      if (wantExact) return low === wantExact;"
+            @"      if (wantText) return low.includes(wantText) || (parts.length > 1 && parts.some(p => low.includes(p)));"
+            @"      return true;"
+            @"    };"
+            @"    const editables = Array.from(document.querySelectorAll(editableSel));"
+            @"    let idx = 0;"
+            @"    for (const el of editables) {"
+            @"      if (wantRole) { const er = roleOf(el); if (!er.includes(wantRole.replace(/^ax/, ''))) continue; }"
+            @"      const lblId = el.getAttribute('aria-labelledby');"
+            @"      const lblText = lblId ? (document.getElementById(lblId)?.innerText || '') : '';"
+            @"      const assocLbl = el.id ? (document.querySelector('label[for=\"' + CSS.escape(el.id) + '\"]')?.innerText || '') : '';"
+            @"      const wrapLbl = el.closest('label')?.innerText || '';"
+            @"      const candidates = [el.getAttribute('aria-label'), el.getAttribute('placeholder'), lblText, assocLbl, wrapLbl, el.name, el.id];"
+            @"      if (candidates.some(matches)) {"
+            @"        if (idx === nth) return el;"
+            @"        idx++;"
+            @"      }"
+            @"    }"
+            @"    const labels = Array.from(document.querySelectorAll('label, span, p, div, h2, h3, h4'));"
+            @"    const leafLabels = labels.filter(el => {"
+            @"      const txt = (el.innerText || '').trim();"
+            @"      if (!txt || txt.length > 120 || !matches(txt)) return false;"
+            @"      return !Array.from(el.children).some(ch => matches(ch.innerText || ''));"
+            @"    });"
+            @"    idx = 0;"
+            @"    for (const el of leafLabels) {"
+            @"      const ed = resolveEditable(el);"
+            @"      if (ed) {"
+            @"        if (idx === nth) return ed;"
+            @"        idx++;"
+            @"      }"
+            @"    }"
+            @"    return null;"
+            @"  };"
+            @"  const findTarget = () => {"
+            @"    if (op === 'fill') return findFillTarget();"
+            @"    const parts = wantText.includes('|') ? wantText.split('|').filter(Boolean) : [];"
+            @"    const textMatches = (el) => {"
+            @"      const lbl = labelOf(el).toLowerCase();"
+            @"      if (wantExact) return lbl === wantExact || (el.getAttribute('aria-label')||'').toLowerCase() === wantExact || (el.innerText||'').trim().toLowerCase() === wantExact;"
+            @"      if (wantText) return lbl.includes(wantText) || (parts.length > 1 && parts.some(p => lbl.includes(p)));"
+            @"      return true;"
+            @"    };"
+            @"    const roleMatches = (el) => !wantRole || roleOf(el).includes(wantRole.replace(/^ax/, ''));"
+            @"    const interactive = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role=button],[role=link],[role=option],[role=menuitem],[role=menuitemradio],[role=combobox],[role=checkbox],[role=radio],[role=tab],[tabindex]'));"
+            @"    const pickFrom = (list) => {"
+            @"      const matches = list.filter(el => roleMatches(el) && textMatches(el));"
+            @"      const leaf = matches.filter(el => !matches.some(other => other !== el && el.contains(other)));"
+            @"      return leaf[nth] || matches[nth] || null;"
+            @"    };"
+            @"    const hit = pickFrom(interactive);"
+            @"    if (hit) return hit;"
+            @"    const all = Array.from(document.querySelectorAll('[role],h1,h2,h3,div,span,p,li,td,th,label'));"
+            @"    return pickFrom(all);"
             @"  };"
             @"  if (op === 'scroll') { window.scrollBy(-dx, -dy); return JSON.stringify({ok: true, method: 'js_scroll', scrollY: Math.round(window.scrollY)}); }"
             @"  if (op === 'click_at') { const el = document.elementFromPoint(vx, vy); if (!el) return JSON.stringify({ok: false, error: 'no element at point'}); el.focus?.(); el.click(); return JSON.stringify({ok: true, method: 'js_click_at', tag: el.tagName}); }"
@@ -4248,12 +4354,42 @@ uint64_t bgcua_sys_tab_act(
             @"    if (k === 'Enter' && el.form) { if (el.form.requestSubmit) el.form.requestSubmit(); else el.form.submit(); }"
             @"    return JSON.stringify({ok: true, method: 'js_key'});"
             @"  }"
-            @"  const el = findTarget();"
-            @"  if (!el) return JSON.stringify({ok: false, found: false, error: 'Element not found in tab'});"
-            @"  if (op === 'find') return JSON.stringify({ok: true, found: true, role: roleOf(el), text: labelOf(el).slice(0, 120)});"
-            @"  if (op === 'press' || op === 'select') { el.scrollIntoView({block: 'center'}); el.focus?.(); el.click(); return JSON.stringify({ok: true, method: 'js_click', role: roleOf(el)}); }"
+            @"  if (op === 'upload') {"
+            @"    const inputs = Array.from(document.querySelectorAll('input[type=\"file\"]'));"
+            @"    let target = null;"
+            @"    if (wantText || wantExact) {"
+            @"      const parts = wantText.includes('|') ? wantText.split('|').filter(Boolean) : [];"
+            @"      let idx = 0;"
+            @"      for (const inp of inputs) {"
+            @"        const lbl = (labelOf(inp) + ' ' + (inp.id || '') + ' ' + (inp.name || '') + ' ' + (inp.accept || '')).toLowerCase();"
+            @"        const hit = wantExact ? (lbl.includes(wantExact) || inp.id.toLowerCase() === wantExact) : (lbl.includes(wantText) || (parts.length > 1 && parts.some(p => lbl.includes(p))));"
+            @"        if (!hit) continue;"
+            @"        if (idx === nth) { target = inp; break; }"
+            @"        idx++;"
+            @"      }"
+            @"    } else {"
+            @"      target = inputs[nth] || inputs[0] || null;"
+            @"    }"
+            @"    if (!target) return JSON.stringify({ok: false, error: 'No matching <input type=file> found in tab'});"
+            @"    const dt = new DataTransfer();"
+            @"    for (const f of uploadFiles) {"
+            @"      const bin = atob(f.b64);"
+            @"      const bytes = new Uint8Array(bin.length);"
+            @"      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);"
+            @"      dt.items.add(new File([bytes], f.name, {type: f.mime}));"
+            @"    }"
+            @"    target.files = dt.files;"
+            @"    target.dispatchEvent(new Event('input', {bubbles: true}));"
+            @"    target.dispatchEvent(new Event('change', {bubbles: true}));"
+            @"    return JSON.stringify({ok: true, method: 'js_upload', files: dt.files.length, targetId: target.id || ''});"
+            @"  }"
+            @"  const rawEl = findTarget();"
+            @"  if (!rawEl) return JSON.stringify({ok: false, found: false, error: 'Element not found in tab'});"
+            @"  if (op === 'find') return JSON.stringify({ok: true, found: true, role: roleOf(rawEl), text: labelOf(rawEl).slice(0, 120)});"
+            @"  if (op === 'press' || op === 'select') { rawEl.scrollIntoView({block: 'center'}); rawEl.focus?.(); rawEl.click(); return JSON.stringify({ok: true, method: 'js_click', role: roleOf(rawEl)}); }"
             @"  if (op === 'fill') {"
-            @"    el.scrollIntoView({block: 'center'}); el.focus();"
+            @"    const el = resolveEditable(rawEl);"
+            @"    if (!el) return JSON.stringify({ok: false, error: 'Matched element is not editable: ' + rawEl.tagName});"
             @"    if (el.isContentEditable) { el.textContent = val; }"
             @"    else {"
             @"      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
@@ -4265,12 +4401,14 @@ uint64_t bgcua_sys_tab_act(
             @"    return JSON.stringify({ok: true, method: 'js_fill', role: roleOf(el)});"
             @"  }"
             @"  return JSON.stringify({ok: false, error: 'unsupported tab op: ' + op});"
-            @"})()",
+            @"} catch (e) { return JSON.stringify({ok: false, error: String(e)}); } })()",
             bg_js_literal(op), bg_js_literal(role), bg_js_literal(text), bg_js_literal(exact),
-            nth, bg_js_literal(val), vx, vy, delta_x, delta_y, bg_js_literal(keyName)];
+            nth, bg_js_literal(val), vx, vy, delta_x, delta_y, bg_js_literal(keyName), uploadJson];
 
         BOOL isMutatingTabOp = [op isEqualToString:@"press"] ||
             [op isEqualToString:@"select"] ||
+            [op isEqualToString:@"fill"] ||
+            [op isEqualToString:@"upload"] ||
             [op isEqualToString:@"click_at"] ||
             [op isEqualToString:@"key"];
         BgAxGuardScope scope;
