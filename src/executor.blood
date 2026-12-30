@@ -270,6 +270,15 @@ priv fn resolve_target_element(
     bgcua.macos.parse_ax_hit(raw)
 }
 
+pub fn is_popup_button_role(role: str, node_json: str) -> bool {
+    let r = bgcua.types.to_ascii_lower(role)
+    if r == "axpopupbutton" || r == "popupbutton" {
+        return true
+    }
+    let nj = bgcua.types.to_ascii_lower(node_json)
+    nj.contains("\"role\":\"axpopupbutton\"") || nj.contains("\"role\": \"axpopupbutton\"")
+}
+
 priv fn do_ax_press(el_handle: u64) -> (bool, str, i64) needs { bgcua.macos.MacSys } {
     let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.ax_press(el_handle)) else {
         return (false, "AXPress", -25200i64)
@@ -1006,6 +1015,37 @@ priv fn run_resolved_at(
 
             let mode = req.delivery ?? "auto"
             let want_special_click = (req.right ?? false) || (req.double_click ?? false)
+
+            // Guard AXPopUpButton (<select>) on background browser windows: native AppKit popup menus force Chrome
+            // to activate/surface over the user's screen! Auto-route via DOM JS when value is provided, else refuse.
+            if bgcua.browser.is_browser(win) && is_popup_button_role(req.role ?? "", hit.info_json) {
+                let is_bg = match snapshot_front() {
+                    .Some(f) => f.pid != win.pid || (win.wid > 0u32 && f.wid != win.wid),
+                    .None => false,
+                }
+                if is_bg {
+                    let opt_val = req.value ?? ""
+                    if !opt_val.is_empty() {
+                        let js_res = try_tab_js_act_at(
+                            home, win, resolved_as_win, "", "select",
+                            req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
+                            opt_val, 0.0, 0.0, 0i32, 0i32, "",
+                        )
+                        if js_res.ok {
+                            let a_id = js_res.after_active_tab_id.clone()
+                            let s_wid = js_res.spawned_wid
+                            return (finish_tab_act_outcome(home, req.op, win, .None, js_res, .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())), req.timeout_ms ?? 15000i64, timer), a_id, s_wid)
+                        }
+                    }
+                    return (bgcua.types.ActionOutcome {
+                        op: req.op.clone(), ok: false, elapsed_ms: elapsed_ms(timer),
+                        method: .None,
+                        message: .Some("Refused AXPress on AXPopUpButton in background browser window (native AppKit menu forces foreground activation). Pass value=<option> with op=fill/select to select via DOM JS with zero focus steal."),
+                        node_json: .Some(bgcua.redact.redact_tree_json(hit.info_json.clone())),
+                        tree_json: .None, capture_json: .None, window: .None, tab_id: .None, text: .None, truncated: .None, has_shadow_dom: .None, shadow_root_count: .None, foreground_leak: .None, error_code: .None, leak_json: .None,
+                    }, "", 0u32)
+                }
+            }
 
             // Direct AXPress first (trusted click, 0ms focus steal, immune to same-PID occlusion!)
             if mode == "ax" || (mode == "auto" && !want_special_click) {

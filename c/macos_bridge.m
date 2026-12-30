@@ -1560,24 +1560,47 @@ static void bg_ax_guard_end(BgAxGuardScope *s, useconds_t settle_us) {
     bg_ax_guard_end_adaptive(s, settle_us, settle_us, 0);
 }
 
+static int32_t bg_should_block_ax_popup_menu(
+    int32_t is_browser,
+    int32_t is_background,
+    NSString *role,
+    NSString *action
+) {
+    if (!is_browser || !is_background) return 0;
+    if (action.length > 0 && [action isEqualToString:(NSString *)kAXShowMenuAction]) return 1;
+    if (role.length > 0 && [role isEqualToString:@"AXPopUpButton"]) return 1;
+    return 0;
+}
+
 uint64_t bgcua_sys_ax_press(uint64_t el_handle) {
     @autoreleasepool {
         AXUIElementRef el = ax_get_handle_retained(el_handle);
         if (!el) return buf_store_json(@{ @"ok": @NO, @"error": @(-25200) });
         BgAxGuardScope scope;
         bg_ax_guard_begin(&scope, el);
+        NSString *elRole = ax_copy_string(el, kAXRoleAttribute) ?: @"";
+        BOOL isBackground = (scope.prev.valid && scope.prev.pid > 0 &&
+            (scope.prev.pid != scope.targetPid || (scope.targetWid > 0 && scope.prev.wid != scope.targetWid)));
+        if (bg_should_block_ax_popup_menu(scope.isBrowser ? 1 : 0, isBackground ? 1 : 0, elRole, (NSString *)kAXPressAction)) {
+            CFRelease(el);
+            bg_ax_guard_end(&scope, 0);
+            return buf_store_json(@{
+                @"ok": @NO,
+                @"error": @(-25204),
+                @"popupMenuBlocked": @YES,
+                @"message": @"Refused AXPress on background browser AXPopUpButton (native AppKit popup menu forces foreground activation). Pass value=<option> with op=fill/select to select via DOM JS with zero focus steal.",
+            });
+        }
         BOOL mayOpenNewWin = scope.isBrowser ? bg_ax_element_opens_new_window(el) : NO;
         useconds_t minSettle = mayOpenNewWin ? 450000 : 250000;
         useconds_t maxSettle = mayOpenNewWin ? 1200000 : 600000;
         useconds_t extSettle = mayOpenNewWin ? 200000 : 150000;
         NSArray<NSString *> *actions = ax_copy_actions(el);
-        NSArray<NSString *> *preferred = @[
-            (NSString *)kAXPressAction,
-            (NSString *)kAXConfirmAction,
-            (NSString *)kAXPickAction,
-            (NSString *)kAXShowMenuAction
-        ];
+        NSArray<NSString *> *preferred = isBackground && scope.isBrowser
+            ? @[(NSString *)kAXPressAction, (NSString *)kAXConfirmAction, (NSString *)kAXPickAction]
+            : @[(NSString *)kAXPressAction, (NSString *)kAXConfirmAction, (NSString *)kAXPickAction, (NSString *)kAXShowMenuAction];
         for (NSString *act in preferred) {
+            if (bg_should_block_ax_popup_menu(scope.isBrowser ? 1 : 0, isBackground ? 1 : 0, elRole, act)) continue;
             if ([actions containsObject:act]) {
                 AXError err = AXUIElementPerformAction(el, (__bridge CFStringRef)act);
                 if (err == kAXErrorSuccess) {
@@ -5158,6 +5181,8 @@ uint64_t bgcua_sys_browser_open(
             if (profileDir.length > 0) {
                 [argObjs addObject:[NSString stringWithFormat:@"--profile-directory=%@", profileDir]];
             }
+            [argObjs addObject:[NSString stringWithFormat:@"--window-position=%lld,%lld", llround(x), llround(y)]];
+            [argObjs addObject:[NSString stringWithFormat:@"--window-size=%lld,%lld", llround(w), llround(h)]];
             [argObjs addObject:@"--new-window"];
             [argObjs addObject:url];
 
@@ -5241,7 +5266,7 @@ uint64_t bgcua_sys_browser_open(
                 }
             }
             if (newWid != 0) break;
-            usleep(2000);
+            usleep(1000);
         }
 
         if (newWid == 0) {
@@ -5349,6 +5374,20 @@ uint64_t bgcua_sys_browser_open(
         // Final z-order & focus verification before stopping the guard (closes paint-time raise/flash gap,
         // including when the frontmost app has wid == 0 such as Finder/loginwindow).
         bg_finalize_guarded_browser_op(prevFocus, browserPid, appName, newWid, newAsWinId, prevAsWinId, &guard);
+        if (prevFocus.valid && browserPid > 0 && prevFocus.pid != browserPid) {
+            uint32_t prevTopB = 0;
+            bg_inspect_window_order(browserPid, prevFocus.wid, newWid, &prevTopB, NULL);
+            bg_trailing_guard_start(
+                prevFocus,
+                (int32_t)browserPid,
+                newWid,
+                prevTopB,
+                1,
+                guard.beforeWidsArr,
+                guard.beforeWidsCount,
+                2500000
+            );
+        }
 
         bg_focus_guard_stop(&guard);
         return buf_store_json(@{
@@ -6568,12 +6607,38 @@ uint64_t bgcua_sys_tab_act(
             @"    if (k === 'Enter' && el.form) { if (el.form.requestSubmit) el.form.requestSubmit(); else el.form.submit(); }"
             @"    return JSON.stringify({ok: true, method: 'js_key'});"
             @"  }"
+            @"  const selectOptionInEl = (sel, wantRaw) => {"
+            @"    const want = String(wantRaw || '').trim().toLowerCase();"
+            @"    const opts = Array.from(sel.options || sel.querySelectorAll('option') || []);"
+            @"    if (!opts.length) return { ok: false, error: 'select has no options' };"
+            @"    let match = opts.find(o => String(o.value || '').trim().toLowerCase() === want)"
+            @"      || opts.find(o => String(o.textContent || o.label || '').trim().toLowerCase() === want)"
+            @"      || opts.find(o => String(o.textContent || o.label || '').trim().toLowerCase().includes(want) || String(o.value || '').trim().toLowerCase().includes(want));"
+            @"    if (!match) return { ok: false, error: 'option not found: ' + wantRaw };"
+            @"    const idx = opts.indexOf(match);"
+            @"    const proto = typeof HTMLSelectElement !== 'undefined' ? HTMLSelectElement.prototype : null;"
+            @"    const setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;"
+            @"    if (setter) setter.call(sel, match.value); else sel.value = match.value;"
+            @"    if (idx >= 0) sel.selectedIndex = idx;"
+            @"    sel.dispatchEvent(new Event('input', {bubbles: true, composed: true}));"
+            @"    sel.dispatchEvent(new Event('change', {bubbles: true, composed: true}));"
+            @"    return { ok: true, method: 'js_select_option', value: match.value, text: (match.textContent || '').trim().slice(0, 120) };"
+            @"  };"
             @"  if (op === 'fill') {"
             @"    const found = findFillTarget();"
             @"    if (!found.target) {"
+            @"      const selCand = findTarget();"
+            @"      if (selCand && (selCand.tagName || '').toUpperCase() === 'SELECT') {"
+            @"        const sr = selectOptionInEl(selCand, val);"
+            @"        return JSON.stringify(Object.assign(sr, {role: 'axpopupbutton', tag: 'select'}));"
+            @"      }"
             @"      return JSON.stringify({ok: false, found: found.anyMatched, error: found.anyMatched ? 'Matched element is not editable (no input, textarea, or contenteditable resolved)' : 'Element not found in tab'});"
             @"    }"
             @"    const target = found.target;"
+            @"    if ((target.tagName || '').toUpperCase() === 'SELECT') {"
+            @"      const sr = selectOptionInEl(target, val);"
+            @"      return JSON.stringify(Object.assign(sr, {role: 'axpopupbutton', tag: 'select'}));"
+            @"    }"
             @"    if (typeof target.scrollIntoView === 'function') target.scrollIntoView({block: 'center'});"
             @"    if (typeof target.focus === 'function') target.focus();"
             @"    target.dispatchEvent(new Event('beforeinput', {bubbles: true, cancelable: true, composed: true}));"
@@ -6594,11 +6659,25 @@ uint64_t bgcua_sys_tab_act(
             @"  if (op === 'find') return JSON.stringify({ok: true, found: true, role: roleOf(matched), tag: matched.tagName, text: labelOf(matched).slice(0, 120)});"
             @"  if (op === 'press') {"
             @"    const el = unwrapShadowInteractive(promoteToInteractive(matched));"
+            @"    if ((el.tagName || '').toUpperCase() === 'SELECT') {"
+            @"      if (val) {"
+            @"        const sr = selectOptionInEl(el, val);"
+            @"        return JSON.stringify(Object.assign(sr, {role: 'axpopupbutton', tag: 'select'}));"
+            @"      }"
+            @"      return JSON.stringify({ok: false, popupMenuBlocked: true, error: 'Refused click on <select> in background tab (native popup menu can steal focus). Pass value=<option> to select via DOM JS.'});"
+            @"    }"
             @"    const popup = clickWithPopupCapture(el, true, NaN, NaN);"
             @"    return JSON.stringify(Object.assign({ok: true, method: 'js_click', role: roleOf(el), tag: el.tagName, text: labelOf(el).slice(0, 120)}, popup));"
             @"  }"
             @"  if (op === 'select') {"
             @"    const el = unwrapShadowInteractive(promoteToInteractive(matched));"
+            @"    if ((el.tagName || '').toUpperCase() === 'SELECT') {"
+            @"      if (val) {"
+            @"        const sr = selectOptionInEl(el, val);"
+            @"        return JSON.stringify(Object.assign(sr, {role: 'axpopupbutton', tag: 'select'}));"
+            @"      }"
+            @"      return JSON.stringify({ok: false, popupMenuBlocked: true, error: 'Refused click on <select> in background tab (native popup menu can steal focus). Pass value=<option> to select via DOM JS.'});"
+            @"    }"
             @"    if (typeof el.scrollIntoView === 'function') el.scrollIntoView({block: 'center'});"
             @"    fireClick(el, NaN, NaN);"
             @"    return JSON.stringify({ok: true, method: 'js_click', role: roleOf(el), tag: el.tagName, text: labelOf(el).slice(0, 120)});"
@@ -7154,6 +7233,91 @@ uint64_t bgcua_sys_match_as_win_id_json(
         }
         NSString *hit = bg_match_as_win_id_from_lists(asWins, cgWins, targetCg, title) ?: @"";
         return buf_store_nsdata([hit dataUsingEncoding:NSUTF8StringEncoding]);
+    }
+}
+
+int32_t bgcua_sys_owned_write_atomic(
+    const uint8_t *path_ptr, size_t path_len,
+    const uint8_t *data_ptr, size_t data_len
+) {
+    @autoreleasepool {
+        NSString *path = nsstr_from_slice(path_ptr, path_len);
+        if (path.length == 0) return 0;
+        NSString *dir = [path stringByDeletingLastPathComponent];
+        NSString *lockKey = [NSString stringWithFormat:@"owned:%@", path];
+        BgResLock lk = bg_res_lock_acquire([lockKey UTF8String]);
+        NSError *dirErr = nil;
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:&dirErr];
+        NSString *tmpPath = [NSString stringWithFormat:@"%@/.tmp.%d.%llu",
+            dir, (int)getpid(), (unsigned long long)arc4random()];
+        int fd = open([tmpPath fileSystemRepresentation], O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        int ok = 0;
+        if (fd >= 0) {
+            size_t off = 0;
+            int wOk = 1;
+            while (off < data_len) {
+                ssize_t n = write(fd, data_ptr + off, data_len - off);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    wOk = 0;
+                    break;
+                }
+                off += (size_t)n;
+            }
+            if (wOk && fsync(fd) == 0) {
+                if (close(fd) == 0) {
+                    if (rename([tmpPath fileSystemRepresentation], [path fileSystemRepresentation]) == 0) {
+                        ok = 1;
+                    }
+                }
+            } else {
+                close(fd);
+            }
+            if (!ok) unlink([tmpPath fileSystemRepresentation]);
+        }
+        bg_res_lock_release(&lk);
+        return ok;
+    }
+}
+
+uint64_t bgcua_sys_owned_read(const uint8_t *path_ptr, size_t path_len) {
+    @autoreleasepool {
+        NSString *path = nsstr_from_slice(path_ptr, path_len);
+        if (path.length == 0) return 0;
+        NSString *lockKey = [NSString stringWithFormat:@"owned:%@", path];
+        BgResLock lk = bg_res_lock_acquire([lockKey UTF8String]);
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        bg_res_lock_release(&lk);
+        if (!data) return 0;
+        return buf_store_nsdata(data);
+    }
+}
+
+int32_t bgcua_sys_owned_remove(const uint8_t *path_ptr, size_t path_len) {
+    @autoreleasepool {
+        NSString *path = nsstr_from_slice(path_ptr, path_len);
+        if (path.length == 0) return 0;
+        NSString *lockKey = [NSString stringWithFormat:@"owned:%@", path];
+        BgResLock lk = bg_res_lock_acquire([lockKey UTF8String]);
+        int rc = unlink([path fileSystemRepresentation]);
+        bg_res_lock_release(&lk);
+        return (rc == 0) ? 1 : 0;
+    }
+}
+
+int32_t bgcua_sys_should_block_ax_popup_menu(
+    int32_t is_browser,
+    int32_t is_background,
+    const uint8_t *role_ptr, size_t role_len,
+    const uint8_t *action_ptr, size_t action_len
+) {
+    @autoreleasepool {
+        NSString *role = nsstr_from_slice(role_ptr, role_len);
+        NSString *action = nsstr_from_slice(action_ptr, action_len);
+        return bg_should_block_ax_popup_menu(is_browser, is_background, role, action);
     }
 }
 

@@ -1219,3 +1219,49 @@ test "cli flag parsing parity for --tab-id/--tabId/--wid and multi-pid osa fail-
         assert same_pid_leak is .Some(k2) && k2 == "same_pid_window_raised"
     }
 }
+
+test "AXPopUpButton/AXShowMenu background browser block and flock-safe concurrent ownership ledger" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bgcua.macos.MacSys } {
+        // 1. Native AppKit popup menus are blocked on background browser windows
+        assert bgcua.macos.MacSys.should_block_ax_popup_menu(1i32, 1i32, "AXPopUpButton", "AXPress") == 1i32
+        assert bgcua.macos.MacSys.should_block_ax_popup_menu(1i32, 1i32, "AXButton", "AXShowMenu") == 1i32
+        assert bgcua.macos.MacSys.should_block_ax_popup_menu(1i32, 1i32, "AXButton", "AXPress") == 0i32
+        assert bgcua.macos.MacSys.should_block_ax_popup_menu(1i32, 0i32, "AXPopUpButton", "AXPress") == 0i32
+        assert bgcua.macos.MacSys.should_block_ax_popup_menu(0i32, 1i32, "AXPopUpButton", "AXPress") == 0i32
+
+        // 2. Executor popup role detection matches both explicit role and AX node JSON
+        assert bgcua.executor.is_popup_button_role("AXPopUpButton", "{}") == true
+        assert bgcua.executor.is_popup_button_role("popupbutton", "{}") == true
+        assert bgcua.executor.is_popup_button_role("", "{\"id\":\"e7\",\"role\":\"AXPopUpButton\",\"title\":\"Select state\"}") == true
+        assert bgcua.executor.is_popup_button_role("", "{\"id\":\"e8\",\"role\": \"AXPopUpButton\"}") == true
+        assert bgcua.executor.is_popup_button_role("AXButton", "{\"id\":\"e9\",\"role\":\"AXButton\",\"title\":\"Submit\"}") == false
+
+        // 3. 16-thread concurrent flock-safe ownership write/read/remove never loses or corrupts records
+        let home = std.sys.Env.var("HOME") ?? "/tmp"
+        let tok = bgcua.macos.random_token8()
+        let test_dir = "$home/Library/Caches/bgcua/test-owned-$tok"
+        let oks: Vec<bool> = std.tasks.for_n_bounded(16u64, 16u64, |idx: u64| -> bool {
+            let wid = 900000u32 + idx.to_u32()
+            let path = "$test_dir/$wid.json"
+            let iter: i32 = 0i32
+            while iter < 10i32 {
+                let payload = "{\"wid\":$wid,\"pid\":4845,\"iter\":$iter,\"asWindowId\":\"100$idx\"}"
+                if bgcua.macos.MacSys.owned_write_atomic(path, payload) == 0i32 { return false }
+                let .Some(read_back) = bgcua.macos.take_buf(bgcua.macos.MacSys.owned_read(path)) else { return false }
+                if read_back != payload { return false }
+                let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(read_back)?) } catch { std.json.Bad { .. } => Option.None }
+                let .Some(pv) = parsed_opt else { return false }
+                if (bgcua.types.ju32(pv, "wid") ?? 0u32) != wid { return false }
+                iter = iter + 1i32
+            }
+            if bgcua.macos.MacSys.owned_remove(path) == 0i32 { return false }
+            if bgcua.macos.MacSys.owned_read(path) != 0u64 { return false }
+            true
+        })
+        assert oks.len() == 16u64
+        for ok in oks {
+            assert ok
+        }
+        let _ = try { std.sys.Fs.remove_tree(test_dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}

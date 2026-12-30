@@ -57,9 +57,9 @@ priv fn owned_tab_file_for(home: str, tab_id: str) -> str {
     "$dir/$tab_id.json"
 }
 
-pub fn read_owned_at(home: str, win: bgcua.types.WindowInfo) -> Option<OwnedRecord> needs { std.sys.Fs } {
+pub fn read_owned_at(home: str, win: bgcua.types.WindowInfo) -> Option<OwnedRecord> needs { std.sys.Fs, bgcua.macos.MacSys } {
     let path = owned_file_for(home, win.wid)
-    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => { return .None } }
+    let .Some(text) = bgcua.macos.take_buf(bgcua.macos.MacSys.owned_read(path)) else { return .None }
     let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { return .None } }
     let .Some(wid) = bgcua.types.ju32(v, "wid") else { return .None }
     let .Some(pid) = bgcua.types.ji32(v, "pid") else { return .None }
@@ -81,30 +81,22 @@ pub fn read_owned_at(home: str, win: bgcua.types.WindowInfo) -> Option<OwnedReco
     })
 }
 
-pub fn read_owned(win: bgcua.types.WindowInfo) -> Option<OwnedRecord> needs { std.sys.Env, std.sys.Fs } {
+pub fn read_owned(win: bgcua.types.WindowInfo) -> Option<OwnedRecord> needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } {
     read_owned_at(std.sys.Env.var("HOME") ?? "/tmp", win)
 }
 
-priv fn write_owned_at(home: str, rec: OwnedRecord) needs { std.sys.Fs } fails { BrowserFailure } {
-    let dir = owned_dir_for(home)
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-    } catch {
-        std.sys.IoError { .. } => { fail BrowserFailure { message: "Failed to create cache directory $dir" } }
-    }
+priv fn write_owned_at(home: str, rec: OwnedRecord) needs { std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
     let path = owned_file_for(home, rec.wid)
     let json = "{\"wid\":${rec.wid},\"pid\":${rec.pid},\"asWindowId\":${std.json.encode(rec.as_window_id)},\"tabId\":${std.json.encode(rec.tab_id)},\"browser\":${std.json.encode(rec.browser)},\"profile\":${std.json.encode(rec.profile)}}"
-    try {
-        std.sys.Fs.write_atomic(path, std.bytes.of_str(json))?
-    } catch {
-        std.sys.IoError { .. } => { fail BrowserFailure { message: "Failed to write ownership record $path" } }
+    if bgcua.macos.MacSys.owned_write_atomic(path, json) == 0i32 {
+        fail BrowserFailure { message: "Failed to write ownership record $path" }
     }
 }
 
-pub fn read_owned_tab_at(home: str, tab_id: str) -> Option<OwnedTabRecord> needs { std.sys.Fs } {
+pub fn read_owned_tab_at(home: str, tab_id: str) -> Option<OwnedTabRecord> needs { std.sys.Fs, bgcua.macos.MacSys } {
     if tab_id.is_empty() { return .None }
     let path = owned_tab_file_for(home, tab_id)
-    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => { return .None } }
+    let .Some(text) = bgcua.macos.take_buf(bgcua.macos.MacSys.owned_read(path)) else { return .None }
     let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { return .None } }
     let .Some(wid) = bgcua.types.ju32(v, "wid") else { return .None }
     let .Some(pid) = bgcua.types.ji32(v, "pid") else { return .None }
@@ -116,23 +108,15 @@ pub fn read_owned_tab_at(home: str, tab_id: str) -> Option<OwnedTabRecord> needs
     })
 }
 
-pub fn read_owned_tab(tab_id: str) -> Option<OwnedTabRecord> needs { std.sys.Env, std.sys.Fs } {
+pub fn read_owned_tab(tab_id: str) -> Option<OwnedTabRecord> needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } {
     read_owned_tab_at(std.sys.Env.var("HOME") ?? "/tmp", tab_id)
 }
 
-priv fn write_owned_tab_at(home: str, rec: OwnedTabRecord) needs { std.sys.Fs } fails { BrowserFailure } {
-    let dir = owned_tabs_dir_for(home)
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-    } catch {
-        std.sys.IoError { .. } => { fail BrowserFailure { message: "Failed to create tab cache directory $dir" } }
-    }
+priv fn write_owned_tab_at(home: str, rec: OwnedTabRecord) needs { std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
     let path = owned_tab_file_for(home, rec.tab_id)
     let json = "{\"tabId\":${std.json.encode(rec.tab_id)},\"wid\":${rec.wid},\"pid\":${rec.pid},\"asWindowId\":${std.json.encode(rec.as_window_id)}}"
-    try {
-        std.sys.Fs.write_atomic(path, std.bytes.of_str(json))?
-    } catch {
-        std.sys.IoError { .. } => { fail BrowserFailure { message: "Failed to write tab ownership record $path" } }
+    if bgcua.macos.MacSys.owned_write_atomic(path, json) == 0i32 {
+        fail BrowserFailure { message: "Failed to write tab ownership record $path" }
     }
 }
 
@@ -174,7 +158,7 @@ pub fn as_window_id_for_tab_at(
     home: str,
     win: bgcua.types.WindowInfo,
     tab_id: Option<str>,
-) -> str needs { std.sys.Fs } {
+) -> str needs { std.sys.Fs, bgcua.macos.MacSys } {
     let owned_win = read_owned_at(home, win)
     let owned_tab: Option<OwnedTabRecord> = match tab_id {
         .Some(tid) if !tid.is_empty() => read_owned_tab_at(home, tid),
@@ -186,15 +170,15 @@ pub fn as_window_id_for_tab_at(
 pub fn as_window_id_for_tab(
     win: bgcua.types.WindowInfo,
     tab_id: Option<str>,
-) -> str needs { std.sys.Env, std.sys.Fs } {
+) -> str needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } {
     as_window_id_for_tab_at(std.sys.Env.var("HOME") ?? "/tmp", win, tab_id)
 }
 
-pub fn as_window_id_for_at(home: str, win: bgcua.types.WindowInfo) -> str needs { std.sys.Fs } {
+pub fn as_window_id_for_at(home: str, win: bgcua.types.WindowInfo) -> str needs { std.sys.Fs, bgcua.macos.MacSys } {
     as_window_id_for_tab_at(home, win, .None)
 }
 
-pub fn as_window_id_for(win: bgcua.types.WindowInfo) -> str needs { std.sys.Env, std.sys.Fs } {
+pub fn as_window_id_for(win: bgcua.types.WindowInfo) -> str needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } {
     as_window_id_for_at(std.sys.Env.var("HOME") ?? "/tmp", win)
 }
 
@@ -328,6 +312,9 @@ pub fn open_at(
             browser: br_name.clone(),
             profile: prof_name.clone(),
         })?
+        if !tab_id_str.is_empty() {
+            write_owned_tab_at(home, OwnedTabRecord { tab_id: tab_id_str.clone(), wid, pid, as_window_id: as_win_id.clone() })?
+        }
     }
 
     let sel = bgcua.types.WindowSelector { wid: .Some(wid), ..bgcua.types.WindowSelector.empty() }
@@ -492,7 +479,7 @@ pub fn close_at_with_as_win(
         if !(bgcua.types.jbool(parsed, "ok") ?? false) {
             fail BrowserFailure { message: bgcua.types.jstr(parsed, "error") ?? "Failed to close tab" }
         }
-        let _ = try { std.sys.Fs.remove(owned_tab_file_for(home, tid_str))?; true } catch { std.sys.IoError { .. } => false }
+        let _ = bgcua.macos.MacSys.owned_remove(owned_tab_file_for(home, tid_str))
         return bgcua.types.jstr(parsed, "method") ?? "apple_events_close_tab"
     }
 
@@ -512,7 +499,7 @@ pub fn close_at_with_as_win(
     if !(bgcua.types.jbool(parsed, "ok") ?? false) {
         fail BrowserFailure { message: bgcua.types.jstr(parsed, "error") ?? "Failed to close window" }
     }
-    let _ = try { std.sys.Fs.remove(owned_file_for(home, win.wid))?; true } catch { std.sys.IoError { .. } => false }
+    let _ = bgcua.macos.MacSys.owned_remove(owned_file_for(home, win.wid))
     bgcua.types.jstr(parsed, "method") ?? "apple_events_close_window"
 }
 
