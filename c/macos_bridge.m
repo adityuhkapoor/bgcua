@@ -2604,6 +2604,12 @@ static void bg_osa_tls_init(void) {
     (void)pthread_key_create(&g_osa_tls_key, bg_osa_tls_destroy);
 }
 
+static int32_t bg_osa_pid_guard_decision(int32_t is_self, int32_t target_pid, int32_t patch_ok) {
+    // Returns: 0 = send original event, 1 = send patched event to target_pid, -1 = fail closed (refuse wrong-PID leak).
+    if (target_pid <= 0 || is_self) return 0;
+    return patch_ok ? 1 : -1;
+}
+
 static OSErr bg_osa_pid_send_proc(
     const AppleEvent *theAppleEvent,
     AppleEvent *reply,
@@ -2617,8 +2623,9 @@ static OSErr bg_osa_pid_send_proc(
     (void)sendPriority; (void)idleProc; (void)filterProc; (void)refcon;
     pid_t targetPid = t_osa_target_pid;
     if (targetPid > 0) {
-        // Leave local scripting-addition events (kCurrentProcess) untouched; redirect all external app events to targetPid.
+        // Leave local scripting-addition events (kCurrentProcess) untouched; redirect all external app events strictly to targetPid.
         BOOL isSelf = NO;
+        BOOL alreadyTargetPid = NO;
         AEDesc curAddr;
         if (AEGetAttributeDesc(theAppleEvent, keyAddressAttr, typeWildCard, &curAddr) == noErr) {
             if (curAddr.descriptorType == typeProcessSerialNumber) {
@@ -2627,21 +2634,36 @@ static OSErr bg_osa_pid_send_proc(
                     psn.highLongOfPSN == 0 && psn.lowLongOfPSN == kCurrentProcess) {
                     isSelf = YES;
                 }
+            } else if (curAddr.descriptorType == typeKernelProcessID) {
+                pid_t curPid = 0;
+                if (AEGetDescData(&curAddr, &curPid, sizeof(curPid)) == noErr && curPid == targetPid) {
+                    alreadyTargetPid = YES;
+                }
             }
             AEDisposeDesc(&curAddr);
         }
-        if (!isSelf) {
+        if (!isSelf && !alreadyTargetPid) {
             AppleEvent patched;
+            memset(&patched, 0, sizeof(patched));
+            BOOL patchOk = NO;
             if (AEDuplicateDesc(theAppleEvent, &patched) == noErr) {
                 AEAddressDesc pidAddr;
+                memset(&pidAddr, 0, sizeof(pidAddr));
                 if (AECreateDesc(typeKernelProcessID, &targetPid, sizeof(targetPid), &pidAddr) == noErr) {
-                    AEPutAttributeDesc(&patched, keyAddressAttr, &pidAddr);
+                    if (AEPutAttributeDesc(&patched, keyAddressAttr, &pidAddr) == noErr) {
+                        patchOk = YES;
+                    }
                     AEDisposeDesc(&pidAddr);
                 }
-                OSErr err = AESendMessage(&patched, reply, sendMode, timeOutInTicks);
+                if (bg_osa_pid_guard_decision(0, (int32_t)targetPid, patchOk ? 1 : 0) == 1) {
+                    OSErr err = AESendMessage(&patched, reply, sendMode, timeOutInTicks);
+                    AEDisposeDesc(&patched);
+                    return err;
+                }
                 AEDisposeDesc(&patched);
-                return err;
             }
+            // Fail closed: NEVER send an unpatched event to an arbitrary Chrome instance when targetPid > 0!
+            return errAEEventNotHandled;
         }
     }
     return AESendMessage(theAppleEvent, reply, sendMode, timeOutInTicks);
@@ -2688,7 +2710,11 @@ static NSAppleEventDescriptor *bg_run_applescript_for_pid(NSString *source, pid_
 
     BgOsaThreadCtx *ctx = bg_osa_thread_ctx();
     if (!ctx || !ctx->ci) {
-        return bg_run_applescript_for_pid(source, 0, outErr);
+        // Fail closed when targetPid > 0: NEVER fall back to untargeted NSAppleScript (would hit wrong Chrome PID).
+        if (outErr) {
+            *outErr = [NSString stringWithFormat:@"Failed to initialize PID-targeted OSA context for pid %d", (int)targetPid];
+        }
+        return nil;
     }
 
     t_osa_target_pid = targetPid;
@@ -4804,6 +4830,42 @@ static void bg_finalize_guarded_browser_op(
     }
 }
 
+static pid_t bg_resolve_pid_for_wid(uint32_t wid) {
+    if (wid == 0) return 0;
+    CFArrayRef rawW = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid);
+    if (!rawW) return 0;
+    NSArray *arrW = (__bridge_transfer NSArray *)rawW;
+    if (arrW.count == 0) return 0;
+    return (pid_t)[arrW[0][(id)kCGWindowOwnerPID] intValue];
+}
+
+// Resolve the exact running PID for a browser+profile across multiple instances (e.g. two Chrome PIDs).
+static pid_t bg_browser_pid_for_profile(const BgBrowserSpec *spec, NSString *bundleId, NSString *profileName) {
+    NSArray<NSRunningApplication *> *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:bundleId];
+    if (apps.count == 0) return 0;
+    if (apps.count == 1 || !spec || !spec->is_chromium || profileName.length == 0) {
+        return bg_primary_browser_pid(bundleId);
+    }
+    NSString *wantLow = [profileName lowercaseString];
+    NSMutableDictionary<NSNumber *, NSArray<NSString *> *> *appMeta = [NSMutableDictionary dictionary];
+    for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+        appMeta[@(app.processIdentifier)] = @[app.localizedName ?: @"", app.bundleIdentifier ?: @""];
+    }
+    NSDictionary<NSNumber *, NSString *> *widProfiles = bg_chromium_wid_profiles(appMeta);
+    for (NSRunningApplication *running in apps) {
+        pid_t pid = running.processIdentifier;
+        NSArray<NSDictionary *> *cgWins = bg_cg_windows_for_pid(pid);
+        for (NSDictionary *cw in cgWins) {
+            NSNumber *wn = cw[@"wid"];
+            NSString *wp = wn ? widProfiles[wn] : nil;
+            if (wp.length > 0 && [[wp lowercaseString] isEqualToString:wantLow]) {
+                return pid;
+            }
+        }
+    }
+    return bg_primary_browser_pid(bundleId);
+}
+
 uint64_t bgcua_sys_browser_open(
     const uint8_t *url_ptr, size_t url_len,
     const uint8_t *browser_ptr, size_t browser_len,
@@ -4841,7 +4903,10 @@ uint64_t bgcua_sys_browser_open(
             profileName = pEntry[@"name"] ?: profileDir;
         }
 
-        pid_t browserPid = bg_primary_browser_pid(bundleId);
+        pid_t browserPid = (target_wid > 0) ? bg_resolve_pid_for_wid(target_wid) : 0;
+        if (browserPid <= 0) {
+            browserPid = bg_browser_pid_for_profile(spec, bundleId, profileName);
+        }
 
         // Snapshot exact foreground process + window before opening!
         BgFocusSnap prevFocus = bg_focus_snapshot();
@@ -4856,14 +4921,12 @@ uint64_t bgcua_sys_browser_open(
                 return buf_store_json(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"%@ is not running; use mode='window' to open a window first", appName] });
             }
             if (target_wid > 0) {
-                // If caller passed a specific wid belonging to another instance of the same browser, follow its exact PID.
-                CFArrayRef rawW = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, target_wid);
-                if (rawW) {
-                    NSArray *arrW = (__bridge_transfer NSArray *)rawW;
-                    if (arrW.count > 0) {
-                        pid_t ownerPid = (pid_t)[arrW[0][(id)kCGWindowOwnerPID] intValue];
-                        if (ownerPid > 0) browserPid = ownerPid;
-                    }
+                pid_t ownerPid = bg_resolve_pid_for_wid(target_wid);
+                if (ownerPid > 0 && ownerPid != browserPid) {
+                    browserPid = ownerPid;
+                    prevAsWinId = (prevFocus.valid && prevFocus.pid == browserPid && prevFocus.wid > 0)
+                        ? bg_resolve_as_win_id_for_cg_wid(spec, browserPid, prevFocus.wid, @"")
+                        : nil;
                 }
             }
             NSString *asWinId = (target_wid > 0) ? bg_resolve_as_win_id_for_cg_wid(spec, browserPid, target_wid, @"") : nil;
@@ -4964,9 +5027,16 @@ uint64_t bgcua_sys_browser_open(
             }
             if (target_wid > 0 && asWinId.length > 0) bg_as_win_cache_set_wid(browserPid, target_wid, asWinId);
             if (spec->is_chromium && newTabId.length > 0 && asWinId.length > 0) bg_as_win_cache_set_tab(browserPid, newTabId, asWinId);
+            // Immediately verify z-order right after tab creation so a non-front target window never stays raised during load!
+            if (guardingTab) {
+                bg_finalize_guarded_browser_op(prevFocus, browserPid, appName, target_wid, asWinId, prevAsWinId, &guard);
+            }
             BOOL loaded = bg_wait_for_load(spec, browserPid, target_wid, asWinId, newTabId, timeout_ms);
             uint32_t spawnedWid = bg_find_spawned_wid(tabBeforeWids, browserPid);
-            if (guardingTab) bg_focus_guard_stop(&guard);
+            if (guardingTab) {
+                bg_finalize_guarded_browser_op(prevFocus, browserPid, appName, target_wid, asWinId, prevAsWinId, &guard);
+                bg_focus_guard_stop(&guard);
+            }
             return buf_store_json(@{
                 @"ok": @YES,
                 @"wid": @(target_wid),
@@ -5733,14 +5803,50 @@ uint64_t bgcua_sys_tab_read_text(
             @"(() => {"
             @"  const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','META','LINK','TITLE']);"
             @"  const BLOCK = new Set(['ADDRESS','ARTICLE','ASIDE','BLOCKQUOTE','DD','DETAILS','DIALOG','DIV','DL','DT','FIELDSET','FIGCAPTION','FIGURE','FOOTER','FORM','H1','H2','H3','H4','H5','H6','HEADER','HGROUP','HR','LI','MAIN','NAV','OL','P','PRE','SECTION','TABLE','TBODY','TFOOT','THEAD','TR','UL']);"
+            @"  const IGNORE_OVERLAY_ROLES = new Set(['banner','navigation','contentinfo','status','tooltip','menu','menubar']);"
             @"  const gcsFn = (typeof getComputedStyle === 'function') ? getComputedStyle : ((typeof window !== 'undefined' && window && typeof window.getComputedStyle === 'function') ? window.getComputedStyle : null);"
+            @"  const styleOf = (el) => { try { return gcsFn ? gcsFn(el) : null; } catch (_) { return null; } };"
             @"  const isHidden = (el) => {"
             @"    if (el.hidden === true) return true;"
-            @"    if (gcsFn) {"
-            @"      const cs = gcsFn(el);"
-            @"      if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse')) return true;"
+            @"    if ((el.tagName || '').toUpperCase() === 'DIALOG' && !(el.open === true || hasAttr(el, 'open'))) return true;"
+            @"    const cs = styleOf(el);"
+            @"    if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse')) return true;"
+            @"    return false;"
+            @"  };"
+            @"  const getAttr = (el, k) => (el && typeof el.getAttribute === 'function') ? (el.getAttribute(k) || '') : '';"
+            @"  const hasAttr = (el, k) => (el && typeof el.hasAttribute === 'function') ? Boolean(el.hasAttribute(k)) : (el && el[k] === true);"
+            @"  const isModalEl = (el) => {"
+            @"    if (!el || el.nodeType !== 1 || isHidden(el)) return false;"
+            @"    const tag = (el.tagName || '').toUpperCase();"
+            @"    if (tag === 'DIALOG' && (el.open === true || hasAttr(el, 'open'))) return true;"
+            @"    const role = getAttr(el, 'role').toLowerCase().trim();"
+            @"    if (role === 'dialog' || role === 'alertdialog') return true;"
+            @"    if (getAttr(el, 'aria-modal').toLowerCase().trim() === 'true') return true;"
+            @"    if (tag === 'HEADER' || tag === 'NAV' || tag === 'FOOTER' || IGNORE_OVERLAY_ROLES.has(role)) return false;"
+            @"    const cs = styleOf(el);"
+            @"    const zNum = cs && cs.zIndex !== undefined && cs.zIndex !== 'auto' ? parseInt(String(cs.zIndex), 10) : NaN;"
+            @"    if (cs && cs.position === 'fixed' && Number.isFinite(zNum) && zNum >= 100) {"
+            @"      const hasFormCtrl = typeof el.querySelector === 'function' && Boolean(el.querySelector('input,button,form,select,textarea'));"
+            @"      if (hasFormCtrl) return true;"
             @"    }"
             @"    return false;"
+            @"  };"
+            @"  const collectModals = (node, out, seenDocs, insideModal) => {"
+            @"    if (!node || node.nodeType !== 1) return;"
+            @"    const tag = (node.tagName || '').toUpperCase();"
+            @"    if (SKIP.has(tag) || isHidden(node)) return;"
+            @"    if (tag === 'IFRAME') return;"
+            @"    if (!insideModal && isModalEl(node)) {"
+            @"      out.push(node);"
+            @"      return;"
+            @"    }"
+            @"    if (node.shadowRoot) {"
+            @"      const sc = node.shadowRoot.childNodes || [];"
+            @"      for (let i = 0; i < sc.length; i++) collectModals(sc[i], out, seenDocs, insideModal);"
+            @"    } else {"
+            @"      const ch = node.childNodes || [];"
+            @"      for (let i = 0; i < ch.length; i++) collectModals(ch[i], out, seenDocs, insideModal);"
+            @"    }"
             @"  };"
             @"  const maxC = %d;"
             @"  const limit = maxC + 512;"
@@ -5748,32 +5854,35 @@ uint64_t bgcua_sys_tab_read_text(
             @"  let shadowRootCount = 0;"
             @"  let iframeUsed = false;"
             @"  const seenDocs = new Set([document]);"
-            @"  const chunks = [];"
-            @"  const nl = () => { if (chunks.length > 0 && chunks[chunks.length - 1] !== '\\n') { chunks.push('\\n'); totalLen += 1; } };"
-            @"  const walk = (node, inPre) => {"
-            @"    if (!node || totalLen > limit) return;"
+            @"  const modalSet = new Set();"
+            @"  const makeWalkState = (budget) => ({ chunks: [], len: 0, budget });"
+            @"  const nlInto = (st) => { if (st.chunks.length > 0 && st.chunks[st.chunks.length - 1] !== '\\n') { st.chunks.push('\\n'); st.len += 1; } };"
+            @"  const formatChunks = (chunks) => chunks.join('').split('\\n').map(l => l.replace(/[ \\f\\r\\v]+/g, ' ').replace(/\\t+/g, '\\t').trim()).filter(Boolean).join('\\n');"
+            @"  const walkInto = (node, inPre, st, skipModals) => {"
+            @"    if (!node || st.len > st.budget) return;"
             @"    if (node.nodeType === 3) {"
             @"      const raw = node.nodeValue || '';"
             @"      if (!raw) return;"
-            @"      if (inPre) { chunks.push(raw); totalLen += raw.length; return; }"
+            @"      if (inPre) { st.chunks.push(raw); st.len += raw.length; return; }"
             @"      const norm = raw.replace(/\\s+/g, ' ');"
-            @"      if (norm.trim()) { chunks.push(norm); totalLen += norm.length; }"
-            @"      else if (chunks.length > 0 && chunks[chunks.length - 1] !== '\\n' && !/\\s$/.test(chunks[chunks.length - 1])) { chunks.push(' '); totalLen += 1; }"
+            @"      if (norm.trim()) { st.chunks.push(norm); st.len += norm.length; }"
+            @"      else if (st.chunks.length > 0 && st.chunks[st.chunks.length - 1] !== '\\n' && !/\\s$/.test(st.chunks[st.chunks.length - 1])) { st.chunks.push(' '); st.len += 1; }"
             @"      return;"
             @"    }"
             @"    if (node.nodeType === 11) {"
             @"      const fk = node.childNodes || [];"
-            @"      for (let i = 0; i < fk.length && totalLen <= limit; i++) walk(fk[i], inPre);"
+            @"      for (let i = 0; i < fk.length && st.len <= st.budget; i++) walkInto(fk[i], inPre, st, skipModals);"
             @"      return;"
             @"    }"
             @"    if (node.nodeType !== 1) return;"
+            @"    if (skipModals && modalSet.has(node)) return;"
             @"    const tag = (node.tagName || '').toUpperCase();"
             @"    if (SKIP.has(tag) || isHidden(node)) return;"
-            @"    if (tag === 'BR') { nl(); return; }"
+            @"    if (tag === 'BR') { nlInto(st); return; }"
             @"    if (tag === 'SLOT' && typeof node.assignedNodes === 'function') {"
             @"      const assigned = node.assignedNodes({flatten: true});"
             @"      const list = (assigned && assigned.length > 0) ? assigned : (node.childNodes || []);"
-            @"      for (let i = 0; i < list.length && totalLen <= limit; i++) walk(list[i], inPre);"
+            @"      for (let i = 0; i < list.length && st.len <= st.budget; i++) walkInto(list[i], inPre, st, skipModals);"
             @"      return;"
             @"    }"
             @"    if (tag === 'IFRAME') {"
@@ -5781,41 +5890,63 @@ uint64_t bgcua_sys_tab_read_text(
             @"        const idoc = node.contentDocument;"
             @"        if (idoc && !seenDocs.has(idoc) && idoc.body) {"
             @"          seenDocs.add(idoc);"
-            @"          const beforeLen = chunks.length;"
-            @"          nl();"
-            @"          walk(idoc.body, false);"
-            @"          nl();"
-            @"          if (chunks.length > beforeLen + 2) iframeUsed = true;"
+            @"          const beforeLen = st.chunks.length;"
+            @"          nlInto(st);"
+            @"          walkInto(idoc.body, false, st, false);"
+            @"          nlInto(st);"
+            @"          if (st.chunks.length > beforeLen + 2) iframeUsed = true;"
             @"        }"
             @"      } catch (_) {}"
             @"      return;"
             @"    }"
             @"    const isBlk = BLOCK.has(tag);"
             @"    const isCell = (tag === 'TD' || tag === 'TH');"
-            @"    if (isBlk) nl();"
+            @"    if (isBlk) nlInto(st);"
             @"    if (node.shadowRoot) {"
             @"      shadowRootCount++;"
             @"      const sc = node.shadowRoot.childNodes || [];"
-            @"      for (let i = 0; i < sc.length && totalLen <= limit; i++) walk(sc[i], inPre || tag === 'PRE');"
+            @"      for (let i = 0; i < sc.length && st.len <= st.budget; i++) walkInto(sc[i], inPre || tag === 'PRE', st, skipModals);"
             @"    } else {"
             @"      const ch = node.childNodes || [];"
-            @"      for (let i = 0; i < ch.length && totalLen <= limit; i++) walk(ch[i], inPre || tag === 'PRE');"
+            @"      for (let i = 0; i < ch.length && st.len <= st.budget; i++) walkInto(ch[i], inPre || tag === 'PRE', st, skipModals);"
             @"    }"
-            @"    if (isCell) { chunks.push('\\t'); totalLen += 1; }"
-            @"    else if (isBlk) nl();"
+            @"    if (isCell) { st.chunks.push('\\t'); st.len += 1; }"
+            @"    else if (isBlk) nlInto(st);"
             @"  };"
             @"  const root = document.body || document.documentElement;"
+            @"  const modalEls = [];"
+            @"  const modalBlocks = [];"
+            @"  if (root) {"
+            @"    collectModals(root, modalEls, seenDocs, false);"
+            @"    for (let i = 0; i < modalEls.length; i++) {"
+            @"      const mEl = modalEls[i];"
+            @"      const mSt = makeWalkState(Math.max(512, limit));"
+            @"      walkInto(mEl, false, mSt, false);"
+            @"      const mText = formatChunks(mSt.chunks);"
+            @"      if (mText) {"
+            @"        modalSet.add(mEl);"
+            @"        modalBlocks.push('[ACTIVE MODAL]\\n' + mText + '\\n[END ACTIVE MODAL]');"
+            @"      }"
+            @"    }"
+            @"  }"
             @"  let raw = '';"
             @"  if (root) {"
-            @"    walk(root, false);"
-            @"    if (shadowRootCount === 0 && !iframeUsed) {"
+            @"    const bodySt = makeWalkState(limit);"
+            @"    walkInto(root, false, bodySt, true);"
+            @"    totalLen = bodySt.len;"
+            @"    if (shadowRootCount === 0 && !iframeUsed && modalBlocks.length === 0) {"
             @"      raw = (document.body ? document.body.innerText : '') || '';"
             @"    } else {"
-            @"      raw = chunks.join('').split('\\n').map(l => l.replace(/[ \\f\\r\\v]+/g, ' ').replace(/\\t+/g, '\\t').trim()).filter(Boolean).join('\\n');"
+            @"      const bodyText = formatChunks(bodySt.chunks);"
+            @"      if (modalBlocks.length > 0) {"
+            @"        raw = modalBlocks.join('\\n\\n') + (bodyText ? '\\n\\n' + bodyText : '');"
+            @"      } else {"
+            @"        raw = bodyText;"
+            @"      }"
             @"    }"
             @"  }"
             @"  const trunc = raw.length > maxC;"
-            @"  return JSON.stringify({ok: true, text: trunc ? raw.slice(0, maxC) : raw, truncated: trunc, hasShadowDom: shadowRootCount > 0, shadowRootCount, title: document.title || '', url: location.href});"
+            @"  return JSON.stringify({ok: true, text: trunc ? raw.slice(0, maxC) : raw, truncated: trunc, hasShadowDom: shadowRootCount > 0, shadowRootCount, hasActiveModal: modalBlocks.length > 0, activeModalCount: modalBlocks.length, title: document.title || '', url: location.href});"
             @"})()", max_chars];
         NSDictionary *res = bg_exec_tab_js(spec, pid, asWinId, tabId, js);
         if (![res[@"ok"] boolValue]) {
@@ -6969,6 +7100,10 @@ uint64_t bgcua_sys_match_as_win_id_json(
         NSString *hit = bg_match_as_win_id_from_lists(asWins, cgWins, targetCg, title) ?: @"";
         return buf_store_nsdata([hit dataUsingEncoding:NSUTF8StringEncoding]);
     }
+}
+
+int32_t bgcua_sys_osa_pid_guard_decision(int32_t is_self, int32_t target_pid, int32_t patch_ok) {
+    return bg_osa_pid_guard_decision(is_self, target_pid, patch_ok);
 }
 
 int32_t bgcua_sys_as_error_is_missing_target(const uint8_t *err_ptr, size_t err_len) {

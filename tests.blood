@@ -1152,3 +1152,43 @@ test "active-tab immutability script and zero-disruption fanout host selection" 
         assert bgcua.executor.select_fanout_host_wid([w_front.clone(), w_unowned_bg.clone()], [10u32], 10u32) is .Some(hw2) && hw2 == 20u32
     }
 }
+
+test "cli flag parsing parity for --tab-id/--tabId/--wid and multi-pid osa fail-closed guard" {
+    provide { bgcua.macos.MacSys } {
+        // 1. --tab-id alone (wid optional) produces string tabId
+        let j1 = bgcua.parse_cli_args_to_json(["--tab-id", "861967900"])
+        let p1 = std.json.Value.parse(j1)?
+        assert (bgcua.types.jstr(p1, "tabId") ?? "") == "861967900"
+        assert bgcua.types.ju32(p1, "wid").is_none()
+
+        // 2. --wid + --tab-id + --max-chars + boolean flags
+        let j2 = bgcua.parse_cli_args_to_json(["--wid", "43468", "--tab-id", "861967900", "--max-chars=1500", "--interactive-only", "--no-close-after"])
+        let p2 = std.json.Value.parse(j2)?
+        assert (bgcua.types.ju32(p2, "wid") ?? 0u32) == 43468u32
+        assert (bgcua.types.jstr(p2, "tabId") ?? "") == "861967900"
+        assert (bgcua.types.ji32(p2, "maxChars") ?? 0i32) == 1500i32
+        assert (bgcua.types.jbool(p2, "interactiveOnly") ?? false) == true
+        assert (bgcua.types.jbool(p2, "closeAfter") ?? true) == false
+
+        // 3. camelCase --tabId works identically to --tab-id
+        let j3 = bgcua.parse_cli_args_to_json(["--tabId=861967901", "--profile", "Work"])
+        let p3 = std.json.Value.parse(j3)?
+        assert (bgcua.types.jstr(p3, "tabId") ?? "") == "861967901"
+        assert (bgcua.types.jstr(p3, "profile") ?? "") == "Work"
+
+        // 4. Raw JSON object passes through untouched
+        let j4 = bgcua.parse_cli_args_to_json(["{\"wid\":43468,\"tabId\":\"861967900\"}"])
+        let p4 = std.json.Value.parse(j4)?
+        assert (bgcua.types.ju32(p4, "wid") ?? 0u32) == 43468u32
+        assert (bgcua.types.jstr(p4, "tabId") ?? "") == "861967900"
+
+        // 5. Empty args yields {}
+        assert bgcua.parse_cli_args_to_json([]) == "{}"
+
+        // 6. Multi-PID OSA guard fails closed (-1) instead of sending unpatched AppleEvent to wrong Chrome PID!
+        assert bgcua.macos.MacSys.osa_pid_guard_decision(1i32, 4845i32, 0i32) == 0i32   // local scripting addition allowed
+        assert bgcua.macos.MacSys.osa_pid_guard_decision(0i32, 0i32, 0i32) == 0i32      // untargeted script allowed
+        assert bgcua.macos.MacSys.osa_pid_guard_decision(0i32, 45648i32, 1i32) == 1i32  // patched to exact PID allowed
+        assert bgcua.macos.MacSys.osa_pid_guard_decision(0i32, 45648i32, 0i32) == -1i32 // patch failure MUST fail closed!
+    }
+}

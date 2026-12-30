@@ -252,4 +252,89 @@ function runExtractor(document, maxChars = 20000, location = { href: 'https://se
   assert.ok(res.text.includes('Checking\t$12,345.67'), `expected tab-separated row, got: ${JSON.stringify(res.text)}`);
 }
 
-console.log('PASS: test_tab_isolated_read.mjs (6/6 scenarios)');
+// 7. Active React modal/dialog appended AFTER >25KB legal footer is hoisted to top before maxChars truncation!
+{
+  const longFooter = makeEl('div', {
+    children: [makeText('Legal disclaimer sentence. '.repeat(1100))], // ~29.7 KB
+  });
+  const modalBtn = makeEl('button', { children: [makeText('Confirm Password')] });
+  const modal = makeEl('div', {
+    children: [
+      makeEl('h2', { children: [makeText('Trading Password Required')] }),
+      makeEl('p', { children: [makeText('Please enter your 6-digit trading PIN to view tax documents.')] }),
+      modalBtn,
+    ],
+  });
+  modal.getAttribute = (k) => (k === 'role' ? 'dialog' : k === 'aria-modal' ? 'true' : '');
+  modal.hasAttribute = (k) => k === 'role' || k === 'aria-modal';
+
+  const body = makeEl('body', {
+    innerText: 'Legal disclaimer',
+    children: [longFooter, modal],
+  });
+  const res = runExtractor({ title: 'Webull Portal', body, documentElement: body }, 1000);
+  assert.equal(res.ok, true);
+  assert.equal(res.hasActiveModal, true);
+  assert.equal(res.activeModalCount, 1);
+  assert.equal(res.truncated, true);
+  assert.ok(res.text.startsWith('[ACTIVE MODAL]\n'), `expected modal hoisted to top, got: ${res.text.slice(0, 80)}`);
+  assert.ok(res.text.includes('Trading Password Required'), 'modal heading must survive maxChars=1000');
+  assert.ok(res.text.includes('Confirm Password'), 'modal button must survive maxChars=1000');
+  assert.ok(res.text.includes('[END ACTIVE MODAL]'), 'modal end marker must be present');
+  assert.equal(res.text.split('Trading Password Required').length - 1, 1, 'hoisted modal must be deduplicated from body');
+  assert.ok(res.text.length <= 1000, 'truncated length must respect maxChars');
+}
+
+// 8. Native <dialog open> and fixed high-z-index portal overlay with form controls are hoisted; fixed nav/header is ignored
+{
+  const fixedNav = makeEl('nav', {
+    style: { position: 'fixed', zIndex: '9999' },
+    children: [makeEl('button', { children: [makeText('Menu')] })],
+  });
+  const fixedOverlay = makeEl('div', {
+    style: { position: 'fixed', zIndex: '1050' },
+    children: [
+      makeEl('p', { children: [makeText('Session Timeout Warning')] }),
+      makeEl('button', { children: [makeText('Stay Signed In')] }),
+    ],
+  });
+  fixedOverlay.querySelector = () => ({ tagName: 'BUTTON' });
+  const closedDialog = makeEl('dialog', {
+    children: [makeText('CLOSED_DIALOG_IGNORED')],
+  });
+  closedDialog.open = false;
+  const openDialog = makeEl('dialog', {
+    children: [makeText('Two-Factor Verification Code')],
+  });
+  openDialog.open = true;
+
+  const body = makeEl('body', {
+    children: [fixedNav, closedDialog, makeEl('p', { children: [makeText('Body text '.repeat(400))] }), fixedOverlay, openDialog],
+  });
+  // Ensure runExtractor forwards position & zIndex
+  const js = extractTabReadTextJs(bridgeSrc, 1200);
+  const ctx = {
+    document: { title: 'Experian', body, documentElement: body },
+    location: { href: 'https://usa.experian.com/mfe/member/dashboard' },
+    getComputedStyle(el) {
+      return {
+        display: el.style?.display || 'block',
+        visibility: el.style?.visibility || 'visible',
+        position: el.style?.position || 'static',
+        zIndex: el.style?.zIndex || 'auto',
+      };
+    },
+  };
+  const res = JSON.parse(vm.runInNewContext(js, ctx));
+  assert.equal(res.ok, true);
+  assert.equal(res.hasActiveModal, true);
+  assert.equal(res.activeModalCount, 2);
+  assert.ok(res.text.includes('Session Timeout Warning'));
+  assert.ok(res.text.includes('Two-Factor Verification Code'));
+  assert.ok(!res.text.includes('CLOSED_DIALOG_IGNORED'));
+  assert.ok(res.text.indexOf('Session Timeout Warning') < res.text.indexOf('Body text'));
+  assert.ok(res.text.indexOf('Two-Factor Verification Code') < res.text.indexOf('Body text'));
+  assert.ok(res.text.indexOf('Menu') > res.text.indexOf('[END ACTIVE MODAL]'), 'fixed nav must NOT be hoisted as a modal');
+}
+
+console.log('PASS: test_tab_isolated_read.mjs (8/8 scenarios)');

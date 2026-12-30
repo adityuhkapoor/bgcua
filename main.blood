@@ -29,6 +29,128 @@ pub fn cli_tool_name(cmd: str) -> Option<str> {
     }
 }
 
+priv fn cli_kebab_to_camel(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let upper_next = false
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 45u8 || b == 95u8 {
+            upper_next = true
+        } else if upper_next && b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+            upper_next = false
+        } else {
+            out.push_byte(b)
+            upper_next = false
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn cli_is_int_key(k: str) -> bool {
+    k == "wid" || k == "pid" || k == "nth" || k == "ms"
+        || k == "maxChars" || k == "timeoutMs" || k == "maxWidth"
+        || k == "maxDepth" || k == "maxNodes" || k == "deltaX" || k == "deltaY"
+        || k == "maxConcurrency" || k == "spendLimitCents" || k == "ttlSeconds"
+        || k == "maxUses" || k == "expMonth" || k == "expYear" || k == "amountCents"
+}
+
+priv fn cli_is_num_key(k: str) -> bool {
+    k == "x" || k == "y" || k == "width" || k == "height"
+}
+
+priv fn cli_looks_numeric(v: str) -> bool {
+    if v.is_empty() { return false }
+    let i: u64 = 0u64
+    if v.byte(0u64) == 45u8 {
+        if v.len() == 1u64 { return false }
+        i = 1u64
+    }
+    let has_digit = false
+    while i < v.len() {
+        let b = v.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            has_digit = true
+        } else if b == 46u8 {
+            // decimal allowed
+        } else {
+            return false
+        }
+        i = i + 1u64
+    }
+    has_digit
+}
+
+priv fn cli_encode_flag_value(key: str, raw: str) -> str {
+    if raw == "true" { return "true" }
+    if raw == "false" { return "false" }
+    if (cli_is_int_key(key) || cli_is_num_key(key)) && cli_looks_numeric(raw) {
+        return raw.clone()
+    }
+    std.json.encode(raw)
+}
+
+// Parse CLI arguments (either a raw JSON object string OR --flag value / --flag=value flags)
+// into a JSON object matching MCP tool argument schemas (including --tab-id / --tabId / --wid).
+pub fn parse_cli_args_to_json(args: Vec<str>) -> str {
+    if args.is_empty() { return "{}" }
+    let first = args[0u64].trim()
+    if first.starts_with("{") {
+        return args[0u64].clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte('{')
+    let emitted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok = args[i]
+        if tok.starts_with("--") && tok.len() > 2u64 {
+            let body = tok[2u64..tok.len()]
+            let eq_idx: Option<u64> = .None
+            let j: u64 = 0u64
+            while j < body.len() {
+                if body.byte(j) == 61u8 {
+                    eq_idx = .Some(j)
+                    break
+                }
+                j = j + 1u64
+            }
+            let (raw_key, val_json): (str, str) = match eq_idx {
+                .Some(ei) => {
+                    let ck = cli_kebab_to_camel(body[0u64..ei])
+                    let raw_val = body[(ei + 1u64)..body.len()].clone()
+                    let vj = cli_encode_flag_value(ck, raw_val)
+                    (ck, vj)
+                }
+                .None => {
+                    if body.starts_with("no-") && body.len() > 3u64 {
+                        (cli_kebab_to_camel(body[3u64..body.len()]), "false")
+                    } else if i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") {
+                        let ck = cli_kebab_to_camel(body)
+                        let vj = cli_encode_flag_value(ck, args[i + 1u64])
+                        i = i + 1u64
+                        (ck, vj)
+                    } else {
+                        (cli_kebab_to_camel(body), "true")
+                    }
+                }
+            }
+            if !raw_key.is_empty() {
+                if emitted > 0u64 { out.push_byte(',') }
+                out.push_str(std.json.encode(raw_key))
+                out.push_byte(':')
+                out.push_str(val_json)
+                emitted = emitted + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    out.push_byte('}')
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
 priv fn run_cli(args: Vec<str>, mut state: bgcua.types.BridgeState) -> u8
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, bgcua.macos.MacSys }
 {
@@ -43,7 +165,13 @@ priv fn run_cli(args: Vec<str>, mut state: bgcua.types.BridgeState) -> u8
         return 1u8
     }
 
-    let json_str = if args.len() > 1u64 { args[1u64] } else { "{}" }
+    let tail: Vec<str> = []
+    let i: u64 = 1u64
+    while i < args.len() {
+        tail.push(args[i].clone())
+        i = i + 1u64
+    }
+    let json_str = parse_cli_args_to_json(tail)
     let arg_val = try {
         std.json.Value.parse(json_str)?
     } catch {
@@ -58,7 +186,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, bgcua.macos.MacSys } {
         let args = std.os.args()
         if args.is_empty() {
-            std.sys.Stdio.eprintln("bgcua: usage: bgcua <mcp | profiles | tabs | open | navigate | text | close | windows | tree | capture | act | wait | batch | parallel | fanout | vcard_seal | vcard_fill> [json]")
+            std.sys.Stdio.eprintln("bgcua: usage: bgcua <mcp | profiles | tabs | open | navigate | text | close | windows | tree | capture | act | wait | batch | parallel | fanout | vcard_seal | vcard_fill> [json | --flags]")
             return 1u8
         }
 
