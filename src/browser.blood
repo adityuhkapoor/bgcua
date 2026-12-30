@@ -135,11 +135,43 @@ pub fn is_browser(win: bgcua.types.WindowInfo) -> bool {
     b.contains("safari") || b.contains("firefox") || b.contains("orion")
 }
 
-pub fn as_window_id_for(win: bgcua.types.WindowInfo) -> str needs { std.sys.Env, std.sys.Fs } {
-    match read_owned(win) {
-        .Some(o) => o.as_window_id,
-        .None => "",
+pub fn pick_cached_as_window_id(
+    win: bgcua.types.WindowInfo,
+    tab_id: Option<str>,
+    owned_win: Option<OwnedRecord>,
+    owned_tab: Option<OwnedTabRecord>,
+) -> str {
+    if tab_id is .Some(tid) {
+        if !tid.is_empty() {
+            if owned_tab is .Some(t) {
+                if t.pid == win.pid && t.tab_id == tid && !t.as_window_id.is_empty() {
+                    return t.as_window_id.clone()
+                }
+            }
+        }
     }
+    if owned_win is .Some(o) {
+        if o.pid == win.pid && o.wid == win.wid && !o.as_window_id.is_empty() {
+            return o.as_window_id.clone()
+        }
+    }
+    ""
+}
+
+pub fn as_window_id_for_tab(
+    win: bgcua.types.WindowInfo,
+    tab_id: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    let owned_win = read_owned(win)
+    let owned_tab: Option<OwnedTabRecord> = match tab_id {
+        .Some(tid) if !tid.is_empty() => read_owned_tab(tid),
+        _ => .None,
+    }
+    pick_cached_as_window_id(win, tab_id, owned_win, owned_tab)
+}
+
+pub fn as_window_id_for(win: bgcua.types.WindowInfo) -> str needs { std.sys.Env, std.sys.Fs } {
+    as_window_id_for_tab(win, .None)
 }
 
 pub fn blocked(
@@ -308,13 +340,7 @@ pub fn navigate(
             message: "wid ${win.wid} was not opened by bgcua, so it may be the user's. Use op=open (with profile/mode) to get a window or tab of your own"
         }
     }
-    let as_win = match owned_win {
-        .Some(o) => o.as_window_id,
-        .None => match owned_tab {
-            .Some(t) => t.as_window_id,
-            .None => "",
-        }
-    }
+    let as_win = pick_cached_as_window_id(win, tab_id, owned_win, owned_tab)
 
     let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.browser_navigate(
         win.wid, win.pid, win.bundle_id, win.title, as_win, tid_str, url, timeout_ms,
@@ -348,13 +374,7 @@ pub fn close(
                 message: "tab $tid_str in wid ${win.wid} was not opened by bgcua, so it may be the user's"
             }
         }
-        let as_win = match owned_tab {
-            .Some(t) if !t.as_window_id.is_empty() => t.as_window_id,
-            _ => match owned_win {
-                .Some(o) => o.as_window_id,
-                .None => "",
-            }
-        }
+        let as_win = pick_cached_as_window_id(win, tab_id, owned_win, owned_tab)
         let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.browser_close(
             win.wid, win.pid, win.bundle_id, win.title, as_win, tid_str,
         )) else {
