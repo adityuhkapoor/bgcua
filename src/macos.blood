@@ -16,6 +16,7 @@ pub shareable extern service MacSys {
     fn front_window(mut out_pid: i32, mut out_wid: u32) -> i32 = "bgcua_sys_front_window";
     fn dock_frame(mut out_x: f64, mut out_y: f64, mut out_w: f64, mut out_h: f64) -> i32 = "bgcua_sys_dock_frame";
     fn fg_guard_reset() = "bgcua_sys_fg_guard_reset";
+    fn fg_snapshot_wids(pid: i32) = "bgcua_sys_fg_snapshot_wids";
     fn fg_guard_interventions() -> i32 = "bgcua_sys_fg_guard_interventions";
     fn fg_guard_cancel_trailing() = "bgcua_sys_fg_guard_cancel_trailing";
     fn fg_guard_trailing_gen() -> u64 = "bgcua_sys_fg_guard_trailing_gen";
@@ -29,6 +30,7 @@ pub shareable extern service MacSys {
         mut out_after_pid: i32,
         mut out_after_wid: u32,
         mut out_target_above: i32,
+        mut out_after_wid_is_new: i32,
     ) -> i32 = "bgcua_sys_fg_check";
     fn fg_restore(before_pid: i32, before_wid: u32, target_pid: i32) -> i32 = "bgcua_sys_fg_restore";
 
