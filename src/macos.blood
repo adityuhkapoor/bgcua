@@ -210,6 +210,16 @@ pub shareable extern service MacSys {
         cvv: [u8],
         name: [u8],
     ) -> u64 = "bgcua_sys_tab_vcard_fill";
+
+    // Pure deterministic AppleScript window/tab ID resolution helpers
+    fn build_tab_lookup_script(app: [u8], tab_id: [u8]) -> u64 = "bgcua_sys_build_tab_lookup_script";
+    fn match_as_win_id_json(
+        as_wins_json: [u8],
+        cg_wins_json: [u8],
+        target_wid: u32,
+        title: [u8],
+    ) -> u64 = "bgcua_sys_match_as_win_id_json";
+    fn as_error_is_missing_target(err: [u8]) -> i32 = "bgcua_sys_as_error_is_missing_target";
 }
 
 pub const BIO_UNAVAILABLE: i32 = 0i32

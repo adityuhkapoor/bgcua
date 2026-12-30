@@ -581,3 +581,110 @@ test "vcard vault zero plaintext on disk, biometric gate, merchant lock, spend l
         assert bio_av >= 0i32 && bio_av <= 2i32
     }
 }
+
+test "cached as_window_id lookup prefers matching tab record and guards pid" {
+    let win = bgcua.types.WindowInfo {
+        wid: 43468u32, pid: 500i32, app: "Google Chrome", bundle_id: "com.google.Chrome",
+        profile: "Work", title: "", x: 0.0, y: 25.0, w: 1200.0, h: 800.0, on_screen: true, layer: 0i64,
+    }
+    // Prefers matching tab record over window record
+    let own_win1 = bgcua.browser.OwnedRecord {
+        wid: 43468u32, pid: 500i32, as_window_id: "111", tab_id: "10", browser: "Google Chrome", profile: "Work",
+    }
+    let own_tab1 = bgcua.browser.OwnedTabRecord {
+        tab_id: "861967846", wid: 43468u32, pid: 500i32, as_window_id: "222",
+    }
+    assert bgcua.browser.pick_cached_as_window_id(win, .Some("861967846"), .Some(own_win1), .Some(own_tab1)) == "222"
+    // Falls back to window record when tab record is missing
+    let own_win2 = bgcua.browser.OwnedRecord {
+        wid: 43468u32, pid: 500i32, as_window_id: "111", tab_id: "10", browser: "Google Chrome", profile: "Work",
+    }
+    assert bgcua.browser.pick_cached_as_window_id(win, .Some("861967839"), .Some(own_win2), .None) == "111"
+    // Falls back to tab record when window record is absent or has empty as_window_id
+    let empty_win = bgcua.browser.OwnedRecord {
+        wid: 43468u32, pid: 500i32, as_window_id: "", tab_id: "10", browser: "Google Chrome", profile: "Work",
+    }
+    let own_tab2 = bgcua.browser.OwnedTabRecord {
+        tab_id: "861967846", wid: 43468u32, pid: 500i32, as_window_id: "222",
+    }
+    assert bgcua.browser.pick_cached_as_window_id(win, .Some("861967846"), .Some(empty_win), .Some(own_tab2)) == "222"
+    // Ignores stale pid records
+    let wrong_pid_tab1 = bgcua.browser.OwnedTabRecord {
+        tab_id: "861967846", wid: 43468u32, pid: 999i32, as_window_id: "333",
+    }
+    assert bgcua.browser.pick_cached_as_window_id(win, .Some("861967846"), .None, .Some(wrong_pid_tab1)) == ""
+    let own_win3 = bgcua.browser.OwnedRecord {
+        wid: 43468u32, pid: 500i32, as_window_id: "111", tab_id: "10", browser: "Google Chrome", profile: "Work",
+    }
+    let wrong_pid_tab2 = bgcua.browser.OwnedTabRecord {
+        tab_id: "861967846", wid: 43468u32, pid: 999i32, as_window_id: "333",
+    }
+    assert bgcua.browser.pick_cached_as_window_id(win, .Some("861967846"), .Some(own_win3), .Some(wrong_pid_tab2)) == "111"
+}
+
+test "tabId-direct AppleScript builder and bounds/title window matcher handle empty and changed titles" {
+    provide { bgcua.macos.MacSys } {
+        // 1. Numeric Chromium tabId lookup script uses id of every tab of w and never reads title/name/bounds/URL
+        let num_script = bgcua.macos.take_buf(bgcua.macos.MacSys.build_tab_lookup_script("Google Chrome", "861967846")) ?? ""
+        assert num_script.contains("id of every tab of w")
+        assert num_script.contains("set targetNum to 861967846")
+        assert num_script.contains("if tids contains targetNum then return (id of w as text)")
+        assert num_script.contains("(t as text) is targetStr")
+        assert !num_script.contains("title of")
+        assert !num_script.contains("name of")
+        assert !num_script.contains("bounds of")
+        assert !num_script.contains("URL of")
+
+        // 2. Non-numeric (e.g., Arc UUID) tabId uses string comparison without targetNum
+        let str_script = bgcua.macos.take_buf(bgcua.macos.MacSys.build_tab_lookup_script("Arc", "tab-uuid-abc-123")) ?? ""
+        assert str_script.contains("set targetStr to \"tab-uuid-abc-123\"")
+        assert !str_script.contains("targetNum")
+
+        // 3. Empty tabId yields empty script
+        let empty_script = bgcua.macos.take_buf(bgcua.macos.MacSys.build_tab_lookup_script("Google Chrome", "   ")) ?? ""
+        assert empty_script == ""
+
+        // 4. Empty active tab title matches exact {x, y, x+w, y+h} bounds across multiple Chrome windows
+        let as_wins = "[{\"windowId\":\"1001\",\"x\":0,\"y\":25,\"w\":1200,\"h\":800,\"name\":\"\",\"activeTitle\":\"\"},{\"windowId\":\"1002\",\"x\":100,\"y\":80,\"w\":900,\"h\":700,\"name\":\"Other\",\"activeTitle\":\"Other\"}]"
+        let cg_wins = "[{\"wid\":43468,\"x\":0,\"y\":25,\"w\":1200,\"h\":800,\"title\":\"\"},{\"wid\":43469,\"x\":100,\"y\":80,\"w\":900,\"h\":700,\"title\":\"Other\"}]"
+        let hit_empty = bgcua.macos.take_buf(bgcua.macos.MacSys.match_as_win_id_json(as_wins, cg_wins, 43468u32, "")) ?? ""
+        assert hit_empty == "1001"
+
+        // 5. Changed active tab title still matches by exact bounds even when old title disagrees
+        let as_changed = "[{\"windowId\":\"1001\",\"x\":0,\"y\":25,\"w\":1200,\"h\":800,\"name\":\"New Tab\",\"activeTitle\":\"New Tab\"},{\"windowId\":\"1002\",\"x\":100,\"y\":80,\"w\":900,\"h\":700,\"name\":\"Mail\",\"activeTitle\":\"Mail\"}]"
+        let hit_changed = bgcua.macos.take_buf(bgcua.macos.MacSys.match_as_win_id_json(as_changed, cg_wins, 43468u32, "Old Page Title")) ?? ""
+        assert hit_changed == "1001"
+
+        // 6. Tolerant bounds match picks closest edge fit when multiple candidates are within 16px
+        let as_close = "[{\"windowId\":\"2001\",\"x\":10,\"y\":35,\"w\":1200,\"h\":800,\"name\":\"\",\"activeTitle\":\"\"},{\"windowId\":\"2002\",\"x\":2,\"y\":27,\"w\":1200,\"h\":800,\"name\":\"\",\"activeTitle\":\"\"}]"
+        let hit_closest = bgcua.macos.take_buf(bgcua.macos.MacSys.match_as_win_id_json(as_close, cg_wins, 43468u32, "")) ?? ""
+        assert hit_closest == "2002"
+
+        // 7. Identical stacked bounds disambiguate using title
+        let as_stacked = "[{\"windowId\":\"3001\",\"x\":0,\"y\":25,\"w\":1200,\"h\":800,\"name\":\"Docs\",\"activeTitle\":\"Docs\"},{\"windowId\":\"3002\",\"x\":0,\"y\":25,\"w\":1200,\"h\":800,\"name\":\"Checkout\",\"activeTitle\":\"Checkout\"}]"
+        let hit_stacked = bgcua.macos.take_buf(bgcua.macos.MacSys.match_as_win_id_json(as_stacked, cg_wins, 43468u32, "Checkout")) ?? ""
+        assert hit_stacked == "3002"
+
+        // 8. Single-window fast path succeeds even with empty title AND bounds drift > 100px
+        let as_single = "[{\"windowId\":\"4001\",\"x\":300,\"y\":200,\"w\":800,\"h\":600,\"name\":\"\",\"activeTitle\":\"\"}]"
+        let cg_single = "[{\"wid\":43468,\"x\":0,\"y\":25,\"w\":1200,\"h\":800,\"title\":\"\"}]"
+        let hit_single = bgcua.macos.take_buf(bgcua.macos.MacSys.match_as_win_id_json(as_single, cg_single, 43468u32, "")) ?? ""
+        assert hit_single == "4001"
+
+        // 9. Non-active tab title fallback resolves uniquely when bounds drifted > 16px after user switched tabs
+        let as_tabs = "[{\"windowId\":\"5001\",\"x\":400,\"y\":300,\"w\":800,\"h\":600,\"name\":\"Inbox\",\"activeTitle\":\"Inbox\",\"tabTitles\":[\"Inbox\",\"Target Dashboard\"]},{\"windowId\":\"5002\",\"x\":500,\"y\":350,\"w\":800,\"h\":600,\"name\":\"Docs\",\"activeTitle\":\"Docs\",\"tabTitles\":[\"Docs\",\"Calendar\"]}]"
+        let hit_tab_fallback = bgcua.macos.take_buf(bgcua.macos.MacSys.match_as_win_id_json(as_tabs, cg_wins, 43468u32, "Target Dashboard")) ?? ""
+        assert hit_tab_fallback == "5001"
+
+        // 10. Ambiguous non-active tab title across 2 windows with drifted bounds returns empty (never guesses wrong window)
+        let as_ambig = "[{\"windowId\":\"5001\",\"x\":400,\"y\":300,\"w\":800,\"h\":600,\"name\":\"A\",\"activeTitle\":\"A\",\"tabTitles\":[\"Shared Title\"]},{\"windowId\":\"5002\",\"x\":500,\"y\":350,\"w\":800,\"h\":600,\"name\":\"B\",\"activeTitle\":\"B\",\"tabTitles\":[\"Shared Title\"]}]"
+        let hit_ambig = bgcua.macos.take_buf(bgcua.macos.MacSys.match_as_win_id_json(as_ambig, cg_wins, 43468u32, "Shared Title")) ?? ""
+        assert hit_ambig == ""
+
+        // 11. Missing-target AppleScript error classifier handles curly & straight apostrophes and excludes JS-disabled errors
+        assert bgcua.macos.MacSys.as_error_is_missing_target("Google Chrome got an error: Can\u{2019}t get tab id 861967846 of window id 12345.") == 1i32
+        assert bgcua.macos.MacSys.as_error_is_missing_target("Can't get window id 999") == 1i32
+        assert bgcua.macos.MacSys.as_error_is_missing_target("missing browser window id") == 1i32
+        assert bgcua.macos.MacSys.as_error_is_missing_target("Executing JavaScript through AppleScript is turned off.") == 0i32
+    }
+}
