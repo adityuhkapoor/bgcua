@@ -33,28 +33,26 @@ pub struct NavResult {
     pub method: str,
 }
 
-priv fn owned_dir() -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? "/tmp"
+priv fn owned_dir_for(home: str) -> str {
     "$home/Library/Caches/bgcua/windows"
 }
 
-priv fn owned_tabs_dir() -> str needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? "/tmp"
+priv fn owned_tabs_dir_for(home: str) -> str {
     "$home/Library/Caches/bgcua/tabs"
 }
 
-priv fn owned_file(wid: u32) -> str needs { std.sys.Env } {
-    let dir = owned_dir()
+priv fn owned_file_for(home: str, wid: u32) -> str {
+    let dir = owned_dir_for(home)
     "$dir/$wid.json"
 }
 
-priv fn owned_tab_file(tab_id: str) -> str needs { std.sys.Env } {
-    let dir = owned_tabs_dir()
+priv fn owned_tab_file_for(home: str, tab_id: str) -> str {
+    let dir = owned_tabs_dir_for(home)
     "$dir/$tab_id.json"
 }
 
-pub fn read_owned(win: bgcua.types.WindowInfo) -> Option<OwnedRecord> needs { std.sys.Env, std.sys.Fs } {
-    let path = owned_file(win.wid)
+pub fn read_owned_at(home: str, win: bgcua.types.WindowInfo) -> Option<OwnedRecord> needs { std.sys.Fs } {
+    let path = owned_file_for(home, win.wid)
     let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => { return .None } }
     let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { return .None } }
     let .Some(wid) = bgcua.types.ju32(v, "wid") else { return .None }
@@ -77,25 +75,29 @@ pub fn read_owned(win: bgcua.types.WindowInfo) -> Option<OwnedRecord> needs { st
     })
 }
 
-priv fn write_owned(rec: OwnedRecord) needs { std.sys.Env, std.sys.Fs } fails { BrowserFailure } {
-    let dir = owned_dir()
+pub fn read_owned(win: bgcua.types.WindowInfo) -> Option<OwnedRecord> needs { std.sys.Env, std.sys.Fs } {
+    read_owned_at(std.sys.Env.var("HOME") ?? "/tmp", win)
+}
+
+priv fn write_owned_at(home: str, rec: OwnedRecord) needs { std.sys.Fs } fails { BrowserFailure } {
+    let dir = owned_dir_for(home)
     try {
         std.sys.Fs.make_dir_all(dir)?
     } catch {
         std.sys.IoError { .. } => { fail BrowserFailure { message: "Failed to create cache directory $dir" } }
     }
-    let path = owned_file(rec.wid)
+    let path = owned_file_for(home, rec.wid)
     let json = "{\"wid\":${rec.wid},\"pid\":${rec.pid},\"asWindowId\":${std.json.encode(rec.as_window_id)},\"tabId\":${std.json.encode(rec.tab_id)},\"browser\":${std.json.encode(rec.browser)},\"profile\":${std.json.encode(rec.profile)}}"
     try {
-        std.sys.Fs.write(path, std.bytes.of_str(json))?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(json))?
     } catch {
         std.sys.IoError { .. } => { fail BrowserFailure { message: "Failed to write ownership record $path" } }
     }
 }
 
-pub fn read_owned_tab(tab_id: str) -> Option<OwnedTabRecord> needs { std.sys.Env, std.sys.Fs } {
+pub fn read_owned_tab_at(home: str, tab_id: str) -> Option<OwnedTabRecord> needs { std.sys.Fs } {
     if tab_id.is_empty() { return .None }
-    let path = owned_tab_file(tab_id)
+    let path = owned_tab_file_for(home, tab_id)
     let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => { return .None } }
     let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => { return .None } }
     let .Some(wid) = bgcua.types.ju32(v, "wid") else { return .None }
@@ -108,17 +110,21 @@ pub fn read_owned_tab(tab_id: str) -> Option<OwnedTabRecord> needs { std.sys.Env
     })
 }
 
-priv fn write_owned_tab(rec: OwnedTabRecord) needs { std.sys.Env, std.sys.Fs } fails { BrowserFailure } {
-    let dir = owned_tabs_dir()
+pub fn read_owned_tab(tab_id: str) -> Option<OwnedTabRecord> needs { std.sys.Env, std.sys.Fs } {
+    read_owned_tab_at(std.sys.Env.var("HOME") ?? "/tmp", tab_id)
+}
+
+priv fn write_owned_tab_at(home: str, rec: OwnedTabRecord) needs { std.sys.Fs } fails { BrowserFailure } {
+    let dir = owned_tabs_dir_for(home)
     try {
         std.sys.Fs.make_dir_all(dir)?
     } catch {
         std.sys.IoError { .. } => { fail BrowserFailure { message: "Failed to create tab cache directory $dir" } }
     }
-    let path = owned_tab_file(rec.tab_id)
+    let path = owned_tab_file_for(home, rec.tab_id)
     let json = "{\"tabId\":${std.json.encode(rec.tab_id)},\"wid\":${rec.wid},\"pid\":${rec.pid},\"asWindowId\":${std.json.encode(rec.as_window_id)}}"
     try {
-        std.sys.Fs.write(path, std.bytes.of_str(json))?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(json))?
     } catch {
         std.sys.IoError { .. } => { fail BrowserFailure { message: "Failed to write tab ownership record $path" } }
     }
@@ -158,20 +164,49 @@ pub fn pick_cached_as_window_id(
     ""
 }
 
-pub fn as_window_id_for_tab(
+pub fn as_window_id_for_tab_at(
+    home: str,
     win: bgcua.types.WindowInfo,
     tab_id: Option<str>,
-) -> str needs { std.sys.Env, std.sys.Fs } {
-    let owned_win = read_owned(win)
+) -> str needs { std.sys.Fs } {
+    let owned_win = read_owned_at(home, win)
     let owned_tab: Option<OwnedTabRecord> = match tab_id {
-        .Some(tid) if !tid.is_empty() => read_owned_tab(tid),
+        .Some(tid) if !tid.is_empty() => read_owned_tab_at(home, tid),
         _ => .None,
     }
     pick_cached_as_window_id(win, tab_id, owned_win, owned_tab)
 }
 
+pub fn as_window_id_for_tab(
+    win: bgcua.types.WindowInfo,
+    tab_id: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs } {
+    as_window_id_for_tab_at(std.sys.Env.var("HOME") ?? "/tmp", win, tab_id)
+}
+
+pub fn as_window_id_for_at(home: str, win: bgcua.types.WindowInfo) -> str needs { std.sys.Fs } {
+    as_window_id_for_tab_at(home, win, .None)
+}
+
 pub fn as_window_id_for(win: bgcua.types.WindowInfo) -> str needs { std.sys.Env, std.sys.Fs } {
-    as_window_id_for_tab(win, .None)
+    as_window_id_for_at(std.sys.Env.var("HOME") ?? "/tmp", win)
+}
+
+pub fn blocked_at(
+    home: str,
+    win: bgcua.types.WindowInfo,
+    tab_id: Option<str>,
+    allow_foreground: bool,
+) -> Option<str> needs { std.sys.Fs, bgcua.macos.MacSys } {
+    if allow_foreground { return .None }
+    // Actions targeting a specific non-active/owned tab do not steal focus or disturb the user's active tab
+    if tab_id is .Some(tid) {
+        if !tid.is_empty() && read_owned_tab_at(home, tid).is_some() { return .None }
+    }
+    if read_owned_at(home, win).is_none() { return .None }
+    let .Some(front) = bgcua.front.now() else { return .None }
+    if front.wid != win.wid { return .None }
+    .Some("wid ${win.wid} is the window the user is working in now. Leave it and open another with op=open, or pass allowForeground=true")
 }
 
 pub fn blocked(
@@ -179,15 +214,7 @@ pub fn blocked(
     tab_id: Option<str>,
     allow_foreground: bool,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } {
-    if allow_foreground { return .None }
-    // Actions targeting a specific non-active/owned tab do not steal focus or disturb the user's active tab
-    if tab_id is .Some(tid) {
-        if !tid.is_empty() && read_owned_tab(tid).is_some() { return .None }
-    }
-    if read_owned(win).is_none() { return .None }
-    let .Some(front) = bgcua.front.now() else { return .None }
-    if front.wid != win.wid { return .None }
-    .Some("wid ${win.wid} is the window the user is working in now. Leave it and open another with op=open, or pass allowForeground=true")
+    blocked_at(std.sys.Env.var("HOME") ?? "/tmp", win, tab_id, allow_foreground)
 }
 
 pub fn check_url(url: str) fails { BrowserFailure } {
@@ -240,7 +267,8 @@ pub fn list_tabs(
     bgcua.macos.take_buf(bgcua.macos.MacSys.list_tabs(bf, pf, wf, tf, uf)) ?? "[]"
 }
 
-pub fn open(
+pub fn open_at(
+    home: str,
     url: str,
     browser: Option<str>,
     profile: Option<str>,
@@ -249,7 +277,7 @@ pub fn open(
     width: Option<f64>,
     height: Option<f64>,
     timeout_ms: i64,
-) -> OpenResult needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
+) -> OpenResult needs { std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
     check_url(url)?
     let frame = compute_placement(width ?? 1200.0, height ?? 800.0, bgcua.macos.dock_frame())
     let b_str = browser ?? ""
@@ -283,10 +311,10 @@ pub fn open(
     let is_tab_mode = bgcua.types.to_ascii_lower(m_str) == "tab"
     if is_tab_mode {
         if !tab_id_str.is_empty() {
-            write_owned_tab(OwnedTabRecord { tab_id: tab_id_str.clone(), wid, pid, as_window_id: as_win_id.clone() })?
+            write_owned_tab_at(home, OwnedTabRecord { tab_id: tab_id_str.clone(), wid, pid, as_window_id: as_win_id.clone() })?
         }
     } else {
-        write_owned(OwnedRecord {
+        write_owned_at(home, OwnedRecord {
             wid,
             pid,
             as_window_id: as_win_id.clone(),
@@ -315,25 +343,48 @@ pub fn open(
     OpenResult { win, tab_id: tid_opt, loaded, method }
 }
 
+pub fn open(
+    url: str,
+    browser: Option<str>,
+    profile: Option<str>,
+    mode: Option<str>,
+    target_wid: Option<u32>,
+    width: Option<f64>,
+    height: Option<f64>,
+    timeout_ms: i64,
+) -> OpenResult needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
+    open_at(std.sys.Env.var("HOME") ?? "/tmp", url, browser, profile, mode, target_wid, width, height, timeout_ms)
+}
+
+pub fn open_tab_at(
+    home: str,
+    win: bgcua.types.WindowInfo,
+    url: str,
+    timeout_ms: i64,
+) -> OpenResult needs { std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
+    let b_opt: Option<str> = if win.bundle_id.is_empty() { .None } else { .Some(win.bundle_id.clone()) }
+    open_at(home, url, b_opt, .None, .Some("tab"), .Some(win.wid), .None, .None, timeout_ms)?
+}
+
 pub fn open_tab(
     win: bgcua.types.WindowInfo,
     url: str,
     timeout_ms: i64,
 ) -> OpenResult needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
-    let b_opt: Option<str> = if win.bundle_id.is_empty() { .None } else { .Some(win.bundle_id.clone()) }
-    open(url, b_opt, .None, .Some("tab"), .Some(win.wid), .None, .None, timeout_ms)?
+    open_tab_at(std.sys.Env.var("HOME") ?? "/tmp", win, url, timeout_ms)?
 }
 
-pub fn navigate(
+pub fn navigate_at(
+    home: str,
     win: bgcua.types.WindowInfo,
     tab_id: Option<str>,
     url: str,
     timeout_ms: i64,
-) -> NavResult needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
+) -> NavResult needs { std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
     check_url(url)?
-    let owned_win = read_owned(win)
+    let owned_win = read_owned_at(home, win)
     let tid_str = tab_id ?? ""
-    let owned_tab: Option<OwnedTabRecord> = if !tid_str.is_empty() { read_owned_tab(tid_str) } else { .None }
+    let owned_tab: Option<OwnedTabRecord> = if !tid_str.is_empty() { read_owned_tab_at(home, tid_str) } else { .None }
 
     if owned_win.is_none() && owned_tab.is_none() {
         fail BrowserFailure {
@@ -360,13 +411,23 @@ pub fn navigate(
     }
 }
 
-pub fn close(
+pub fn navigate(
     win: bgcua.types.WindowInfo,
     tab_id: Option<str>,
-) -> str needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
-    let owned_win = read_owned(win)
+    url: str,
+    timeout_ms: i64,
+) -> NavResult needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
+    navigate_at(std.sys.Env.var("HOME") ?? "/tmp", win, tab_id, url, timeout_ms)
+}
+
+pub fn close_at(
+    home: str,
+    win: bgcua.types.WindowInfo,
+    tab_id: Option<str>,
+) -> str needs { std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
+    let owned_win = read_owned_at(home, win)
     let tid_str = tab_id ?? ""
-    let owned_tab: Option<OwnedTabRecord> = if !tid_str.is_empty() { read_owned_tab(tid_str) } else { .None }
+    let owned_tab: Option<OwnedTabRecord> = if !tid_str.is_empty() { read_owned_tab_at(home, tid_str) } else { .None }
 
     if !tid_str.is_empty() {
         if owned_win.is_none() && owned_tab.is_none() {
@@ -386,7 +447,7 @@ pub fn close(
         if !(bgcua.types.jbool(parsed, "ok") ?? false) {
             fail BrowserFailure { message: bgcua.types.jstr(parsed, "error") ?? "Failed to close tab" }
         }
-        let _ = try { std.sys.Fs.remove(owned_tab_file(tid_str))?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(owned_tab_file_for(home, tid_str))?; true } catch { std.sys.IoError { .. } => false }
         return bgcua.types.jstr(parsed, "method") ?? "apple_events_close_tab"
     }
 
@@ -406,6 +467,13 @@ pub fn close(
     if !(bgcua.types.jbool(parsed, "ok") ?? false) {
         fail BrowserFailure { message: bgcua.types.jstr(parsed, "error") ?? "Failed to close window" }
     }
-    let _ = try { std.sys.Fs.remove(owned_file(win.wid))?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.remove(owned_file_for(home, win.wid))?; true } catch { std.sys.IoError { .. } => false }
     bgcua.types.jstr(parsed, "method") ?? "apple_events_close_window"
+}
+
+pub fn close(
+    win: bgcua.types.WindowInfo,
+    tab_id: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
+    close_at(std.sys.Env.var("HOME") ?? "/tmp", win, tab_id)
 }

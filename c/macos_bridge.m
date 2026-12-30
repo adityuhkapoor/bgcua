@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
@@ -59,13 +60,12 @@ typedef struct {
     int started;
 } BgFocusGuard;
 
-static _Atomic int32_t g_last_fg_guard_interventions = 0;
+static _Thread_local int32_t t_last_fg_guard_interventions = 0;
 static _Atomic uint64_t g_trailing_guard_gen = 0;
 static pthread_mutex_t g_trailing_act_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t g_fg_before_wids_mu = PTHREAD_MUTEX_INITIALIZER;
-static int32_t g_fg_before_pid = 0;
-static uint32_t *g_fg_before_wids_arr = NULL;
-static size_t g_fg_before_wids_count = 0;
+static _Thread_local int32_t t_fg_before_pid = 0;
+static _Thread_local uint32_t *t_fg_before_wids_arr = NULL;
+static _Thread_local size_t t_fg_before_wids_count = 0;
 
 static void bg_fg_store_before_wids(int32_t pid, const uint32_t *arr, size_t count);
 static void bg_fg_store_before_wids_set(int32_t pid, NSSet<NSNumber *> *wids);
@@ -79,6 +79,76 @@ static int bg_is_preexisting_other_win(
     int targetAbovePrev,
     int hasNewRaisedWin
 );
+
+// ============================================================================
+// 0. Fine-Grained Per-Resource Locking (In-Process Stripes + Cross-Process flock)
+// ============================================================================
+
+#define BG_LOCK_STRIPES 64
+
+static pthread_mutex_t g_res_stripes[BG_LOCK_STRIPES] = {
+    [0 ... BG_LOCK_STRIPES - 1] = PTHREAD_MUTEX_INITIALIZER
+};
+
+typedef struct {
+    size_t stripe;
+    int fd;
+    int locked;
+} BgResLock;
+
+static uint64_t bg_fnv1a64(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    if (!s) return h;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static BgResLock bg_res_lock_acquire(const char *key) {
+    BgResLock lk = { .stripe = 0, .fd = -1, .locked = 0 };
+    if (!key || key[0] == '\0') return lk;
+    uint64_t hash = bg_fnv1a64(key);
+    lk.stripe = (size_t)(hash % BG_LOCK_STRIPES);
+    pthread_mutex_lock(&g_res_stripes[lk.stripe]);
+    lk.locked = 1;
+
+    @autoreleasepool {
+        NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/bgcua/locks"];
+        [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:nil];
+        char fname[64];
+        snprintf(fname, sizeof(fname), "r-%016llx.lock", (unsigned long long)hash);
+        NSString *path = [dir stringByAppendingPathComponent:[NSString stringWithUTF8String:fname]];
+        int fd = open([path fileSystemRepresentation], O_CREAT | O_RDWR, 0600);
+        if (fd >= 0) {
+            int rc;
+            do {
+                rc = flock(fd, LOCK_EX);
+            } while (rc != 0 && errno == EINTR);
+            if (rc == 0) {
+                lk.fd = fd;
+            } else {
+                close(fd);
+            }
+        }
+    }
+    return lk;
+}
+
+static void bg_res_lock_release(BgResLock *lk) {
+    if (!lk || !lk->locked) return;
+    if (lk->fd >= 0) {
+        (void)flock(lk->fd, LOCK_UN);
+        close(lk->fd);
+        lk->fd = -1;
+    }
+    pthread_mutex_unlock(&g_res_stripes[lk->stripe]);
+    lk->locked = 0;
+}
 
 static BgFocusSnap bg_focus_snapshot(void);
 static void bg_focus_restore(BgFocusSnap snap, pid_t browserPid, NSString *browserName, NSString *prevAsWinId);
@@ -386,17 +456,20 @@ int32_t bgcua_sys_front_window(int32_t *out_pid, uint32_t *out_wid) {
 // 4. Accessibility Engine (AXUIElement + 12-Snapshot Cache + Live Handles)
 // ============================================================================
 
+static pthread_mutex_t g_ax_state_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableSet<NSNumber *> *g_enhanced_pids = nil;
 static uint64_t g_snapshot_seq = 0;
 static NSMutableArray<NSString *> *g_snapshot_order = nil;
 // snapshotId -> @{ nodeId: @{ @"el": (__bridge id)AXUIElementRef, @"info": NSDictionary } }
 static NSMutableDictionary<NSString *, NSMutableDictionary *> *g_snapshot_cache = nil;
+static const NSUInteger kBgMaxSnapshots = 64;
 
 typedef struct {
     uint64_t id;
     AXUIElementRef el;
 } BgAxSlot;
 
+static pthread_mutex_t g_ax_handle_mu = PTHREAD_MUTEX_INITIALIZER;
 static BgAxSlot *g_ax_handles = NULL;
 static size_t g_ax_handle_count = 0;
 static size_t g_ax_handle_cap = 0;
@@ -414,10 +487,12 @@ static void ax_init_globals(void) {
 static uint64_t ax_retain_handle(AXUIElementRef el) {
     if (!el) return 0;
     CFRetain(el);
+    pthread_mutex_lock(&g_ax_handle_mu);
     if (g_ax_handle_count == g_ax_handle_cap) {
         size_t next = g_ax_handle_cap == 0 ? 32 : g_ax_handle_cap * 2;
         BgAxSlot *grown = (BgAxSlot *)realloc(g_ax_handles, next * sizeof(BgAxSlot));
         if (!grown) {
+            pthread_mutex_unlock(&g_ax_handle_mu);
             CFRelease(el);
             return 0;
         }
@@ -426,33 +501,49 @@ static uint64_t ax_retain_handle(AXUIElementRef el) {
     }
     uint64_t id = g_ax_handle_seq++;
     g_ax_handles[g_ax_handle_count++] = (BgAxSlot){ .id = id, .el = el };
+    pthread_mutex_unlock(&g_ax_handle_mu);
     return id;
 }
 
-static AXUIElementRef ax_get_handle(uint64_t handle) {
+// Returns a +1 retained AXUIElementRef (caller MUST CFRelease) so concurrent ax_release cannot cause UAF.
+static AXUIElementRef ax_get_handle_retained(uint64_t handle) {
     if (handle == 0) return NULL;
+    AXUIElementRef out = NULL;
+    pthread_mutex_lock(&g_ax_handle_mu);
     for (size_t i = 0; i < g_ax_handle_count; i++) {
-        if (g_ax_handles[i].id == handle) return g_ax_handles[i].el;
+        if (g_ax_handles[i].id == handle) {
+            out = g_ax_handles[i].el;
+            if (out) CFRetain(out);
+            break;
+        }
     }
-    return NULL;
+    pthread_mutex_unlock(&g_ax_handle_mu);
+    return out;
 }
 
 void bgcua_sys_ax_release(uint64_t handle) {
     if (handle == 0) return;
+    AXUIElementRef toRelease = NULL;
+    pthread_mutex_lock(&g_ax_handle_mu);
     for (size_t i = 0; i < g_ax_handle_count; i++) {
         if (g_ax_handles[i].id == handle) {
-            if (g_ax_handles[i].el) CFRelease(g_ax_handles[i].el);
+            toRelease = g_ax_handles[i].el;
             g_ax_handles[i] = g_ax_handles[g_ax_handle_count - 1];
             g_ax_handle_count--;
-            return;
+            break;
         }
     }
+    pthread_mutex_unlock(&g_ax_handle_mu);
+    if (toRelease) CFRelease(toRelease);
 }
 
 static void ax_ensure_enhanced(pid_t pid) {
     ax_init_globals();
     NSNumber *key = @(pid);
-    if ([g_enhanced_pids containsObject:key]) return;
+    pthread_mutex_lock(&g_ax_state_mu);
+    BOOL seen = [g_enhanced_pids containsObject:key];
+    pthread_mutex_unlock(&g_ax_state_mu);
+    if (seen) return;
     AXUIElementRef appEl = AXUIElementCreateApplication(pid);
     if (appEl) {
         AXUIElementSetMessagingTimeout(appEl, 1.0f);
@@ -460,7 +551,9 @@ static void ax_ensure_enhanced(pid_t pid) {
         AXUIElementSetAttributeValue(appEl, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
         CFRelease(appEl);
     }
+    pthread_mutex_lock(&g_ax_state_mu);
     [g_enhanced_pids addObject:key];
+    pthread_mutex_unlock(&g_ax_state_mu);
 }
 
 static NSString *ax_trim_str(NSString *s) {
@@ -784,8 +877,10 @@ uint64_t bgcua_sys_ax_tree(
             skipSubtreeRoles = [NSSet setWithArray:@[@"AXMenuBar"]];
         });
 
-        g_snapshot_seq++;
-        NSString *snapId = [NSString stringWithFormat:@"s%llu", (unsigned long long)g_snapshot_seq];
+        pthread_mutex_lock(&g_ax_state_mu);
+        uint64_t snapNum = ++g_snapshot_seq;
+        pthread_mutex_unlock(&g_ax_state_mu);
+        NSString *snapId = [NSString stringWithFormat:@"s%llu", (unsigned long long)snapNum];
         NSMutableDictionary *cacheForSnap = [NSMutableDictionary dictionary];
         NSMutableArray *nodes = [NSMutableArray arrayWithCapacity:(NSUInteger)(max_nodes < 256 ? max_nodes : 256)];
 
@@ -912,13 +1007,15 @@ uint64_t bgcua_sys_ax_tree(
         walk(root, 0);
         CFRelease(root);
 
+        pthread_mutex_lock(&g_ax_state_mu);
         g_snapshot_cache[snapId] = cacheForSnap;
         [g_snapshot_order addObject:snapId];
-        if (g_snapshot_order.count > 12) {
+        while (g_snapshot_order.count > kBgMaxSnapshots) {
             NSString *old = g_snapshot_order[0];
             [g_snapshot_order removeObjectAtIndex:0];
             [g_snapshot_cache removeObjectForKey:old];
         }
+        pthread_mutex_unlock(&g_ax_state_mu);
 
         double elapsed = round((CFAbsoluteTimeGetCurrent() - t0) * 10000.0) / 10.0;
         NSDictionary *res = @{
@@ -1054,6 +1151,7 @@ uint64_t bgcua_sys_ax_lookup(
         NSString *snapId = nsstr_from_slice(snap_ptr, snap_len);
         NSString *nodeId = nsstr_from_slice(node_ptr, node_len);
         NSDictionary *item = nil;
+        pthread_mutex_lock(&g_ax_state_mu);
         if (snapId.length > 0) {
             item = g_snapshot_cache[snapId][nodeId];
         }
@@ -1061,15 +1159,20 @@ uint64_t bgcua_sys_ax_lookup(
             NSString *latest = g_snapshot_order.lastObject;
             item = g_snapshot_cache[latest][nodeId];
         }
-        if (!item) {
+        AXUIElementRef el = item ? (__bridge AXUIElementRef)item[@"el"] : NULL;
+        NSDictionary *infoCopy = item ? item[@"info"] : nil;
+        if (el) CFRetain(el);
+        pthread_mutex_unlock(&g_ax_state_mu);
+        if (!el || !infoCopy) {
+            if (el) CFRelease(el);
             return buf_store_json(@{ @"found": @NO });
         }
-        AXUIElementRef el = (__bridge AXUIElementRef)item[@"el"];
         uint64_t h = ax_retain_handle(el);
+        CFRelease(el);
         return buf_store_json(@{
             @"found": @YES,
             @"handle": @(h),
-            @"info": item[@"info"],
+            @"info": infoCopy,
         });
     }
 }
@@ -1459,7 +1562,7 @@ static void bg_ax_guard_end(BgAxGuardScope *s, useconds_t settle_us) {
 
 uint64_t bgcua_sys_ax_press(uint64_t el_handle) {
     @autoreleasepool {
-        AXUIElementRef el = ax_get_handle(el_handle);
+        AXUIElementRef el = ax_get_handle_retained(el_handle);
         if (!el) return buf_store_json(@{ @"ok": @NO, @"error": @(-25200) });
         BgAxGuardScope scope;
         bg_ax_guard_begin(&scope, el);
@@ -1478,6 +1581,7 @@ uint64_t bgcua_sys_ax_press(uint64_t el_handle) {
             if ([actions containsObject:act]) {
                 AXError err = AXUIElementPerformAction(el, (__bridge CFStringRef)act);
                 if (err == kAXErrorSuccess) {
+                    CFRelease(el);
                     if (scope.isBrowser) {
                         bg_ax_guard_end_adaptive_trailing(&scope, minSettle, maxSettle, extSettle, 2500000);
                     } else {
@@ -1488,6 +1592,7 @@ uint64_t bgcua_sys_ax_press(uint64_t el_handle) {
             }
         }
         AXError err = AXUIElementPerformAction(el, kAXPressAction);
+        CFRelease(el);
         if (scope.isBrowser) {
             if (err == kAXErrorSuccess) {
                 bg_ax_guard_end_adaptive_trailing(&scope, minSettle, maxSettle, extSettle, 2500000);
@@ -1506,14 +1611,13 @@ uint64_t bgcua_sys_ax_press(uint64_t el_handle) {
 
 uint64_t bgcua_sys_ax_select(uint64_t el_handle, int32_t selected) {
     @autoreleasepool {
-        AXUIElementRef startEl = ax_get_handle(el_handle);
+        AXUIElementRef startEl = ax_get_handle_retained(el_handle);
         if (!startEl) return buf_store_json(@{ @"ok": @NO, @"error": @(-25200) });
 
         BgAxGuardScope scope;
         bg_ax_guard_begin(&scope, startEl);
 
-        AXUIElementRef cur = startEl;
-        CFRetain(cur);
+        AXUIElementRef cur = startEl; // already +1 retained by ax_get_handle_retained
         AXError lastErr = kAXErrorAttributeUnsupported;
 
         for (int hop = 0; hop <= 6 && cur != NULL; hop++) {
@@ -1564,17 +1668,19 @@ uint64_t bgcua_sys_ax_select(uint64_t el_handle, int32_t selected) {
 
 int32_t bgcua_sys_ax_set_value(uint64_t el_handle, const uint8_t *val_ptr, size_t val_len) {
     @autoreleasepool {
-        AXUIElementRef el = ax_get_handle(el_handle);
+        AXUIElementRef el = ax_get_handle_retained(el_handle);
         if (!el) return -25200;
         Boolean settable = false;
         AXError check = AXUIElementIsAttributeSettable(el, kAXValueAttribute, &settable);
         if (check != kAXErrorSuccess || !settable) {
+            CFRelease(el);
             return (check == kAXErrorSuccess) ? -25205 : (int32_t)check;
         }
         BgAxGuardScope scope;
         bg_ax_guard_begin(&scope, el);
         NSString *val = nsstr_from_slice(val_ptr, val_len);
         AXError err = AXUIElementSetAttributeValue(el, kAXValueAttribute, (__bridge CFStringRef)val);
+        CFRelease(el);
         bg_ax_guard_end(&scope, 8000);
         return (int32_t)err;
     }
@@ -1582,11 +1688,12 @@ int32_t bgcua_sys_ax_set_value(uint64_t el_handle, const uint8_t *val_ptr, size_
 
 int32_t bgcua_sys_ax_focus(uint64_t el_handle) {
     @autoreleasepool {
-        AXUIElementRef el = ax_get_handle(el_handle);
+        AXUIElementRef el = ax_get_handle_retained(el_handle);
         if (!el) return 0;
         BgAxGuardScope scope;
         bg_ax_guard_begin(&scope, el);
         AXError err = AXUIElementSetAttributeValue(el, kAXFocusedAttribute, kCFBooleanTrue);
+        CFRelease(el);
         bg_ax_guard_end(&scope, 8000);
         return err == kAXErrorSuccess ? 1 : 0;
     }
@@ -1594,7 +1701,7 @@ int32_t bgcua_sys_ax_focus(uint64_t el_handle) {
 
 int32_t bgcua_sys_ax_focus_in_web(uint32_t wid, int32_t pid, const uint8_t *title_ptr, size_t title_len, uint64_t el_handle) {
     @autoreleasepool {
-        AXUIElementRef el = ax_get_handle(el_handle);
+        AXUIElementRef el = ax_get_handle_retained(el_handle);
         if (!el) return 0;
         BgAxGuardScope scope;
         bg_ax_guard_begin_target(&scope, pid, wid);
@@ -1610,24 +1717,28 @@ int32_t bgcua_sys_ax_focus_in_web(uint32_t wid, int32_t pid, const uint8_t *titl
         }
         AXError e1 = AXUIElementSetAttributeValue(el, kAXFocusedAttribute, kCFBooleanTrue);
         (void)AXUIElementPerformAction(el, kAXPressAction);
+        CFRelease(el);
         bg_ax_guard_end(&scope, 12000);
         return (e1 == kAXErrorSuccess) ? 1 : 0;
     }
 }
 
 int32_t bgcua_sys_ax_element_pid(uint64_t el_handle) {
-    AXUIElementRef el = ax_get_handle(el_handle);
+    AXUIElementRef el = ax_get_handle_retained(el_handle);
     if (!el) return 0;
     pid_t pid = 0;
-    if (AXUIElementGetPid(el, &pid) == kAXErrorSuccess && pid > 0) return (int32_t)pid;
+    AXError err = AXUIElementGetPid(el, &pid);
+    CFRelease(el);
+    if (err == kAXErrorSuccess && pid > 0) return (int32_t)pid;
     return 0;
 }
 
 int32_t bgcua_sys_ax_element_rect(uint64_t el_handle, double *out_x, double *out_y, double *out_w, double *out_h) {
     @autoreleasepool {
-        AXUIElementRef el = ax_get_handle(el_handle);
+        AXUIElementRef el = ax_get_handle_retained(el_handle);
         if (!el) return 0;
         NSDictionary *r = ax_copy_rect_dict(el);
+        CFRelease(el);
         if (!r) return 0;
         if (out_x) *out_x = [r[@"x"] doubleValue];
         if (out_y) *out_y = [r[@"y"] doubleValue];
@@ -1910,7 +2021,7 @@ uint64_t bgcua_sys_ax_click_at(
 // ============================================================================
 
 typedef CGError (*SLEventPostToPidFn)(int32_t pid, CGEventRef ev);
-static int64_t g_event_seq = 100;
+static _Atomic int64_t g_event_seq = 100;
 
 static void bg_post_event(CGEventRef ev, int32_t pid, uint32_t wid, bool is_pointer_event) {
     static SLEventPostToPidFn s_postToPid = NULL;
@@ -1954,8 +2065,8 @@ int32_t bgcua_sys_click_at(int32_t pid, uint32_t wid, double x, double y, int32_
             CGEventRef pd = CGEventCreateMouseEvent(src, kCGEventLeftMouseDown, off, kCGMouseButtonLeft);
             CGEventRef pu = CGEventCreateMouseEvent(src, kCGEventLeftMouseUp, off, kCGMouseButtonLeft);
             if (pd && pu) {
-                CGEventSetIntegerValueField(pd, kCGMouseEventNumber, ++g_event_seq);
-                CGEventSetIntegerValueField(pu, kCGMouseEventNumber, ++g_event_seq);
+                CGEventSetIntegerValueField(pd, kCGMouseEventNumber, atomic_fetch_add_explicit(&g_event_seq, 1, memory_order_relaxed) + 1);
+                CGEventSetIntegerValueField(pu, kCGMouseEventNumber, atomic_fetch_add_explicit(&g_event_seq, 1, memory_order_relaxed) + 1);
                 bg_post_event(pd, pid, wid, true);
                 usleep(6000);
                 bg_post_event(pu, pid, wid, true);
@@ -1974,7 +2085,7 @@ int32_t bgcua_sys_click_at(int32_t pid, uint32_t wid, double x, double y, int32_
 
         int32_t ok = 1;
         for (int c = 1; c <= clicks; c++) {
-            int64_t num = ++g_event_seq;
+            int64_t num = atomic_fetch_add_explicit(&g_event_seq, 1, memory_order_relaxed) + 1;
             CGEventRef down = CGEventCreateMouseEvent(src, downType, pt, btn);
             CGEventRef up = CGEventCreateMouseEvent(src, upType, pt, btn);
             if (!down || !up) {
@@ -2264,7 +2375,7 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
 typedef OSStatus (*GetProcessForPIDFn)(pid_t pid, ProcessSerialNumber *psn);
 typedef CGError (*SLPSSetFrontProcessWithOptionsFn)(const ProcessSerialNumber *psn, uint32_t wid, uint32_t mode);
 
-static pthread_mutex_t g_as_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_osa_lifecycle_mu = PTHREAD_MUTEX_INITIALIZER;
 
 typedef struct {
     const char *name;
@@ -2468,9 +2579,31 @@ static NSString *bg_js_literal(NSString *s) {
     return inner;
 }
 
-static pid_t g_osa_target_pid = 0;
-static ComponentInstance g_osa_ci = NULL;
-static OSASendUPP g_osa_send_upp = NULL;
+typedef struct {
+    ComponentInstance ci;
+    OSASendUPP send_upp;
+} BgOsaThreadCtx;
+
+static _Thread_local pid_t t_osa_target_pid = 0;
+static pthread_key_t g_osa_tls_key;
+static pthread_once_t g_osa_tls_once = PTHREAD_ONCE_INIT;
+
+static void bg_osa_tls_destroy(void *ptr) {
+    BgOsaThreadCtx *ctx = (BgOsaThreadCtx *)ptr;
+    if (!ctx) return;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    pthread_mutex_lock(&g_osa_lifecycle_mu);
+    if (ctx->ci) CloseComponent(ctx->ci);
+    if (ctx->send_upp) DisposeOSASendUPP(ctx->send_upp);
+    pthread_mutex_unlock(&g_osa_lifecycle_mu);
+#pragma clang diagnostic pop
+    free(ctx);
+}
+
+static void bg_osa_tls_init(void) {
+    (void)pthread_key_create(&g_osa_tls_key, bg_osa_tls_destroy);
+}
 
 static OSErr bg_osa_pid_send_proc(
     const AppleEvent *theAppleEvent,
@@ -2483,8 +2616,9 @@ static OSErr bg_osa_pid_send_proc(
     SRefCon refcon
 ) {
     (void)sendPriority; (void)idleProc; (void)filterProc; (void)refcon;
-    if (g_osa_target_pid > 0) {
-        // Leave local scripting-addition events (kCurrentProcess) untouched; redirect all external app events to g_osa_target_pid.
+    pid_t targetPid = t_osa_target_pid;
+    if (targetPid > 0) {
+        // Leave local scripting-addition events (kCurrentProcess) untouched; redirect all external app events to targetPid.
         BOOL isSelf = NO;
         AEDesc curAddr;
         if (AEGetAttributeDesc(theAppleEvent, keyAddressAttr, typeWildCard, &curAddr) == noErr) {
@@ -2501,7 +2635,7 @@ static OSErr bg_osa_pid_send_proc(
             AppleEvent patched;
             if (AEDuplicateDesc(theAppleEvent, &patched) == noErr) {
                 AEAddressDesc pidAddr;
-                if (AECreateDesc(typeKernelProcessID, &g_osa_target_pid, sizeof(g_osa_target_pid), &pidAddr) == noErr) {
+                if (AECreateDesc(typeKernelProcessID, &targetPid, sizeof(targetPid), &pidAddr) == noErr) {
                     AEPutAttributeDesc(&patched, keyAddressAttr, &pidAddr);
                     AEDisposeDesc(&pidAddr);
                 }
@@ -2514,13 +2648,35 @@ static OSErr bg_osa_pid_send_proc(
     return AESendMessage(theAppleEvent, reply, sendMode, timeOutInTicks);
 }
 
+static BgOsaThreadCtx *bg_osa_thread_ctx(void) {
+    pthread_once(&g_osa_tls_once, bg_osa_tls_init);
+    BgOsaThreadCtx *ctx = (BgOsaThreadCtx *)pthread_getspecific(g_osa_tls_key);
+    if (ctx) return ctx;
+    ctx = (BgOsaThreadCtx *)calloc(1, sizeof(BgOsaThreadCtx));
+    if (!ctx) return NULL;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    pthread_mutex_lock(&g_osa_lifecycle_mu);
+    ctx->ci = OpenDefaultComponent(kOSAComponentType, kAppleScriptSubtype);
+    if (ctx->ci) {
+        ctx->send_upp = NewOSASendUPP(bg_osa_pid_send_proc);
+        OSASetSendProc(ctx->ci, ctx->send_upp, 0);
+    }
+    pthread_mutex_unlock(&g_osa_lifecycle_mu);
+#pragma clang diagnostic pop
+    if (!ctx->ci) {
+        free(ctx);
+        return NULL;
+    }
+    pthread_setspecific(g_osa_tls_key, ctx);
+    return ctx;
+}
+
 static NSAppleEventDescriptor *bg_run_applescript_for_pid(NSString *source, pid_t targetPid, NSString **outErr) {
     if (targetPid <= 0) {
-        pthread_mutex_lock(&g_as_mu);
         NSAppleScript *script = [[NSAppleScript alloc] initWithSource:source];
         NSDictionary *errDict = nil;
         NSAppleEventDescriptor *res = [script executeAndReturnError:&errDict];
-        pthread_mutex_unlock(&g_as_mu);
         if (errDict) {
             if (outErr) {
                 NSString *msg = errDict[NSAppleScriptErrorMessage] ?: [errDict description];
@@ -2531,23 +2687,12 @@ static NSAppleEventDescriptor *bg_run_applescript_for_pid(NSString *source, pid_
         return res;
     }
 
-    pthread_mutex_lock(&g_as_mu);
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    if (!g_osa_ci) {
-        g_osa_ci = OpenDefaultComponent(kOSAComponentType, kAppleScriptSubtype);
-        if (g_osa_ci) {
-            g_osa_send_upp = NewOSASendUPP(bg_osa_pid_send_proc);
-            OSASetSendProc(g_osa_ci, g_osa_send_upp, 0);
-        }
-    }
-#pragma clang diagnostic pop
-    if (!g_osa_ci) {
-        pthread_mutex_unlock(&g_as_mu);
+    BgOsaThreadCtx *ctx = bg_osa_thread_ctx();
+    if (!ctx || !ctx->ci) {
         return bg_run_applescript_for_pid(source, 0, outErr);
     }
 
-    g_osa_target_pid = targetPid;
+    t_osa_target_pid = targetPid;
     NSData *utf8 = [source dataUsingEncoding:NSUTF8StringEncoding];
     AEDesc srcDesc;
     memset(&srcDesc, 0, sizeof(srcDesc));
@@ -2555,10 +2700,10 @@ static NSAppleEventDescriptor *bg_run_applescript_for_pid(NSString *source, pid_
 
     OSAID scriptId = kOSANullScript;
     OSAID resultId = kOSANullScript;
-    OSAError err = OSACompile(g_osa_ci, &srcDesc, kOSAModeNull, &scriptId);
+    OSAError err = OSACompile(ctx->ci, &srcDesc, kOSAModeNull, &scriptId);
     AEDisposeDesc(&srcDesc);
     if (err == noErr) {
-        err = OSAExecute(g_osa_ci, scriptId, kOSANullScript, kOSAModeNull, &resultId);
+        err = OSAExecute(ctx->ci, scriptId, kOSANullScript, kOSAModeNull, &resultId);
     }
 
     NSAppleEventDescriptor *outDesc = nil;
@@ -2567,14 +2712,14 @@ static NSAppleEventDescriptor *bg_run_applescript_for_pid(NSString *source, pid_
         if (resultId != kOSANullScript) {
             AEDesc resDesc;
             memset(&resDesc, 0, sizeof(resDesc));
-            if (OSACoerceToDesc(g_osa_ci, resultId, typeWildCard, kOSAModeNull, &resDesc) == noErr) {
+            if (OSACoerceToDesc(ctx->ci, resultId, typeWildCard, kOSAModeNull, &resDesc) == noErr) {
                 outDesc = [[NSAppleEventDescriptor alloc] initWithAEDescNoCopy:&resDesc];
             }
         }
     } else {
         AEDesc eDesc;
         memset(&eDesc, 0, sizeof(eDesc));
-        if (OSAScriptError(g_osa_ci, kOSAErrorMessage, typeUTF8Text, &eDesc) == noErr) {
+        if (OSAScriptError(ctx->ci, kOSAErrorMessage, typeUTF8Text, &eDesc) == noErr) {
             Size sz = AEGetDescDataSize(&eDesc);
             if (sz > 0) {
                 NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)sz];
@@ -2589,10 +2734,9 @@ static NSAppleEventDescriptor *bg_run_applescript_for_pid(NSString *source, pid_
         }
     }
 
-    if (resultId != kOSANullScript) OSADispose(g_osa_ci, resultId);
-    if (scriptId != kOSANullScript) OSADispose(g_osa_ci, scriptId);
-    g_osa_target_pid = 0;
-    pthread_mutex_unlock(&g_as_mu);
+    if (resultId != kOSANullScript) OSADispose(ctx->ci, resultId);
+    if (scriptId != kOSANullScript) OSADispose(ctx->ci, scriptId);
+    t_osa_target_pid = 0;
 
     if (errMsg) {
         if (outErr) *outErr = errMsg;
@@ -2800,21 +2944,19 @@ static int bg_is_preexisting_other_win(
 }
 
 static void bg_fg_store_before_wids(int32_t pid, const uint32_t *arr, size_t count) {
-    pthread_mutex_lock(&g_fg_before_wids_mu);
-    if (g_fg_before_wids_arr) {
-        free(g_fg_before_wids_arr);
-        g_fg_before_wids_arr = NULL;
+    if (t_fg_before_wids_arr) {
+        free(t_fg_before_wids_arr);
+        t_fg_before_wids_arr = NULL;
     }
-    g_fg_before_wids_count = 0;
-    g_fg_before_pid = (pid > 0) ? pid : 0;
+    t_fg_before_wids_count = 0;
+    t_fg_before_pid = (pid > 0) ? pid : 0;
     if (pid > 0 && arr && count > 0) {
-        g_fg_before_wids_arr = (uint32_t *)malloc(count * sizeof(uint32_t));
-        if (g_fg_before_wids_arr) {
-            memcpy(g_fg_before_wids_arr, arr, count * sizeof(uint32_t));
-            g_fg_before_wids_count = count;
+        t_fg_before_wids_arr = (uint32_t *)malloc(count * sizeof(uint32_t));
+        if (t_fg_before_wids_arr) {
+            memcpy(t_fg_before_wids_arr, arr, count * sizeof(uint32_t));
+            t_fg_before_wids_count = count;
         }
     }
-    pthread_mutex_unlock(&g_fg_before_wids_mu);
 }
 
 static void bg_fg_store_before_wids_set(int32_t pid, NSSet<NSNumber *> *wids) {
@@ -3040,13 +3182,8 @@ static void bg_focus_guard_start(
                 g->beforeWidsArr[idx++] = n.unsignedIntValue;
             }
             g->beforeWidsCount = idx;
-            if (browserPid > 0) {
-                pthread_mutex_lock(&g_fg_before_wids_mu);
-                int needRecord = (g_fg_before_pid != (int32_t)browserPid || g_fg_before_wids_count == 0);
-                pthread_mutex_unlock(&g_fg_before_wids_mu);
-                if (needRecord) {
-                    bg_fg_store_before_wids((int32_t)browserPid, g->beforeWidsArr, g->beforeWidsCount);
-                }
+            if (browserPid > 0 && (t_fg_before_pid != (int32_t)browserPid || t_fg_before_wids_count == 0)) {
+                bg_fg_store_before_wids((int32_t)browserPid, g->beforeWidsArr, g->beforeWidsCount);
             }
         }
     }
@@ -3076,7 +3213,7 @@ static void bg_focus_guard_stop(BgFocusGuard *g) {
     }
     int32_t count = atomic_load_explicit(&g->interventions, memory_order_relaxed);
     if (count > 0) {
-        atomic_fetch_add_explicit(&g_last_fg_guard_interventions, count, memory_order_relaxed);
+        t_last_fg_guard_interventions += count;
     }
     if (g->prevAx) {
         CFRelease(g->prevAx);
@@ -3222,7 +3359,7 @@ static void *bg_trailing_guard_thread(void *raw) {
                         } else {
                             if (needRestore) {
                                 bg_focus_restore_fast(&ctx->prev, prevAx, sameApp);
-                                atomic_fetch_add_explicit(&g_last_fg_guard_interventions, 1, memory_order_relaxed);
+                                t_last_fg_guard_interventions += 1;
                             }
                             if (ctx->isBrowser && (demoteWid != 0 || newRaisedWid != 0 || (needRestore && ctx->targetWid > 0))) {
                                 CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
@@ -3307,7 +3444,7 @@ static void bg_trailing_guard_start(
 }
 
 void bgcua_sys_fg_guard_reset(void) {
-    atomic_store_explicit(&g_last_fg_guard_interventions, 0, memory_order_relaxed);
+    t_last_fg_guard_interventions = 0;
     bg_fg_store_before_wids(0, NULL, 0);
 }
 
@@ -3335,7 +3472,7 @@ int32_t bgcua_sys_trailing_should_stop(int32_t cur_pid, int32_t prev_pid, int32_
 }
 
 int32_t bgcua_sys_fg_guard_interventions(void) {
-    return atomic_load_explicit(&g_last_fg_guard_interventions, memory_order_relaxed);
+    return t_last_fg_guard_interventions;
 }
 
 // Deterministic post-op foreground / z-order leak detector.
@@ -3357,14 +3494,12 @@ int32_t bgcua_sys_fg_check(
         }
         int afterWidIsNew = 0;
         if (target_pid > 0 && afterPid == target_pid && afterWid > 0 && afterWid != target_wid) {
-            pthread_mutex_lock(&g_fg_before_wids_mu);
-            if (g_fg_before_pid == target_pid && g_fg_before_wids_count > 0 && g_fg_before_wids_arr) {
-                afterWidIsNew = bg_wid_in_array(afterWid, g_fg_before_wids_arr, g_fg_before_wids_count) ? 0 : 1;
+            if (t_fg_before_pid == target_pid && t_fg_before_wids_count > 0 && t_fg_before_wids_arr) {
+                afterWidIsNew = bg_wid_in_array(afterWid, t_fg_before_wids_arr, t_fg_before_wids_count) ? 0 : 1;
             } else {
                 // No pre-op window snapshot for target_pid; stay conservative and treat unknown wid as new.
                 afterWidIsNew = 1;
             }
-            pthread_mutex_unlock(&g_fg_before_wids_mu);
         }
         if (out_after_pid) *out_after_pid = afterPid;
         if (out_after_wid) *out_after_wid = afterWid;
@@ -4477,6 +4612,9 @@ uint64_t bgcua_sys_browser_open(
             if (!asWinId) {
                 return buf_store_json(@{ @"ok": @NO, @"error": @"No target browser window found for mode='tab'" });
             }
+            char tabCreateKey[128];
+            snprintf(tabCreateKey, sizeof(tabCreateKey), "tab_create:%d:%u", (int)browserPid, target_wid);
+            BgResLock tabLock = bg_res_lock_acquire(tabCreateKey);
             BgFocusGuard guard;
             NSSet<NSNumber *> *tabBeforeWids = bg_wids_for_pid(browserPid);
             bg_focus_guard_start(&guard, prevFocus, browserPid, bundleId, tabBeforeWids, (prevFocus.wid != target_wid) ? target_wid : 0);
@@ -4527,6 +4665,7 @@ uint64_t bgcua_sys_browser_open(
                 }
                 break;
             }
+            bg_res_lock_release(&tabLock);
             if (!res || err) {
                 bg_focus_guard_stop(&guard);
                 return buf_store_json(@{ @"ok": @NO, @"error": err ?: @"Failed to create tab" });
@@ -4551,6 +4690,17 @@ uint64_t bgcua_sys_browser_open(
         }
 
         // Mode: "window" — open a new window in ANY profile, immediately tuck behind Dock, push to back, and guard focus continuously!
+        // Fine-grained lock scoped per browser instance so concurrent window opens in the same PID don't collide on
+        // beforeWids diffing, while different browsers and separate --user-data-dir instances open truly in parallel.
+        // Lock is released BEFORE waiting for page load so multiple profile windows overlap their loads!
+        char openLockKey[256];
+        if (browserPid > 0) {
+            snprintf(openLockKey, sizeof(openLockKey), "open:%s:%d", spec->bundle_id, (int)browserPid);
+        } else {
+            snprintf(openLockKey, sizeof(openLockKey), "open:%s:launch", spec->bundle_id);
+        }
+        BgResLock openLock = bg_res_lock_acquire(openLockKey);
+
         NSSet<NSNumber *> *beforeWids = bg_wids_for_pid(browserPid);
         NSMutableSet<NSString *> *beforeAsIds = [NSMutableSet set];
         if (browserPid > 0) {
@@ -4579,6 +4729,7 @@ uint64_t bgcua_sys_browser_open(
                 stringByAppendingPathComponent:[NSString stringWithUTF8String:spec->exe_rel]];
             if (![[NSFileManager defaultManager] isExecutableFileAtPath:exePath]) {
                 bg_focus_guard_stop(&guard);
+                bg_res_lock_release(&openLock);
                 return buf_store_json(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Browser executable not found at %@", exePath] });
             }
             NSMutableArray<NSString *> *argObjs = [NSMutableArray arrayWithObject:exePath];
@@ -4603,6 +4754,7 @@ uint64_t bgcua_sys_browser_open(
             free(argv);
             if (spErr != 0) {
                 bg_focus_guard_stop(&guard);
+                bg_res_lock_release(&openLock);
                 return buf_store_json(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Failed to spawn %@ (errno=%d)", appName, spErr] });
             }
         } else {
@@ -4617,6 +4769,7 @@ uint64_t bgcua_sys_browser_open(
             NSAppleEventDescriptor *res = bg_run_applescript_for_pid(s, browserPid, &err);
             if (!res || err) {
                 bg_focus_guard_stop(&guard);
+                bg_res_lock_release(&openLock);
                 return buf_store_json(@{ @"ok": @NO, @"error": err ?: @"Failed to open Safari window" });
             }
             createdAsWinId = res.stringValue ?: @"";
@@ -4671,6 +4824,7 @@ uint64_t bgcua_sys_browser_open(
 
         if (newWid == 0) {
             bg_focus_guard_stop(&guard);
+            bg_res_lock_release(&openLock);
             return buf_store_json(@{ @"ok": @NO, @"error": @"The new browser window never appeared" });
         }
 
@@ -4752,6 +4906,10 @@ uint64_t bgcua_sys_browser_open(
             if (ptVal) { AXUIElementSetAttributeValue(axw2, kAXPositionAttribute, ptVal); CFRelease(ptVal); }
             CFRelease(axw2);
         }
+
+        // Release per-browser open lock now that newWid/newAsWinId are resolved and tucked;
+        // sibling profile opens can proceed immediately while this window finishes loading!
+        bg_res_lock_release(&openLock);
 
         BOOL loaded = bg_wait_for_load(spec, browserPid, newWid, newAsWinId ?: @"", newTabId, timeout_ms);
         // Verify Dock-tucked position survived page load (Chrome sometimes adjusts frame on first paint)
@@ -4868,6 +5026,15 @@ uint64_t bgcua_sys_browser_navigate(
             asWinId = bg_resolve_as_win_id_for_cg_wid_ext(spec, pid, wid, title, tabId, NO) ?: @"";
         }
 
+        // Serialize only mutations targeting the exact same (pid, wid, tabId); different tabs/windows/profiles run in parallel.
+        char navLockKey[256];
+        if (tabId.length > 0) {
+            snprintf(navLockKey, sizeof(navLockKey), "tab:%d:%u:%s", (int)pid, wid, [tabId UTF8String]);
+        } else {
+            snprintf(navLockKey, sizeof(navLockKey), "tab:%d:%u:active", (int)pid, wid);
+        }
+        BgResLock navLock = bg_res_lock_acquire(navLockKey);
+
         BgFocusSnap prev = bg_focus_snapshot();
         NSString *prevAsWinId = nil;
         if (spec && pid > 0 && prev.valid && prev.pid == pid && prev.wid > 0 && prev.wid != wid) {
@@ -4916,6 +5083,7 @@ uint64_t bgcua_sys_browser_navigate(
                     }
                 }
                 if (!setErr) {
+                    bg_res_lock_release(&navLock);
                     BOOL loaded = bg_wait_for_load(spec, pid, wid, asWinId, tabId, timeout_ms);
                     if (guarding) {
                         bg_finalize_guarded_browser_op(prev, pid, appName, wid, asWinId, prevAsWinId, &guard);
@@ -4931,6 +5099,7 @@ uint64_t bgcua_sys_browser_navigate(
             NSString *js = [NSString stringWithFormat:@"window.location.assign(%@); 'ok'", bg_js_literal(url)];
             NSDictionary *r = bg_exec_tab_js(spec, pid, asWinId, tabId, js);
             if ([r[@"ok"] boolValue]) {
+                bg_res_lock_release(&navLock);
                 BOOL loaded = bg_wait_for_load(spec, pid, wid, asWinId, tabId, timeout_ms);
                 if (guarding) {
                     bg_finalize_guarded_browser_op(prev, pid, appName, wid, asWinId, prevAsWinId, &guard);
@@ -4972,6 +5141,7 @@ uint64_t bgcua_sys_browser_navigate(
                     @"tell application \"%@\" to try\n  set n to count of windows\n  if n > 1 then set index of window id %@ to n\nend try",
                     bg_as_escape(appName), asWinId];
                 (void)bg_run_applescript_for_pid(pushBack, pid, nil);
+                bg_res_lock_release(&navLock);
                 BOOL loaded = bg_wait_for_load(spec, pid, wid, asWinId, tabId, timeout_ms);
                 if (guarding) {
                     bg_finalize_guarded_browser_op(prev, pid, appName, wid, asWinId, prevAsWinId, &guard);
@@ -4989,6 +5159,7 @@ uint64_t bgcua_sys_browser_navigate(
                 for (NSDictionary *t in tabs) {
                     if ([t[@"windowId"] isEqualToString:asWinId] && [t[@"tabId"] isEqualToString:tabId] && ![t[@"active"] boolValue]) {
                         if (guarding) bg_focus_guard_stop(&guard);
+                        bg_res_lock_release(&navLock);
                         return buf_store_json(@{ @"ok": @NO, @"error": setErr ?: @"Failed to navigate non-active tab" });
                     }
                 }
@@ -5054,6 +5225,7 @@ uint64_t bgcua_sys_browser_navigate(
                                     bg_as_escape(appName), asWinId];
                                 (void)bg_run_applescript_for_pid(pushBack, pid, nil);
                             }
+                            bg_res_lock_release(&navLock);
                             BOOL loaded = spec
                                 ? bg_wait_for_load(spec, pid, wid, asWinId, tabId, timeout_ms)
                                 : YES;
@@ -5082,6 +5254,7 @@ uint64_t bgcua_sys_browser_navigate(
             bg_finalize_guarded_browser_op(prev, pid, appName, wid, asWinId, prevAsWinId, &guard);
             bg_focus_guard_stop(&guard);
         }
+        bg_res_lock_release(&navLock);
         return buf_store_json(@{ @"ok": @NO, @"error": @"Unable to navigate target window" });
     }
 }
@@ -5105,6 +5278,15 @@ uint64_t bgcua_sys_browser_close(
         }
 
         // Snapshot and guard foreground focus BEFORE closing — macOS/Chrome promotes its next window when a window closes!
+        // Serialize only close/mutations targeting the exact same (pid, wid, tabId).
+        char closeLockKey[256];
+        if (tabId.length > 0) {
+            snprintf(closeLockKey, sizeof(closeLockKey), "tab:%d:%u:%s", (int)pid, wid, [tabId UTF8String]);
+        } else {
+            snprintf(closeLockKey, sizeof(closeLockKey), "tab:%d:%u:active", (int)pid, wid);
+        }
+        BgResLock closeLock = bg_res_lock_acquire(closeLockKey);
+
         BgFocusSnap prev = bg_focus_snapshot();
         BgFocusGuard guard;
         int guarding = (prev.valid && pid > 0 && prev.wid != wid);
@@ -5156,6 +5338,8 @@ uint64_t bgcua_sys_browser_close(
                 }
             }
         }
+
+        bg_res_lock_release(&closeLock);
 
         if (guarding) {
             // Wait briefly for asynchronous post-close window promotion so the guard catches and suppresses it
@@ -5881,6 +6065,18 @@ uint64_t bgcua_sys_tab_act(
             bg_js_literal(op), bg_js_literal(role), bg_js_literal(text), bg_js_literal(exact),
             nth, bg_js_literal(val), vx, vy, delta_x, delta_y, bg_js_literal(keyName)];
 
+        BOOL isReadOnlyTabOp = [op isEqualToString:@"find"];
+        BgResLock tabLock = { 0, -1, 0 };
+        if (!isReadOnlyTabOp) {
+            char tabLockKey[256];
+            if (tabId.length > 0) {
+                snprintf(tabLockKey, sizeof(tabLockKey), "tab:%d:%u:%s", (int)pid, wid, [tabId UTF8String]);
+            } else {
+                snprintf(tabLockKey, sizeof(tabLockKey), "tab:%d:%u:active", (int)pid, wid);
+            }
+            tabLock = bg_res_lock_acquire(tabLockKey);
+        }
+
         BOOL isClickTabOp = [op isEqualToString:@"press"] ||
             [op isEqualToString:@"select"] ||
             [op isEqualToString:@"click_at"];
@@ -5910,6 +6106,7 @@ uint64_t bgcua_sys_tab_act(
                 bg_ax_guard_end(&scope, 10000);
             }
         }
+        bg_res_lock_release(&tabLock);
         if (![res[@"ok"] boolValue]) return buf_store_json(res);
         if (parsedDict) return buf_store_json(parsedDict);
         return buf_store_json(@{ @"ok": @NO, @"error": @"Invalid JSON returned from tab action" });
