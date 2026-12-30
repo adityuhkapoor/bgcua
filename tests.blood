@@ -581,3 +581,36 @@ test "vcard vault zero plaintext on disk, biometric gate, merchant lock, spend l
         assert bio_av >= 0i32 && bio_av <= 2i32
     }
 }
+
+test "trailing async focus guard cancellation, third-app stop rule, and new-window link settle boost" {
+    provide { bgcua.macos.MacSys } {
+        // 1. Atomic generation token advances monotonically on cancel (used by allowForeground & new ops)
+        let g0 = bgcua.macos.MacSys.fg_guard_trailing_gen()
+        bgcua.macos.MacSys.fg_guard_cancel_trailing()
+        let g1 = bgcua.macos.MacSys.fg_guard_trailing_gen()
+        bgcua.macos.MacSys.fg_guard_cancel_trailing()
+        let g2 = bgcua.macos.MacSys.fg_guard_trailing_gen()
+        assert g1 > g0
+        assert g2 > g1
+
+        // 2. Trailing guard stops immediately ONLY when user intentionally switches to a 3rd app
+        assert bgcua.macos.MacSys.trailing_should_stop(300i32, 100i32, 200i32, 999i32) == 1i32
+        assert bgcua.macos.MacSys.trailing_should_stop(300i32, 200i32, 200i32, 999i32) == 1i32
+        assert bgcua.macos.MacSys.trailing_should_stop(100i32, 100i32, 200i32, 999i32) == 0i32
+        assert bgcua.macos.MacSys.trailing_should_stop(200i32, 100i32, 200i32, 999i32) == 0i32
+        assert bgcua.macos.MacSys.trailing_should_stop(999i32, 100i32, 200i32, 999i32) == 0i32
+        assert bgcua.macos.MacSys.trailing_should_stop(0i32, 100i32, 200i32, 999i32) == 0i32
+
+        // 3. AXLink new-window / new-tab / PDF detector boosts synchronous settle before trailing handoff
+        assert bgcua.macos.MacSys.ax_label_opens_new_window(
+            "AXLink",
+            "2025 Return Transcript PDF will open in a new window",
+            "",
+        ) == 1i32
+        assert bgcua.macos.MacSys.ax_label_opens_new_window("AXLink", "View Statement", "Opens in a new tab") == 1i32
+        assert bgcua.macos.MacSys.ax_label_opens_new_window("AXLink", "Download 1099 PDF", "") == 1i32
+        assert bgcua.macos.MacSys.ax_label_opens_new_window("AXLink", "Account Overview", "") == 0i32
+        assert bgcua.macos.MacSys.ax_label_opens_new_window("AXButton", "Download PDF", "") == 0i32
+        assert bgcua.macos.MacSys.ax_label_opens_new_window("AXStaticText", "Opens in a new window", "") == 0i32
+    }
+}

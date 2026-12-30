@@ -60,6 +60,8 @@ typedef struct {
 } BgFocusGuard;
 
 static _Atomic int32_t g_last_fg_guard_interventions = 0;
+static _Atomic uint64_t g_trailing_guard_gen = 0;
+static pthread_mutex_t g_trailing_act_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static BgFocusSnap bg_focus_snapshot(void);
 static void bg_focus_restore(BgFocusSnap snap, pid_t browserPid, NSString *browserName, NSString *prevAsWinId);
@@ -77,6 +79,18 @@ static void bg_focus_guard_start(
     uint32_t avoidWid
 );
 static void bg_focus_guard_stop(BgFocusGuard *g);
+static int bg_trailing_should_stop(int32_t curPid, int32_t prevPid, int32_t targetPid, int32_t selfPid);
+static void bg_trailing_guard_cancel(void);
+static void bg_trailing_guard_start(
+    BgFocusSnap prev,
+    int32_t targetPid,
+    uint32_t targetWid,
+    uint32_t prevTopBrowserWid,
+    int isBrowser,
+    const uint32_t *beforeWidsArr,
+    size_t beforeWidsCount,
+    useconds_t durationUs
+);
 static int bg_wid_in_array(uint32_t wid, const uint32_t *arr, size_t n);
 static BOOL bg_is_browser_pid(int32_t pid, NSString **outBundleId);
 static NSSet<NSNumber *> *bg_wids_for_pid(pid_t pid);
@@ -1213,6 +1227,7 @@ static void bg_ax_element_target(AXUIElementRef el, int32_t *out_pid, uint32_t *
 }
 
 static void bg_ax_guard_begin_target(BgAxGuardScope *s, int32_t target_pid, uint32_t target_wid) {
+    bg_trailing_guard_cancel();
     memset(s, 0, sizeof(*s));
     s->targetPid = target_pid;
     s->targetWid = target_wid;
@@ -1239,6 +1254,55 @@ static void bg_ax_guard_begin(BgAxGuardScope *s, AXUIElementRef el) {
     bg_ax_guard_begin_target(s, target_pid, target_wid);
 }
 
+static BOOL bg_label_indicates_new_window_link(NSString *role, NSString *title, NSString *desc) {
+    if (!role || ![[role lowercaseString] isEqualToString:@"axlink"]) return NO;
+    NSString *combined = [[NSString stringWithFormat:@"%@ %@", title ?: @"", desc ?: @""] lowercaseString];
+    if (combined.length == 0) return NO;
+    return [combined containsString:@"new window"] ||
+           [combined containsString:@"new tab"] ||
+           [combined containsString:@"opens in a new"] ||
+           [combined containsString:@"pdf"];
+}
+
+static BOOL bg_ax_element_opens_new_window(AXUIElementRef el) {
+    if (!el) return NO;
+    NSString *role = ax_copy_string(el, kAXRoleAttribute);
+    if (!role) return NO;
+    if ([role isEqualToString:@"AXLink"]) {
+        NSString *title = ax_copy_string(el, kAXTitleAttribute);
+        NSString *desc = ax_copy_string(el, kAXDescriptionAttribute);
+        return bg_label_indicates_new_window_link(role, title, desc);
+    }
+    if ([role isEqualToString:@"AXStaticText"]) {
+        AXUIElementRef parent = ax_copy_element(el, kAXParentAttribute);
+        if (parent) {
+            NSString *pRole = ax_copy_string(parent, kAXRoleAttribute);
+            BOOL hit = NO;
+            if ([pRole isEqualToString:@"AXLink"]) {
+                NSString *pTitle = ax_copy_string(parent, kAXTitleAttribute);
+                NSString *pDesc = ax_copy_string(parent, kAXDescriptionAttribute);
+                hit = bg_label_indicates_new_window_link(pRole, pTitle, pDesc);
+            }
+            CFRelease(parent);
+            return hit;
+        }
+    }
+    return NO;
+}
+
+int32_t bgcua_sys_ax_label_opens_new_window(
+    const uint8_t *role_ptr, size_t role_len,
+    const uint8_t *title_ptr, size_t title_len,
+    const uint8_t *desc_ptr, size_t desc_len
+) {
+    @autoreleasepool {
+        NSString *role = nsstr_from_slice(role_ptr, role_len);
+        NSString *title = nsstr_from_slice(title_ptr, title_len);
+        NSString *desc = nsstr_from_slice(desc_ptr, desc_len);
+        return bg_label_indicates_new_window_link(role, title, desc) ? 1 : 0;
+    }
+}
+
 static uint32_t bg_ax_new_raised_wid(BgAxGuardScope *s, uint32_t topB) {
     if (!s || topB == 0 || s->prev.wid == 0 || topB == s->prev.wid) return 0;
     if (s->guard.beforeWidsCount == 0) return 0;
@@ -1248,7 +1312,13 @@ static uint32_t bg_ax_new_raised_wid(BgAxGuardScope *s, uint32_t topB) {
     return topAbove ? topB : 0;
 }
 
-static void bg_ax_guard_end_adaptive(BgAxGuardScope *s, useconds_t min_settle_us, useconds_t max_settle_us, useconds_t extend_us) {
+static void bg_ax_guard_end_adaptive_trailing(
+    BgAxGuardScope *s,
+    useconds_t min_settle_us,
+    useconds_t max_settle_us,
+    useconds_t extend_us,
+    useconds_t trailing_us
+) {
     if (!s || !s->guarding) return;
     if (max_settle_us < min_settle_us) max_settle_us = min_settle_us;
     if (min_settle_us > 0) {
@@ -1331,8 +1401,27 @@ static void bg_ax_guard_end_adaptive(BgAxGuardScope *s, useconds_t min_settle_us
         }
         if (prevAx) CFRelease(prevAx);
     }
+
+    // Hand off seamlessly to a trailing async guard before stopping the synchronous guard
+    // so late async fetch() -> window.open(..., '_blank') activations cannot leak foreground.
+    if (trailing_us > 0 && s->isBrowser && !userSwitchedAway && s->prev.valid && s->prev.pid > 0 && s->targetPid > 0) {
+        bg_trailing_guard_start(
+            s->prev,
+            s->targetPid,
+            s->targetWid,
+            s->prevTopBrowserWid,
+            s->isBrowser,
+            s->guard.beforeWidsArr,
+            s->guard.beforeWidsCount,
+            trailing_us
+        );
+    }
     bg_focus_guard_stop(&s->guard);
     s->guarding = 0;
+}
+
+static void bg_ax_guard_end_adaptive(BgAxGuardScope *s, useconds_t min_settle_us, useconds_t max_settle_us, useconds_t extend_us) {
+    bg_ax_guard_end_adaptive_trailing(s, min_settle_us, max_settle_us, extend_us, 0);
 }
 
 static void bg_ax_guard_end(BgAxGuardScope *s, useconds_t settle_us) {
@@ -1345,6 +1434,10 @@ uint64_t bgcua_sys_ax_press(uint64_t el_handle) {
         if (!el) return buf_store_json(@{ @"ok": @NO, @"error": @(-25200) });
         BgAxGuardScope scope;
         bg_ax_guard_begin(&scope, el);
+        BOOL mayOpenNewWin = scope.isBrowser ? bg_ax_element_opens_new_window(el) : NO;
+        useconds_t minSettle = mayOpenNewWin ? 450000 : 250000;
+        useconds_t maxSettle = mayOpenNewWin ? 1200000 : 600000;
+        useconds_t extSettle = mayOpenNewWin ? 200000 : 150000;
         NSArray<NSString *> *actions = ax_copy_actions(el);
         NSArray<NSString *> *preferred = @[
             (NSString *)kAXPressAction,
@@ -1357,7 +1450,7 @@ uint64_t bgcua_sys_ax_press(uint64_t el_handle) {
                 AXError err = AXUIElementPerformAction(el, (__bridge CFStringRef)act);
                 if (err == kAXErrorSuccess) {
                     if (scope.isBrowser) {
-                        bg_ax_guard_end_adaptive(&scope, 250000, 600000, 150000);
+                        bg_ax_guard_end_adaptive_trailing(&scope, minSettle, maxSettle, extSettle, 2500000);
                     } else {
                         bg_ax_guard_end(&scope, 15000);
                     }
@@ -1367,7 +1460,11 @@ uint64_t bgcua_sys_ax_press(uint64_t el_handle) {
         }
         AXError err = AXUIElementPerformAction(el, kAXPressAction);
         if (scope.isBrowser) {
-            bg_ax_guard_end_adaptive(&scope, 250000, 600000, 150000);
+            if (err == kAXErrorSuccess) {
+                bg_ax_guard_end_adaptive_trailing(&scope, minSettle, maxSettle, extSettle, 2500000);
+            } else {
+                bg_ax_guard_end_adaptive(&scope, 250000, 600000, 150000);
+            }
         } else {
             bg_ax_guard_end(&scope, 15000);
         }
@@ -1755,10 +1852,18 @@ uint64_t bgcua_sys_ax_click_at(
         }
         BgAxGuardScope scope;
         bg_ax_guard_begin_target(&scope, pid, wid);
+        BOOL mayOpenNewWin = scope.isBrowser ? bg_ax_element_opens_new_window(bestEl) : NO;
+        useconds_t minSettle = mayOpenNewWin ? 450000 : 250000;
+        useconds_t maxSettle = mayOpenNewWin ? 1200000 : 600000;
+        useconds_t extSettle = mayOpenNewWin ? 200000 : 150000;
         AXError err = AXUIElementPerformAction(bestEl, kAXPressAction);
         if (err != kAXErrorSuccess) err = AXUIElementPerformAction(bestEl, kAXConfirmAction);
         if (scope.isBrowser) {
-            bg_ax_guard_end_adaptive(&scope, 250000, 600000, 150000);
+            if (err == kAXErrorSuccess) {
+                bg_ax_guard_end_adaptive_trailing(&scope, minSettle, maxSettle, extSettle, 2500000);
+            } else {
+                bg_ax_guard_end_adaptive(&scope, 250000, 600000, 150000);
+            }
         } else {
             bg_ax_guard_end(&scope, 15000);
         }
@@ -2793,6 +2898,7 @@ static void bg_focus_guard_start(
     NSSet<NSNumber *> *beforeWids,
     uint32_t avoidWid
 ) {
+    bg_trailing_guard_cancel();
     memset(g, 0, sizeof(*g));
     g->prev = prev;
     atomic_init(&g->browserPid, (int32_t)browserPid);
@@ -2857,8 +2963,211 @@ static void bg_focus_guard_stop(BgFocusGuard *g) {
     }
 }
 
+static int bg_trailing_should_stop(int32_t curPid, int32_t prevPid, int32_t targetPid, int32_t selfPid) {
+    if (curPid <= 0) return 0;
+    if (curPid == prevPid || curPid == targetPid || curPid == selfPid) return 0;
+    return 1;
+}
+
+static void bg_trailing_guard_cancel(void) {
+    atomic_fetch_add_explicit(&g_trailing_guard_gen, 1, memory_order_acq_rel);
+    pthread_mutex_lock(&g_trailing_act_mu);
+    pthread_mutex_unlock(&g_trailing_act_mu);
+}
+
+typedef struct {
+    uint64_t gen;
+    BgFocusSnap prev;
+    int32_t targetPid;
+    uint32_t targetWid;
+    uint32_t prevTopBrowserWid;
+    int isBrowser;
+    uint32_t *beforeWidsArr;
+    size_t beforeWidsCount;
+    useconds_t durationUs;
+} BgTrailingGuardCtx;
+
+static void *bg_trailing_guard_thread(void *raw) {
+    BgTrailingGuardCtx *ctx = (BgTrailingGuardCtx *)raw;
+    if (!ctx) return NULL;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
+    AXUIElementRef prevAx = NULL;
+    @autoreleasepool {
+        if (ctx->prev.wid > 0 && ctx->prev.pid > 0) {
+            prevAx = ax_find_window(ctx->prev.wid, ctx->prev.pid, @"");
+            if (prevAx) AXUIElementSetMessagingTimeout(prevAx, 0.02f);
+        }
+    }
+
+    int32_t selfPid = (int32_t)getpid();
+    int sameApp = (ctx->prev.pid == ctx->targetPid);
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + ((double)ctx->durationUs / 1e6);
+    CFAbsoluteTime lastDemoteTime = 0.0;
+    int tick = 0;
+
+    while (CFAbsoluteTimeGetCurrent() < deadline) {
+        if (atomic_load_explicit(&g_trailing_guard_gen, memory_order_acquire) != ctx->gen) {
+            break;
+        }
+        int shouldBreak = 0;
+        @autoreleasepool {
+            int32_t curPid = bg_front_pid_fast(NULL);
+            if (bg_trailing_should_stop(curPid, ctx->prev.pid, ctx->targetPid, selfPid)) {
+                shouldBreak = 1;
+            } else {
+                int needRestore = 0;
+                uint32_t demoteWid = 0;
+                uint32_t newRaisedWid = 0;
+
+                if (!sameApp && curPid == ctx->targetPid) {
+                    needRestore = 1;
+                }
+
+                if (needRestore || (tick % 4 == 0)) {
+                    uint32_t topB = 0;
+                    int avoidAbove = 0;
+                    if (ctx->prev.wid > 0 && ctx->prev.wid != ctx->targetWid) {
+                        bg_inspect_window_order(ctx->targetPid, ctx->prev.wid, ctx->targetWid, &topB, &avoidAbove);
+                        if (topB != 0 && topB != ctx->prev.wid && ctx->beforeWidsCount > 0 &&
+                            !bg_wid_in_array(topB, ctx->beforeWidsArr, ctx->beforeWidsCount)) {
+                            int topAbove = 0;
+                            bg_inspect_window_order(ctx->targetPid, ctx->prev.wid, topB, NULL, &topAbove);
+                            if (topAbove) {
+                                newRaisedWid = topB;
+                                needRestore = 1;
+                            }
+                        }
+                        if (avoidAbove) {
+                            needRestore = 1;
+                            demoteWid = ctx->targetWid;
+                        }
+                        if (sameApp && curPid == ctx->targetPid && topB != 0 && topB != ctx->prev.wid) {
+                            int isTargetIntruder = avoidAbove ||
+                                (ctx->targetWid > 0 && topB == ctx->targetWid) ||
+                                (ctx->beforeWidsCount > 0 && !bg_wid_in_array(topB, ctx->beforeWidsArr, ctx->beforeWidsCount));
+                            if (isTargetIntruder) {
+                                needRestore = 1;
+                                demoteWid = topB;
+                            }
+                        }
+                    } else if (ctx->prev.wid == 0 && !sameApp && ctx->targetWid > 0) {
+                        bg_inspect_window_order(ctx->targetPid, 0, ctx->targetWid, &topB, NULL);
+                        if (topB != 0 && topB == ctx->targetWid && (ctx->targetWid != ctx->prevTopBrowserWid || needRestore)) {
+                            demoteWid = ctx->targetWid;
+                        }
+                    }
+                }
+
+                if (needRestore || demoteWid != 0 || newRaisedWid != 0) {
+                    pthread_mutex_lock(&g_trailing_act_mu);
+                    if (atomic_load_explicit(&g_trailing_guard_gen, memory_order_acquire) != ctx->gen) {
+                        shouldBreak = 1;
+                    } else {
+                        int32_t recheckPid = bg_front_pid_fast(NULL);
+                        if (bg_trailing_should_stop(recheckPid, ctx->prev.pid, ctx->targetPid, selfPid)) {
+                            shouldBreak = 1;
+                        } else {
+                            if (needRestore) {
+                                bg_focus_restore_fast(&ctx->prev, prevAx, sameApp);
+                                atomic_fetch_add_explicit(&g_last_fg_guard_interventions, 1, memory_order_relaxed);
+                            }
+                            if (ctx->isBrowser && (demoteWid != 0 || newRaisedWid != 0 || (needRestore && ctx->targetWid > 0))) {
+                                CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+                                if (now - lastDemoteTime >= 0.12) {
+                                    lastDemoteTime = now;
+                                    uint32_t restorePrev = (sameApp && ctx->prev.wid > 0) ? ctx->prev.wid : 0;
+                                    if (newRaisedWid != 0) {
+                                        bg_demote_browser_wid(ctx->targetPid, newRaisedWid, restorePrev);
+                                    }
+                                    if (demoteWid != 0 && demoteWid != newRaisedWid) {
+                                        bg_demote_browser_wid(ctx->targetPid, demoteWid, restorePrev);
+                                    } else if (ctx->targetWid > 0 && ctx->targetWid != newRaisedWid) {
+                                        bg_demote_browser_wid(ctx->targetPid, ctx->targetWid, restorePrev);
+                                    }
+                                    bg_focus_restore_fast(&ctx->prev, prevAx, sameApp);
+                                }
+                            }
+                        }
+                    }
+                    pthread_mutex_unlock(&g_trailing_act_mu);
+                }
+            }
+        }
+        if (shouldBreak) break;
+        tick++;
+        usleep(3000);
+    }
+
+    if (prevAx) CFRelease(prevAx);
+    if (ctx->beforeWidsArr) free(ctx->beforeWidsArr);
+    free(ctx);
+    return NULL;
+}
+
+static void bg_trailing_guard_start(
+    BgFocusSnap prev,
+    int32_t targetPid,
+    uint32_t targetWid,
+    uint32_t prevTopBrowserWid,
+    int isBrowser,
+    const uint32_t *beforeWidsArr,
+    size_t beforeWidsCount,
+    useconds_t durationUs
+) {
+    if (!prev.valid || prev.pid <= 0 || targetPid <= 0 || durationUs == 0) return;
+    int differentApp = (prev.pid != targetPid);
+    int sameAppDiffWin = (prev.pid == targetPid && targetWid > 0 && prev.wid > 0 && prev.wid != targetWid);
+    if (!differentApp && !sameAppDiffWin) return;
+
+    BgTrailingGuardCtx *ctx = (BgTrailingGuardCtx *)calloc(1, sizeof(BgTrailingGuardCtx));
+    if (!ctx) return;
+    ctx->prev = prev;
+    ctx->targetPid = targetPid;
+    ctx->targetWid = targetWid;
+    ctx->prevTopBrowserWid = prevTopBrowserWid;
+    ctx->isBrowser = isBrowser;
+    ctx->durationUs = durationUs;
+    if (beforeWidsArr && beforeWidsCount > 0) {
+        ctx->beforeWidsArr = (uint32_t *)malloc(beforeWidsCount * sizeof(uint32_t));
+        if (ctx->beforeWidsArr) {
+            memcpy(ctx->beforeWidsArr, beforeWidsArr, beforeWidsCount * sizeof(uint32_t));
+            ctx->beforeWidsCount = beforeWidsCount;
+        }
+    }
+
+    ctx->gen = atomic_fetch_add_explicit(&g_trailing_guard_gen, 1, memory_order_acq_rel) + 1;
+
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        free(ctx->beforeWidsArr);
+        free(ctx);
+        return;
+    }
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    int rc = pthread_create(&th, &attr, bg_trailing_guard_thread, ctx);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        free(ctx->beforeWidsArr);
+        free(ctx);
+    }
+}
+
 void bgcua_sys_fg_guard_reset(void) {
     atomic_store_explicit(&g_last_fg_guard_interventions, 0, memory_order_relaxed);
+}
+
+void bgcua_sys_fg_guard_cancel_trailing(void) {
+    bg_trailing_guard_cancel();
+}
+
+uint64_t bgcua_sys_fg_guard_trailing_gen(void) {
+    return atomic_load_explicit(&g_trailing_guard_gen, memory_order_acquire);
+}
+
+int32_t bgcua_sys_trailing_should_stop(int32_t cur_pid, int32_t prev_pid, int32_t target_pid, int32_t self_pid) {
+    return bg_trailing_should_stop(cur_pid, prev_pid, target_pid, self_pid);
 }
 
 int32_t bgcua_sys_fg_guard_interventions(void) {
@@ -4154,8 +4463,87 @@ uint64_t bgcua_sys_tab_read_text(
         if (max_chars < 1) max_chars = 20000;
         NSString *js = [NSString stringWithFormat:
             @"(() => {"
-            @"  const raw = (document.body ? document.body.innerText : '') || '';"
             @"  const maxC = %d;"
+            @"  const body = document.body;"
+            @"  if (!body) return JSON.stringify({ok: true, text: '', truncated: false, title: document.title || '', url: location.href});"
+            @"  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);"
+            @"  const BLOCK = new Set(['ADDRESS','ARTICLE','ASIDE','BLOCKQUOTE','DD','DETAILS','DIALOG','DIV','DL','DT','FIELDSET','FIGCAPTION','FIGURE','FOOTER','FORM','H1','H2','H3','H4','H5','H6','HEADER','HR','LI','MAIN','NAV','OL','P','PRE','SECTION','TABLE','TR','UL']);"
+            @"  const hasShadow = (root) => {"
+            @"    const stack = [root];"
+            @"    while (stack.length) {"
+            @"      const cur = stack.pop();"
+            @"      if (!cur || cur.nodeType !== 1 || SKIP.has(cur.tagName)) continue;"
+            @"      if (cur.shadowRoot) return true;"
+            @"      const ch = cur.children;"
+            @"      if (ch) for (let i = ch.length - 1; i >= 0; i--) stack.push(ch[i]);"
+            @"    }"
+            @"    return false;"
+            @"  };"
+            @"  let raw = '';"
+            @"  if (!hasShadow(body)) {"
+            @"    raw = body.innerText || '';"
+            @"  } else {"
+            @"    const out = [];"
+            @"    let totalLen = 0;"
+            @"    const limit = maxC + 512;"
+            @"    const pushText = (s) => {"
+            @"      const t = (s || '').replace(/\\s+/g, ' ').trim();"
+            @"      if (!t) return;"
+            @"      out.push(t);"
+            @"      totalLen += t.length + 1;"
+            @"    };"
+            @"    const pushBreak = () => {"
+            @"      if (out.length > 0 && out[out.length - 1] !== '\\n') {"
+            @"        out.push('\\n');"
+            @"        totalLen += 1;"
+            @"      }"
+            @"    };"
+            @"    const walk = (node, hiddenVis) => {"
+            @"      if (!node || totalLen > limit) return;"
+            @"      if (node.nodeType === 3) {"
+            @"        if (!hiddenVis) pushText(node.nodeValue);"
+            @"        return;"
+            @"      }"
+            @"      if (node.nodeType === 11) {"
+            @"        const kids = node.childNodes || [];"
+            @"        for (let i = 0; i < kids.length && totalLen <= limit; i++) walk(kids[i], hiddenVis);"
+            @"        return;"
+            @"      }"
+            @"      if (node.nodeType !== 1) return;"
+            @"      const tag = node.tagName;"
+            @"      if (SKIP.has(tag)) return;"
+            @"      if (tag === 'BR') { if (!hiddenVis) pushBreak(); return; }"
+            @"      if (tag === 'SLOT') {"
+            @"        const assigned = typeof node.assignedNodes === 'function' ? node.assignedNodes({flatten: true}) : [];"
+            @"        const kids = assigned.length > 0 ? assigned : Array.from(node.childNodes || []);"
+            @"        for (let i = 0; i < kids.length && totalLen <= limit; i++) walk(kids[i], hiddenVis);"
+            @"        return;"
+            @"      }"
+            @"      const cs = window.getComputedStyle ? window.getComputedStyle(node) : null;"
+            @"      if (cs && cs.display === 'none') return;"
+            @"      const nextHidden = cs ? (cs.visibility === 'hidden' || cs.visibility === 'collapse') : hiddenVis;"
+            @"      const isBlock = BLOCK.has(tag) || (cs && (cs.display === 'block' || cs.display === 'flex' || cs.display === 'grid' || cs.display === 'table-row' || cs.display === 'list-item'));"
+            @"      if (isBlock && !nextHidden) pushBreak();"
+            @"      if (node.shadowRoot) {"
+            @"        walk(node.shadowRoot, nextHidden);"
+            @"      } else {"
+            @"        const kids = node.childNodes || [];"
+            @"        for (let i = 0; i < kids.length && totalLen <= limit; i++) walk(kids[i], nextHidden);"
+            @"      }"
+            @"      if (isBlock && !nextHidden) pushBreak();"
+            @"    };"
+            @"    walk(body, false);"
+            @"    for (let i = 0; i < out.length; i++) {"
+            @"      const tok = out[i];"
+            @"      if (tok === '\\n') {"
+            @"        if (raw.length > 0 && !raw.endsWith('\\n')) raw += '\\n';"
+            @"      } else {"
+            @"        if (raw.length > 0 && !raw.endsWith('\\n')) raw += ' ';"
+            @"        raw += tok;"
+            @"      }"
+            @"    }"
+            @"    raw = raw.trim();"
+            @"  }"
             @"  const trunc = raw.length > maxC;"
             @"  return JSON.stringify({ok: true, text: trunc ? raw.slice(0, maxC) : raw, truncated: trunc, title: document.title || '', url: location.href});"
             @"})()", max_chars];
@@ -4211,11 +4599,18 @@ uint64_t bgcua_sys_tab_act(
 
         NSString *js = [NSString stringWithFormat:
             @"(() => {"
-            @"  const op = %@, wantRole = %@.toLowerCase(), wantText = %@.toLowerCase(), wantExact = %@.toLowerCase(), nth = %d, val = %@, vx = %f, vy = %f, dx = %d, dy = %d, keyName = %@;"
+            @"  const norm = (s) => (s || '').replace(/\\s+/g, ' ').trim().toLowerCase();"
+            @"  const op = %@, wantRole = %@.toLowerCase(), wantText = norm(%@), wantExact = norm(%@), nth = %d, val = %@, vx = %f, vy = %f, dx = %d, dy = %d, keyName = %@;"
+            @"  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);"
+            @"  const INTERACTIVE_ROLES = new Set(['button', 'link', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'checkbox', 'radio', 'switch', 'textbox', 'searchbox', 'combobox', 'treeitem']);"
+            @"  const NON_INTERACTIVE_ROLES = new Set(['dialog', 'alertdialog', 'main', 'region', 'navigation', 'banner', 'contentinfo', 'complementary', 'document', 'presentation', 'none', 'group', 'list', 'listitem', 'row', 'grid', 'table']);"
+            @"  const INTERACTIVE_TAGS = new Set(['a', 'button', 'input', 'textarea', 'select', 'summary', 'option']);"
+            @"  const PROMOTE_ROLES = new Set(['button', 'link', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'checkbox', 'radio', 'switch']);"
+            @"  const PROMOTE_TAGS = new Set(['a', 'button', 'label', 'summary', 'option']);"
             @"  const roleOf = (el) => {"
-            @"    const r = (el.getAttribute('role') || '').toLowerCase();"
+            @"    const r = (el.getAttribute && (el.getAttribute('role') || '')).toLowerCase().trim();"
             @"    if (r) return 'ax' + r;"
-            @"    const tag = el.tagName.toLowerCase();"
+            @"    const tag = (el.tagName || '').toLowerCase();"
             @"    if (tag === 'button') return 'axbutton';"
             @"    if (tag === 'a') return 'axlink';"
             @"    if (tag === 'textarea') return 'axtextarea';"
@@ -4223,77 +4618,307 @@ uint64_t bgcua_sys_tab_act(
             @"    if (tag === 'select') return 'axpopupbutton';"
             @"    return 'ax' + tag;"
             @"  };"
-            @"  const labelOf = (el) => ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.innerText || el.textContent || '') + ' ' + (el.value || '')).trim();"
-            @"  const findTarget = () => {"
-            @"    const parts = wantText.includes('|') ? wantText.split('|').filter(Boolean) : [];"
-            @"    const all = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role],[tabindex],h1,h2,h3,div,span,p,li,td,th,label'));"
-            @"    let idx = 0;"
-            @"    for (const el of all) {"
-            @"      if (wantRole) { const er = roleOf(el); if (!er.includes(wantRole.replace(/^ax/, ''))) continue; }"
-            @"      const lbl = labelOf(el).toLowerCase();"
-            @"      if (wantExact && lbl !== wantExact && (el.getAttribute('aria-label')||'').toLowerCase() !== wantExact && (el.innerText||'').trim().toLowerCase() !== wantExact) continue;"
-            @"      if (wantText) { const hit = lbl.includes(wantText) || (parts.length > 1 && parts.some(p => lbl.includes(p))); if (!hit) continue; }"
-            @"      if (idx === nth) return el;"
-            @"      idx++;"
+            @"  const parentDeep = (node) => {"
+            @"    if (!node) return null;"
+            @"    if (node.parentElement) return node.parentElement;"
+            @"    const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;"
+            @"    return (root && root.host) ? root.host : null;"
+            @"  };"
+            @"  const isVisible = (el) => {"
+            @"    if (!el || el.nodeType !== 1) return false;"
+            @"    if (el.tagName === 'OPTION') return true;"
+            @"    const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;"
+            @"    if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse')) return false;"
+            @"    if (typeof el.getBoundingClientRect === 'function') {"
+            @"      const r = el.getBoundingClientRect();"
+            @"      if (!r || r.width <= 0 || r.height <= 0) return false;"
             @"    }"
-            @"    return null;"
+            @"    return true;"
+            @"  };"
+            @"  const isEditable = (el) => {"
+            @"    if (!el || el.nodeType !== 1) return false;"
+            @"    const tag = (el.tagName || '').toLowerCase();"
+            @"    if (tag === 'textarea') return true;"
+            @"    if (tag === 'input') {"
+            @"      const t = (el.type || 'text').toLowerCase();"
+            @"      return t !== 'hidden' && t !== 'button' && t !== 'submit' && t !== 'reset' && t !== 'checkbox' && t !== 'radio';"
+            @"    }"
+            @"    if (el.isContentEditable) return true;"
+            @"    const r = (el.getAttribute && (el.getAttribute('role') || '')).toLowerCase().trim();"
+            @"    return r === 'textbox' || r === 'searchbox' || r === 'combobox';"
+            @"  };"
+            @"  const isInteractive = (el) => {"
+            @"    if (!el || el.nodeType !== 1) return false;"
+            @"    const tag = (el.tagName || '').toLowerCase();"
+            @"    if (INTERACTIVE_TAGS.has(tag)) return true;"
+            @"    const r = (el.getAttribute && (el.getAttribute('role') || '')).toLowerCase().trim();"
+            @"    if (r && INTERACTIVE_ROLES.has(r)) return true;"
+            @"    if (el.isContentEditable) return true;"
+            @"    if (typeof el.onclick === 'function' || (el.hasAttribute && el.hasAttribute('onclick'))) return true;"
+            @"    if (!r || !NON_INTERACTIVE_ROLES.has(r)) {"
+            @"      const ti = el.getAttribute && el.getAttribute('tabindex');"
+            @"      if (ti !== null && ti !== '' && ti !== '-1') return true;"
+            @"    }"
+            @"    if (tag.includes('-')) {"
+            @"      if (el.shadowRoot && el.shadowRoot.querySelector('button,a,input,textarea,select,[role=\"button\"],[role=\"link\"],[role=\"tab\"],[role=\"menuitem\"],[role=\"option\"],[role=\"checkbox\"],[role=\"radio\"],[role=\"switch\"]')) return true;"
+            @"      const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;"
+            @"      if (cs && cs.cursor === 'pointer') return true;"
+            @"    }"
+            @"    return false;"
+            @"  };"
+            @"  const slotTextOf = (el) => {"
+            @"    if (!el) return '';"
+            @"    if (el.tagName === 'SLOT' && typeof el.assignedNodes === 'function') {"
+            @"      return el.assignedNodes({flatten: true}).map(n => (n.textContent || '').trim()).filter(Boolean).join(' ');"
+            @"    }"
+            @"    const slots = el.querySelectorAll ? el.querySelectorAll('slot') : [];"
+            @"    if (!slots || !slots.length) return '';"
+            @"    const parts = [];"
+            @"    for (let i = 0; i < slots.length; i++) {"
+            @"      const s = slots[i];"
+            @"      if (typeof s.assignedNodes === 'function') {"
+            @"        const t = s.assignedNodes({flatten: true}).map(n => (n.textContent || '').trim()).filter(Boolean).join(' ');"
+            @"        if (t) parts.push(t);"
+            @"      }"
+            @"    }"
+            @"    return parts.join(' ');"
+            @"  };"
+            @"  const textOf = (el) => {"
+            @"    if (typeof el.innerText === 'string' && el.innerText.trim().length > 0) {"
+            @"      return el.innerText.replace(/\\s+/g, ' ').trim();"
+            @"    }"
+            @"    const tc = (el.textContent || '').replace(/\\s+/g, ' ').trim();"
+            @"    const st = slotTextOf(el).replace(/\\s+/g, ' ').trim();"
+            @"    if (tc && st && !tc.includes(st)) return (tc + ' ' + st).trim();"
+            @"    return tc || st;"
+            @"  };"
+            @"  const labelOf = (el) => {"
+            @"    const parts = [];"
+            @"    const add = (s) => { if (typeof s === 'string') { const t = s.replace(/\\s+/g, ' ').trim(); if (t) parts.push(t); } };"
+            @"    if (el.getAttribute) { add(el.getAttribute('aria-label')); add(el.getAttribute('placeholder')); add(el.getAttribute('title')); add(el.getAttribute('alt')); }"
+            @"    add(textOf(el));"
+            @"    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') { add(typeof el.value === 'string' ? el.value : ''); }"
+            @"    return parts.join(' ').trim();"
+            @"  };"
+            @"  const collectNodes = (root, depth, out) => {"
+            @"    if (!root) return;"
+            @"    const ch = root.children || [];"
+            @"    for (let i = 0; i < ch.length; i++) {"
+            @"      const el = ch[i];"
+            @"      if (!el || SKIP_TAGS.has(el.tagName)) continue;"
+            @"      const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;"
+            @"      if (cs && cs.display === 'none') continue;"
+            @"      out.push({el, depth, order: out.length});"
+            @"      if (el.shadowRoot) collectNodes(el.shadowRoot, depth + 1, out);"
+            @"      collectNodes(el, depth + 1, out);"
+            @"    }"
+            @"  };"
+            @"  const isPromotable = (el) => {"
+            @"    if (!el || el.nodeType !== 1) return false;"
+            @"    const tag = (el.tagName || '').toLowerCase();"
+            @"    if (PROMOTE_TAGS.has(tag)) return true;"
+            @"    const r = (el.getAttribute && (el.getAttribute('role') || '')).toLowerCase().trim();"
+            @"    return Boolean(r && PROMOTE_ROLES.has(r));"
+            @"  };"
+            @"  const promoteToInteractive = (el) => {"
+            @"    if (!el || isInteractive(el)) return el;"
+            @"    let cur = parentDeep(el);"
+            @"    let hops = 0;"
+            @"    while (cur && hops < 8) {"
+            @"      if (isPromotable(cur)) return cur;"
+            @"      cur = parentDeep(cur);"
+            @"      hops++;"
+            @"    }"
+            @"    return el;"
+            @"  };"
+            @"  const unwrapShadowInteractive = (el) => {"
+            @"    let cur = el;"
+            @"    for (let d = 0; d < 4 && cur && cur.shadowRoot; d++) {"
+            @"      const tag = (cur.tagName || '').toLowerCase();"
+            @"      if (!tag.includes('-')) break;"
+            @"      const inner = Array.from(cur.shadowRoot.querySelectorAll('button,a,input,textarea,select,[role=\"button\"],[role=\"link\"],[role=\"tab\"],[role=\"menuitem\"],[role=\"option\"],[role=\"checkbox\"],[role=\"radio\"],[role=\"switch\"]')).filter(isVisible);"
+            @"      if (inner.length === 1) cur = inner[0];"
+            @"      else break;"
+            @"    }"
+            @"    return cur;"
+            @"  };"
+            @"  const promoteForFill = (el) => {"
+            @"    if (!el) return el;"
+            @"    if (isEditable(el)) return el;"
+            @"    if (el.tagName === 'LABEL') {"
+            @"      if (el.control && isEditable(el.control)) return el.control;"
+            @"      const forId = el.getAttribute && el.getAttribute('for');"
+            @"      if (forId) {"
+            @"        const root = typeof el.getRootNode === 'function' ? el.getRootNode() : document;"
+            @"        const found = root && typeof root.getElementById === 'function' ? root.getElementById(forId) : null;"
+            @"        if (found && isEditable(found)) return found;"
+            @"      }"
+            @"    }"
+            @"    if (el.shadowRoot) {"
+            @"      const inner = Array.from(el.shadowRoot.querySelectorAll('input,textarea,[contenteditable=\"true\"],[role=\"textbox\"],[role=\"searchbox\"],[role=\"combobox\"]')).filter(e => isVisible(e) && isEditable(e));"
+            @"      if (inner.length === 1) return inner[0];"
+            @"    }"
+            @"    return el;"
+            @"  };"
+            @"  const deepElementFromPoint = (x, y) => {"
+            @"    let el = document.elementFromPoint ? document.elementFromPoint(x, y) : null;"
+            @"    const seen = new Set();"
+            @"    while (el && el.shadowRoot && !seen.has(el)) {"
+            @"      seen.add(el);"
+            @"      const inner = typeof el.shadowRoot.elementFromPoint === 'function' ? el.shadowRoot.elementFromPoint(x, y) : null;"
+            @"      if (!inner || inner === el) break;"
+            @"      el = inner;"
+            @"    }"
+            @"    return el;"
+            @"  };"
+            @"  const fireClick = (el, px, py) => {"
+            @"    const r = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;"
+            @"    const cx = Number.isFinite(px) ? px : (r ? r.left + r.width / 2 : 0);"
+            @"    const cy = Number.isFinite(py) ? py : (r ? r.top + r.height / 2 : 0);"
+            @"    const common = {bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1};"
+            @"    if (typeof PointerEvent === 'function') {"
+            @"      el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({pointerId: 1, pointerType: 'mouse', isPrimary: true}, common)));"
+            @"    }"
+            @"    el.dispatchEvent(new MouseEvent('mousedown', common));"
+            @"    if (typeof el.focus === 'function') { try { el.focus({preventScroll: true}); } catch (_) { el.focus(); } }"
+            @"    const upCommon = Object.assign({}, common, {buttons: 0});"
+            @"    if (typeof PointerEvent === 'function') {"
+            @"      el.dispatchEvent(new PointerEvent('pointerup', Object.assign({pointerId: 1, pointerType: 'mouse', isPrimary: true}, upCommon)));"
+            @"    }"
+            @"    el.dispatchEvent(new MouseEvent('mouseup', upCommon));"
+            @"    if (typeof el.click === 'function') el.click();"
+            @"    else el.dispatchEvent(new MouseEvent('click', upCommon));"
+            @"  };"
+            @"  const findTarget = () => {"
+            @"    const parts = wantText.includes('|') ? wantText.split('|').map(p => p.trim()).filter(Boolean) : [];"
+            @"    const wantRoleNorm = wantRole.replace(/^ax/, '');"
+            @"    const all = [];"
+            @"    collectNodes(document.body || document.documentElement, 0, all);"
+            @"    const cands = [];"
+            @"    for (let i = 0; i < all.length; i++) {"
+            @"      const item = all[i];"
+            @"      const el = item.el;"
+            @"      if (!isVisible(el)) continue;"
+            @"      if (wantRoleNorm) { const er = roleOf(el); if (!er.includes(wantRoleNorm)) continue; }"
+            @"      const txt = norm(textOf(el));"
+            @"      const aria = norm(el.getAttribute ? el.getAttribute('aria-label') : '');"
+            @"      const lbl = norm(labelOf(el));"
+            @"      if (wantExact) { const valNorm = norm(typeof el.value === 'string' ? el.value : ''); if (lbl !== wantExact && aria !== wantExact && txt !== wantExact && valNorm !== wantExact) continue; }"
+            @"      if (wantText) { const hit = lbl.includes(wantText) || (parts.length > 1 && parts.some(p => lbl.includes(p))); if (!hit) continue; }"
+            @"      const interactive = isInteractive(el);"
+            @"      const editable = isEditable(el);"
+            @"      const exactHit = Boolean((wantExact && (txt === wantExact || aria === wantExact || lbl === wantExact)) || (wantText && (txt === wantText || aria === wantText || lbl === wantText)));"
+            @"      cands.push({el, depth: item.depth, order: item.order, lbl, interactive, editable, exactHit});"
+            @"    }"
+            @"    if (cands.length === 0) return null;"
+            @"    const matchSet = new Set(cands.map(c => c.el));"
+            @"    const hasMatchDesc = new Set();"
+            @"    const hasInterDesc = new Set();"
+            @"    const hasEditDesc = new Set();"
+            @"    for (let i = 0; i < cands.length; i++) {"
+            @"      const c = cands[i];"
+            @"      let p = parentDeep(c.el);"
+            @"      while (p) {"
+            @"        if (matchSet.has(p)) {"
+            @"          hasMatchDesc.add(p);"
+            @"          if (c.interactive) hasInterDesc.add(p);"
+            @"          if (c.editable) hasEditDesc.add(p);"
+            @"        }"
+            @"        p = parentDeep(p);"
+            @"      }"
+            @"    }"
+            @"    const tierOf = (c) => {"
+            @"      if (op === 'fill') {"
+            @"        if (c.editable && !hasEditDesc.has(c.el)) return 0;"
+            @"        if (c.el.tagName === 'LABEL' && !hasMatchDesc.has(c.el)) return 1;"
+            @"        if (c.interactive && !hasInterDesc.has(c.el)) return 2;"
+            @"        if (!hasMatchDesc.has(c.el)) return 3;"
+            @"        return 4;"
+            @"      }"
+            @"      if (c.interactive && !hasInterDesc.has(c.el)) return 0;"
+            @"      if (!c.interactive && !hasMatchDesc.has(c.el)) return 1;"
+            @"      if (c.interactive && hasInterDesc.has(c.el)) return 2;"
+            @"      return 3;"
+            @"    };"
+            @"    const hasQuery = Boolean(wantText || wantExact);"
+            @"    cands.sort((a, b) => {"
+            @"      const ta = tierOf(a), tb = tierOf(b);"
+            @"      if (ta !== tb) return ta - tb;"
+            @"      if (hasQuery) {"
+            @"        if (a.exactHit !== b.exactHit) return a.exactHit ? -1 : 1;"
+            @"        if (a.lbl.length !== b.lbl.length) return a.lbl.length - b.lbl.length;"
+            @"        if (a.depth !== b.depth) return b.depth - a.depth;"
+            @"      }"
+            @"      return a.order - b.order;"
+            @"    });"
+            @"    const idx = nth >= 0 ? nth : 0;"
+            @"    return idx < cands.length ? cands[idx].el : null;"
             @"  };"
             @"  if (op === 'scroll') { window.scrollBy(-dx, -dy); return JSON.stringify({ok: true, method: 'js_scroll', scrollY: Math.round(window.scrollY)}); }"
-            @"  if (op === 'click_at') { const el = document.elementFromPoint(vx, vy); if (!el) return JSON.stringify({ok: false, error: 'no element at point'}); el.focus?.(); el.click(); return JSON.stringify({ok: true, method: 'js_click_at', tag: el.tagName}); }"
+            @"  if (op === 'click_at') { const rawEl = deepElementFromPoint(vx, vy); if (!rawEl) return JSON.stringify({ok: false, error: 'no element at point'}); const target = unwrapShadowInteractive(promoteToInteractive(rawEl)); fireClick(target, vx, vy); return JSON.stringify({ok: true, method: 'js_click_at', role: roleOf(target), tag: target.tagName, text: labelOf(target).slice(0, 120)}); }"
             @"  if (op === 'key') {"
             @"    const el = document.activeElement || document.body;"
             @"    const k = keyName.toLowerCase() === 'return' || keyName.toLowerCase() === 'enter' ? 'Enter' : keyName;"
-            @"    el.dispatchEvent(new KeyboardEvent('keydown', {key: k, bubbles: true, cancelable: true}));"
-            @"    el.dispatchEvent(new KeyboardEvent('keyup', {key: k, bubbles: true, cancelable: true}));"
+            @"    el.dispatchEvent(new KeyboardEvent('keydown', {key: k, bubbles: true, cancelable: true, composed: true}));"
+            @"    el.dispatchEvent(new KeyboardEvent('keyup', {key: k, bubbles: true, cancelable: true, composed: true}));"
             @"    if (k === 'Enter' && el.form) { if (el.form.requestSubmit) el.form.requestSubmit(); else el.form.submit(); }"
             @"    return JSON.stringify({ok: true, method: 'js_key'});"
             @"  }"
-            @"  const el = findTarget();"
-            @"  if (!el) return JSON.stringify({ok: false, found: false, error: 'Element not found in tab'});"
-            @"  if (op === 'find') return JSON.stringify({ok: true, found: true, role: roleOf(el), text: labelOf(el).slice(0, 120)});"
-            @"  if (op === 'press' || op === 'select') { el.scrollIntoView({block: 'center'}); el.focus?.(); el.click(); return JSON.stringify({ok: true, method: 'js_click', role: roleOf(el)}); }"
+            @"  const matched = findTarget();"
+            @"  if (!matched) return JSON.stringify({ok: false, found: false, error: 'Element not found in tab'});"
+            @"  if (op === 'find') return JSON.stringify({ok: true, found: true, role: roleOf(matched), tag: matched.tagName, text: labelOf(matched).slice(0, 120)});"
+            @"  if (op === 'press' || op === 'select') { const el = unwrapShadowInteractive(promoteToInteractive(matched)); if (typeof el.scrollIntoView === 'function') el.scrollIntoView({block: 'center'}); fireClick(el, NaN, NaN); return JSON.stringify({ok: true, method: 'js_click', role: roleOf(el), tag: el.tagName, text: labelOf(el).slice(0, 120)}); }"
             @"  if (op === 'fill') {"
-            @"    el.scrollIntoView({block: 'center'}); el.focus();"
+            @"    const el = promoteForFill(matched);"
+            @"    if (typeof el.scrollIntoView === 'function') el.scrollIntoView({block: 'center'});"
+            @"    if (typeof el.focus === 'function') el.focus();"
             @"    if (el.isContentEditable) { el.textContent = val; }"
             @"    else {"
             @"      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
             @"      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;"
             @"      if (setter) setter.call(el, val); else el.value = val;"
             @"    }"
-            @"    el.dispatchEvent(new Event('input', {bubbles: true}));"
-            @"    el.dispatchEvent(new Event('change', {bubbles: true}));"
-            @"    return JSON.stringify({ok: true, method: 'js_fill', role: roleOf(el)});"
+            @"    el.dispatchEvent(new Event('input', {bubbles: true, composed: true}));"
+            @"    el.dispatchEvent(new Event('change', {bubbles: true, composed: true}));"
+            @"    return JSON.stringify({ok: true, method: 'js_fill', role: roleOf(el), tag: el.tagName, text: labelOf(el).slice(0, 120)});"
             @"  }"
             @"  return JSON.stringify({ok: false, error: 'unsupported tab op: ' + op});"
             @"})()",
             bg_js_literal(op), bg_js_literal(role), bg_js_literal(text), bg_js_literal(exact),
             nth, bg_js_literal(val), vx, vy, delta_x, delta_y, bg_js_literal(keyName)];
 
-        BOOL isMutatingTabOp = [op isEqualToString:@"press"] ||
+        BOOL isClickTabOp = [op isEqualToString:@"press"] ||
             [op isEqualToString:@"select"] ||
-            [op isEqualToString:@"click_at"] ||
-            [op isEqualToString:@"key"];
+            [op isEqualToString:@"click_at"];
+        BOOL isMutatingTabOp = isClickTabOp || [op isEqualToString:@"key"];
         BgAxGuardScope scope;
         memset(&scope, 0, sizeof(scope));
         if (isMutatingTabOp) {
             bg_ax_guard_begin_target(&scope, pid, wid);
         }
         NSDictionary *res = bg_exec_tab_js(spec, pid, asWinId, tabId, js);
+        NSDictionary *parsedDict = nil;
+        if ([res[@"ok"] boolValue]) {
+            NSString *valStr = res[@"value"] ?: @"";
+            NSData *d = [valStr dataUsingEncoding:NSUTF8StringEncoding];
+            if (d) {
+                id parsed = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+                if ([parsed isKindOfClass:[NSDictionary class]]) {
+                    parsedDict = (NSDictionary *)parsed;
+                }
+            }
+        }
         if (isMutatingTabOp) {
-            if ([res[@"ok"] boolValue]) {
-                bg_ax_guard_end_adaptive(&scope, 200000, 500000, 150000);
+            BOOL actionSucceeded = [res[@"ok"] boolValue] && (!parsedDict || [parsedDict[@"ok"] boolValue]);
+            if (actionSucceeded) {
+                bg_ax_guard_end_adaptive_trailing(&scope, 200000, 500000, 150000, 2500000);
             } else {
                 bg_ax_guard_end(&scope, 10000);
             }
         }
         if (![res[@"ok"] boolValue]) return buf_store_json(res);
-        NSString *valStr = res[@"value"] ?: @"";
-        NSData *d = [valStr dataUsingEncoding:NSUTF8StringEncoding];
-        if (d) {
-            id parsed = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-            if ([parsed isKindOfClass:[NSDictionary class]]) return buf_store_json(parsed);
-        }
-    return buf_store_json(@{ @"ok": @NO, @"error": @"Invalid JSON returned from tab action" });
+        if (parsedDict) return buf_store_json(parsedDict);
+        return buf_store_json(@{ @"ok": @NO, @"error": @"Invalid JSON returned from tab action" });
     }
 }
 
@@ -4348,7 +4973,11 @@ int32_t bgcua_sys_press_key_bg(
         }
         BOOL isActivationKey = (keycode == 36 || keycode == 76 || keycode == 49);
         if (scope.isBrowser && isActivationKey) {
-            bg_ax_guard_end_adaptive(&scope, 250000, 600000, 150000);
+            if (ok == 1) {
+                bg_ax_guard_end_adaptive_trailing(&scope, 250000, 600000, 150000, 2500000);
+            } else {
+                bg_ax_guard_end_adaptive(&scope, 250000, 600000, 150000);
+            }
         } else {
             bg_ax_guard_end(&scope, scope.isBrowser ? 30000 : 8000);
         }

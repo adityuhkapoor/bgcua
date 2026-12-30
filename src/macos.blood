@@ -17,6 +17,10 @@ pub shareable extern service MacSys {
     fn dock_frame(mut out_x: f64, mut out_y: f64, mut out_w: f64, mut out_h: f64) -> i32 = "bgcua_sys_dock_frame";
     fn fg_guard_reset() = "bgcua_sys_fg_guard_reset";
     fn fg_guard_interventions() -> i32 = "bgcua_sys_fg_guard_interventions";
+    fn fg_guard_cancel_trailing() = "bgcua_sys_fg_guard_cancel_trailing";
+    fn fg_guard_trailing_gen() -> u64 = "bgcua_sys_fg_guard_trailing_gen";
+    fn trailing_should_stop(cur_pid: i32, prev_pid: i32, target_pid: i32, self_pid: i32) -> i32 = "bgcua_sys_trailing_should_stop";
+    fn ax_label_opens_new_window(role: [u8], title: [u8], desc: [u8]) -> i32 = "bgcua_sys_ax_label_opens_new_window";
     fn fg_check(
         before_pid: i32,
         before_wid: u32,
