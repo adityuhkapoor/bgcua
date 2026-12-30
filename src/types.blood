@@ -464,6 +464,134 @@ pub fn encode_outcomes_json(list: Vec<ActionOutcome>) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
 }
 
+pub struct ParallelTask {
+    pub id: str,
+    pub target: WindowSelector,
+    pub browser: Option<str>,
+    pub tab_id: Option<str>,
+    pub stop_on_error: bool,
+    pub is_single_op: bool,
+    pub steps: Vec<ActionRequest>,
+}
+
+pub struct ParallelTaskResult {
+    pub id: str,
+    pub ok: bool,
+    pub elapsed_ms: f64,
+    pub is_single_op: bool,
+    pub outcomes: Vec<ActionOutcome>,
+}
+
+pub struct ParallelBatchResult {
+    pub ok: bool,
+    pub elapsed_ms: f64,
+    pub results: Vec<ParallelTaskResult>,
+}
+
+pub fn ParallelTaskResult.empty(id: str) -> ParallelTaskResult {
+    ParallelTaskResult {
+        id: id.clone(),
+        ok: false,
+        elapsed_ms: 0.0,
+        is_single_op: false,
+        outcomes: [],
+    }
+}
+
+pub fn encode_parallel_result_json(r: ParallelBatchResult) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"ok\":")
+    push_json_bool(mut out, r.ok)
+    out.push_str(",\"elapsedMs\":")
+    push_json_f64(mut out, r.elapsed_ms)
+    out.push_str(",\"results\":[")
+    let i: u64 = 0u64
+    while i < r.results.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let tr = r.results[i]
+        out.push_str("{\"id\":")
+        push_json_str(mut out, tr.id)
+        out.push_str(",\"ok\":")
+        push_json_bool(mut out, tr.ok)
+        out.push_str(",\"elapsedMs\":")
+        push_json_f64(mut out, tr.elapsed_ms)
+        if tr.is_single_op && tr.outcomes.len() == 1u64 {
+            out.push_str(",\"result\":")
+            push_outcome_json(mut out, tr.outcomes[0u64])
+        }
+        out.push_str(",\"outcomes\":[")
+        let j: u64 = 0u64
+        while j < tr.outcomes.len() {
+            if j > 0u64 { out.push_byte(',') }
+            push_outcome_json(mut out, tr.outcomes[j])
+            j = j + 1u64
+        }
+        out.push_str("]}")
+        i = i + 1u64
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"elapsedMs\":0,\"results\":[]}" }
+}
+
+pub fn parse_parallel_tasks(v: std.json.Value, default_stop_on_error: bool) -> Option<Vec<ParallelTask>> {
+    let .Some(tv) = v.get_view("tasks") else { return .None }
+    if !tv.is_array() { return .None }
+    let out: Vec<ParallelTask> = []
+    let n = tv.len()
+    let i: u64 = 0u64
+    while i < n {
+        let .Some(item) = tv.at_view(i) else { return .None }
+        if !item.is_object() { return .None }
+        let tid = jstr(item, "id") ?? "task-$i"
+        let browser = jstr(item, "browser")
+        let app_opt: Option<str> = match jstr(item, "app") {
+            .Some(a) => .Some(a),
+            .None => browser.clone(),
+        }
+        let target = WindowSelector {
+            wid: ju32(item, "wid"),
+            pid: ji32(item, "pid"),
+            app: app_opt,
+            profile: jstr(item, "profile"),
+            title_contains: jstr(item, "titleContains"),
+        }
+        let tab_id = jstr(item, "tabId")
+        let stop_on_error = jbool(item, "stopOnError") ?? default_stop_on_error
+        let steps: Vec<ActionRequest> = []
+        let is_single_op = false
+
+        match item.get_view("steps") {
+            .Some(sv) => {
+                if !sv.is_array() { return .None }
+                let sn = sv.len()
+                let j: u64 = 0u64
+                while j < sn {
+                    let .Some(sitem) = sv.at_view(j) else { return .None }
+                    let .Some(req) = parse_action_request(sitem, .None) else { return .None }
+                    steps.push(move req)
+                    j = j + 1u64
+                }
+            }
+            .None => {
+                let .Some(req) = parse_action_request(item, .None) else { return .None }
+                steps.push(move req)
+                is_single_op = true
+            }
+        }
+        out.push(ParallelTask {
+            id: tid,
+            target,
+            browser,
+            tab_id,
+            stop_on_error,
+            is_single_op,
+            steps,
+        })
+        i = i + 1u64
+    }
+    .Some(out)
+}
+
 pub fn parse_action_request(v: std.json.Value, forced_op: Option<str>) -> Option<ActionRequest> {
     if !v.is_object() { return .None }
     let op = match forced_op {
