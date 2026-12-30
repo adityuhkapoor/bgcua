@@ -283,6 +283,15 @@ pub fn open(
     OpenResult { win, tab_id: tid_opt, loaded, method }
 }
 
+pub fn open_tab(
+    win: bgcua.types.WindowInfo,
+    url: str,
+    timeout_ms: i64,
+) -> OpenResult needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } fails { BrowserFailure } {
+    let b_opt: Option<str> = if win.bundle_id.is_empty() { .None } else { .Some(win.bundle_id.clone()) }
+    open(url, b_opt, .None, .Some("tab"), .Some(win.wid), .None, .None, timeout_ms)?
+}
+
 pub fn navigate(
     win: bgcua.types.WindowInfo,
     tab_id: Option<str>,
