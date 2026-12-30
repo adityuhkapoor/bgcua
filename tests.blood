@@ -1190,5 +1190,32 @@ test "cli flag parsing parity for --tab-id/--tabId/--wid and multi-pid osa fail-
         assert bgcua.macos.MacSys.osa_pid_guard_decision(0i32, 0i32, 0i32) == 0i32      // untargeted script allowed
         assert bgcua.macos.MacSys.osa_pid_guard_decision(0i32, 45648i32, 1i32) == 1i32  // patched to exact PID allowed
         assert bgcua.macos.MacSys.osa_pid_guard_decision(0i32, 45648i32, 0i32) == -1i32 // patch failure MUST fail closed!
+
+        // 7. Cross-app open(mode="tab", wid=N) guard is NEVER skipped when user is in T3 Code / non-Chrome app
+        assert bgcua.macos.MacSys.should_guard_browser_open_tab(1i32, 7000i32, 100u32, 4845i32, 43468u32) == 1i32
+        // Cross-app even when prev_wid == 0 (e.g. minimized / other Space): MUST still guard!
+        assert bgcua.macos.MacSys.should_guard_browser_open_tab(1i32, 7000i32, 0u32, 4845i32, 43468u32) == 1i32
+        // Same-app different window (e.g. user in Chrome 47631, open tab in Chrome 43468): MUST guard!
+        assert bgcua.macos.MacSys.should_guard_browser_open_tab(1i32, 4845i32, 47631u32, 4845i32, 43468u32) == 1i32
+        // Same-app EXACT same window (user actively viewing Chrome 43468): do NOT fight/demote user's window
+        assert bgcua.macos.MacSys.should_guard_browser_open_tab(1i32, 4845i32, 43468u32, 4845i32, 43468u32) == 0i32
+        // Invalid snapshot: no guard
+        assert bgcua.macos.MacSys.should_guard_browser_open_tab(0i32, 7000i32, 100u32, 4845i32, 43468u32) == 0i32
+
+        // 8. Strict open leak detector catches Chrome popping over T3 Code even when a DIFFERENT pre-existing
+        //    Chrome window (47631) surfaced in front instead of target_wid (43468)!
+        let t3_leak = bgcua.executor.classify_open_foreground_leak(
+            7000i32, 100u32, 4845i32, 47631u32, 4845i32, 43468u32, false, false,
+        )
+        assert t3_leak is .Some(k) && k == "app_foregrounded"
+        // Clean open where user stayed in T3 Code (7000) -> no leak
+        assert bgcua.executor.classify_open_foreground_leak(
+            7000i32, 100u32, 7000i32, 100u32, 4845i32, 43468u32, false, false,
+        ).is_none()
+        // Same-app open(mode="tab") where Chrome 43468 rose over user's Chrome 47631 -> leak!
+        let same_pid_leak = bgcua.executor.classify_open_foreground_leak(
+            4845i32, 47631u32, 4845i32, 43468u32, 4845i32, 43468u32, false, false,
+        )
+        assert same_pid_leak is .Some(k2) && k2 == "same_pid_window_raised"
     }
 }

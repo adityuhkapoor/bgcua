@@ -52,6 +52,7 @@ typedef struct {
     _Atomic uint32_t avoidWid;
     _Atomic int32_t stopFlag;
     _Atomic int32_t interventions;
+    _Atomic int32_t strictAppGuard;
     char bundleIdBuf[128];
     AXUIElementRef prevAx;
     uint32_t *beforeWidsArr;
@@ -2907,6 +2908,22 @@ static BgFocusSnap bg_focus_snapshot(void) {
     return snap;
 }
 
+static int32_t bg_should_guard_browser_open_tab(
+    int32_t prev_valid,
+    int32_t prev_pid,
+    uint32_t prev_wid,
+    int32_t browser_pid,
+    uint32_t target_wid
+) {
+    if (!prev_valid || prev_pid <= 0 || browser_pid <= 0) return 0;
+    // Cross-app (e.g. user is in T3 Code / Terminal, browser is Chrome): ALWAYS guard strictly!
+    if (prev_pid != browser_pid) return 1;
+    // Same-app different window (e.g. user is in Chrome wid A, opening background tab in wid B): ALWAYS guard!
+    if (prev_wid == 0 || target_wid == 0 || prev_wid != target_wid) return 1;
+    // Same exact Chrome window the user is actively viewing: never fight/demote their active window.
+    return 0;
+}
+
 static void bg_focus_restore_fast(const BgFocusSnap *snap, AXUIElementRef prevAx, int sameApp) {
     if (!snap || !snap->valid || snap->pid <= 0) return;
     bg_init_focus_syms();
@@ -2916,6 +2933,17 @@ static void bg_focus_restore_fast(const BgFocusSnap *snap, AXUIElementRef prevAx
             CGError ce = g_slps_set_front(&p, snap->wid, 0x200);
             if (ce != kCGErrorSuccess) ce = g_slps_set_front(&p, snap->wid, 0x100);
             if (ce != kCGErrorSuccess) (void)g_slps_set_front(&p, snap->wid, 0x0);
+        }
+    }
+    if (!sameApp && bg_front_pid_fast(NULL) != snap->pid) {
+        // Electron/Chromium foreground apps (e.g. T3 Code) may ignore SLPS alone on macOS 14+/15+;
+        // force reactivation via NSRunningApplication when the previous app is still not frontmost.
+        NSRunningApplication *prevApp = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)snap->pid];
+        if (prevApp && !prevApp.terminated) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            (void)[prevApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
         }
     }
     if (prevAx) {
@@ -3059,8 +3087,9 @@ static void *bg_focus_guard_thread(void *ctx) {
                                 newWinRaised = topAbove;
                             }
                         }
+                        int strictApp = atomic_load_explicit(&g->strictAppGuard, memory_order_relaxed);
                         int targetRaised = avoidAbove || (avoid > 0 && topB == avoid);
-                        int userSwitchedToOtherWin = bg_is_preexisting_other_win(
+                        int userSwitchedToOtherWin = strictApp ? 0 : bg_is_preexisting_other_win(
                             curSnap.valid ? curSnap.pid : 0,
                             curWid,
                             bPid,
@@ -3172,6 +3201,7 @@ static void bg_focus_guard_start(
     atomic_init(&g->avoidWid, avoidWid);
     atomic_init(&g->stopFlag, 0);
     atomic_init(&g->interventions, 0);
+    atomic_init(&g->strictAppGuard, 0);
     if (bundleId.length > 0) {
         strlcpy(g->bundleIdBuf, [bundleId UTF8String], sizeof(g->bundleIdBuf));
     }
@@ -4790,8 +4820,9 @@ static void bg_finalize_guarded_browser_op(
         newWinRaised = topAbove;
     }
     int targetWinOnTop = (targetWid > 0 && topB != 0 && topB == targetWid);
+    int strictApp = (guard && atomic_load_explicit(&guard->strictAppGuard, memory_order_relaxed) != 0);
     int userSwitchedToOtherApp = (cur.valid && cur.pid > 0 && cur.pid != prevFocus.pid && cur.pid != browserPid && cur.pid != selfPid);
-    int userSwitchedToOtherWin = bg_is_preexisting_other_win(
+    int userSwitchedToOtherWin = strictApp ? 0 : bg_is_preexisting_other_win(
         cur.valid ? cur.pid : 0,
         cur.valid ? cur.wid : 0,
         browserPid,
@@ -4964,10 +4995,15 @@ uint64_t bgcua_sys_browser_open(
             BgResLock tabLock = bg_res_lock_acquire(tabCreateKey);
             BOOL sameAsFrontWin = (prevFocus.valid && prevFocus.pid == browserPid && prevFocus.wid > 0 && prevFocus.wid == target_wid);
             BgFocusGuard guard;
-            int guardingTab = (prevFocus.valid && prevFocus.pid > 0 && !sameAsFrontWin);
+            int guardingTab = bg_should_guard_browser_open_tab(
+                prevFocus.valid, prevFocus.pid, prevFocus.wid, (int32_t)browserPid, target_wid
+            );
             NSSet<NSNumber *> *tabBeforeWids = bg_wids_for_pid(browserPid);
             if (guardingTab) {
                 bg_focus_guard_start(&guard, prevFocus, browserPid, bundleId, tabBeforeWids, target_wid);
+                if (prevFocus.pid != browserPid) {
+                    atomic_store_explicit(&guard.strictAppGuard, 1, memory_order_relaxed);
+                }
             }
 
             NSString *err = nil;
@@ -5035,6 +5071,22 @@ uint64_t bgcua_sys_browser_open(
             uint32_t spawnedWid = bg_find_spawned_wid(tabBeforeWids, browserPid);
             if (guardingTab) {
                 bg_finalize_guarded_browser_op(prevFocus, browserPid, appName, target_wid, asWinId, prevAsWinId, &guard);
+                if (prevFocus.pid != browserPid) {
+                    // Hand off to a trailing async guard so late redirects/JS after open(mode='tab')
+                    // cannot pop Chrome over the user's non-Chrome foreground app (e.g. T3 Code).
+                    uint32_t prevTopB = 0;
+                    bg_inspect_window_order(browserPid, prevFocus.wid, target_wid, &prevTopB, NULL);
+                    bg_trailing_guard_start(
+                        prevFocus,
+                        (int32_t)browserPid,
+                        target_wid,
+                        prevTopB,
+                        1,
+                        guard.beforeWidsArr,
+                        guard.beforeWidsCount,
+                        2500000
+                    );
+                }
                 bg_focus_guard_stop(&guard);
             }
             return buf_store_json(@{
@@ -5089,6 +5141,9 @@ uint64_t bgcua_sys_browser_open(
         // Start high-priority sub-ms SkyLight focus guard BEFORE spawning browser so Chrome cannot hold foreground!
         BgFocusGuard guard;
         bg_focus_guard_start(&guard, prevFocus, browserPid, bundleId, beforeWids, 0);
+        if (prevFocus.valid && browserPid > 0 && prevFocus.pid != browserPid) {
+            atomic_store_explicit(&guard.strictAppGuard, 1, memory_order_relaxed);
+        }
 
         NSString *createdAsWinId = nil;
         if (spec->is_chromium) {
@@ -7100,6 +7155,16 @@ uint64_t bgcua_sys_match_as_win_id_json(
         NSString *hit = bg_match_as_win_id_from_lists(asWins, cgWins, targetCg, title) ?: @"";
         return buf_store_nsdata([hit dataUsingEncoding:NSUTF8StringEncoding]);
     }
+}
+
+int32_t bgcua_sys_should_guard_browser_open_tab(
+    int32_t prev_valid,
+    int32_t prev_pid,
+    uint32_t prev_wid,
+    int32_t browser_pid,
+    uint32_t target_wid
+) {
+    return bg_should_guard_browser_open_tab(prev_valid, prev_pid, prev_wid, browser_pid, target_wid);
 }
 
 int32_t bgcua_sys_osa_pid_guard_decision(int32_t is_self, int32_t target_pid, int32_t patch_ok) {

@@ -246,6 +246,13 @@ pub shareable extern service MacSys {
     ) -> u64 = "bgcua_sys_match_as_win_id_json";
     fn as_error_is_missing_target(err: [u8]) -> i32 = "bgcua_sys_as_error_is_missing_target";
     fn osa_pid_guard_decision(is_self: i32, target_pid: i32, patch_ok: i32) -> i32 = "bgcua_sys_osa_pid_guard_decision";
+    fn should_guard_browser_open_tab(
+        prev_valid: i32,
+        prev_pid: i32,
+        prev_wid: u32,
+        browser_pid: i32,
+        target_wid: u32,
+    ) -> i32 = "bgcua_sys_should_guard_browser_open_tab";
 }
 
 pub const BIO_UNAVAILABLE: i32 = 0i32

@@ -49,6 +49,27 @@ pub fn classify_foreground_leak(
     .None
 }
 
+// Strict classifier for op="open" (both mode="tab" and mode="window"):
+// Any cross-app activation of the browser PID over a non-browser foreground app (e.g. T3 Code)
+// is ALWAYS an "app_foregrounded" leak even if a different pre-existing browser window surfaced on top.
+pub fn classify_open_foreground_leak(
+    before_pid: i32,
+    before_wid: u32,
+    after_pid: i32,
+    after_wid: u32,
+    target_pid: i32,
+    target_wid: u32,
+    target_above_before: bool,
+    after_wid_is_new: bool,
+) -> Option<str> {
+    if before_pid > 0i32 && target_pid > 0i32 && before_pid != target_pid && after_pid == target_pid {
+        return .Some("app_foregrounded")
+    }
+    classify_foreground_leak(
+        before_pid, before_wid, after_pid, after_wid, target_pid, target_wid, target_above_before, after_wid_is_new,
+    )
+}
+
 // Foreground leak classifier aware of same-window non-active background tabs.
 // When targeting a non-active background tabId (e.g. Chase/IRS behind TikTok in the SAME Chrome window),
 // the user staying in or switching into that window's active tab is NOT a leak as long as
@@ -158,11 +179,21 @@ priv fn enforce_zero_foreground_checked(
                 true, tc.target_tab_id, live_active, tc.spawned_popup_wid,
             )
         }
-        _ => match classify_foreground_leak(
-            before.pid, before.wid, after_pid, after_wid, target_pid, target_wid, target_above, after_wid_is_new,
-        ) {
-            .Some(k) => .Some(k),
-            .None => if (mask & 2i32) != 0i32 { .Some("same_pid_window_raised") } else { .None },
+        _ => {
+            let is_open_op = op == "open" || op.contains("after=open")
+            let base_leak = if is_open_op {
+                classify_open_foreground_leak(
+                    before.pid, before.wid, after_pid, after_wid, target_pid, target_wid, target_above, after_wid_is_new,
+                )
+            } else {
+                classify_foreground_leak(
+                    before.pid, before.wid, after_pid, after_wid, target_pid, target_wid, target_above, after_wid_is_new,
+                )
+            }
+            match base_leak {
+                .Some(k) => .Some(k),
+                .None => if (mask & 2i32) != 0i32 { .Some("same_pid_window_raised") } else { .None },
+            }
         }
     }
     let .Some(kind) = leak_kind else { return outcome }
