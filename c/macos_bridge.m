@@ -4307,7 +4307,11 @@ static NSDictionary *bg_find_tab_window_meta(const BgBrowserSpec *spec, pid_t pi
         @"          set b to bounds of w\n"
         @"          set bStr to ((item 1 of b as text) & \",\" & (item 2 of b as text) & \",\" & ((item 3 of b) - (item 1 of b) as text) & \",\" & ((item 4 of b) - (item 2 of b) as text))\n"
         @"        end try\n"
-        @"        return wId & (ASCII character 9) & aId & (ASCII character 9) & bStr\n"
+        @"        set wName to \"\"\n"
+        @"        try\n"
+        @"          set wName to (name of w as text)\n"
+        @"        end try\n"
+        @"        return wId & (ASCII character 9) & aId & (ASCII character 9) & bStr & (ASCII character 9) & wName\n"
         @"      end if\n"
         @"    end try\n"
         @"  end repeat\n"
@@ -4327,9 +4331,11 @@ static NSDictionary *bg_find_tab_window_meta(const BgBrowserSpec *spec, pid_t pi
     double bw = bParts.count >= 4 ? [bParts[2] doubleValue] : 0.0;
     double bh = bParts.count >= 4 ? [bParts[3] doubleValue] : 0.0;
     bg_as_win_cache_set_tab(pid, tid, cols[0]);
+    NSString *wName = cols.count >= 4 ? cols[3] : @"";
     return @{
         @"windowId": cols[0],
         @"activeTabId": cols[1],
+        @"title": wName,
         @"bx": @(bx),
         @"by": @(by),
         @"bw": @(bw),
@@ -4489,13 +4495,63 @@ uint64_t bgcua_sys_resolve_tab_window(
                 if (!meta) continue;
                 NSString *asWinId = meta[@"windowId"];
                 NSString *activeTabId = meta[@"activeTabId"] ?: @"";
+                NSString *metaTitle = meta[@"title"] ?: @"";
                 double bx = [meta[@"bx"] doubleValue];
                 double by = [meta[@"by"] doubleValue];
                 double bw = [meta[@"bw"] doubleValue];
                 double bh = [meta[@"bh"] doubleValue];
 
                 NSArray<NSDictionary *> *cgWins = bg_cg_windows_for_pid(pid);
-                uint32_t cgWid = bg_match_cg_wid_ext(cgWins, bx, by, bw, bh, @"", YES);
+                uint32_t cgWid = 0;
+                BOOL matchedUniquely = NO;
+                // 1) Exact cached wid -> asWinId match (prefer hint_wid first)
+                if (hint_wid > 0 && asWinId.length > 0) {
+                    NSString *hintCached = bg_as_win_cache_get_wid(pid, hint_wid);
+                    if (hintCached.length > 0 && [hintCached isEqualToString:asWinId]) {
+                        for (NSDictionary *cw in cgWins) {
+                            if ([cw[@"wid"] unsignedIntValue] == hint_wid) {
+                                cgWid = hint_wid;
+                                matchedUniquely = YES;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (cgWid == 0 && asWinId.length > 0) {
+                    for (NSDictionary *cw in cgWins) {
+                        uint32_t cwWid = [cw[@"wid"] unsignedIntValue];
+                        NSString *cached = bg_as_win_cache_get_wid(pid, cwWid);
+                        if (cached.length > 0 && [cached isEqualToString:asWinId]) {
+                            cgWid = cwWid;
+                            matchedUniquely = YES;
+                            break;
+                        }
+                    }
+                }
+                // 2) Honor hint_wid when its bounds match this AppleScript window (critical when
+                //    multiple Dock-tucked fanout windows share identical (x, y, w, h) bounds!).
+                if (cgWid == 0 && hint_wid > 0) {
+                    for (NSDictionary *cw in cgWins) {
+                        if ([cw[@"wid"] unsignedIntValue] == hint_wid) {
+                            double maxDiff = 0.0, sumDiff = 0.0;
+                            bg_edge_diffs(
+                                [cw[@"x"] doubleValue], [cw[@"y"] doubleValue],
+                                [cw[@"w"] doubleValue], [cw[@"h"] doubleValue],
+                                bx, by, bw, bh, &maxDiff, &sumDiff
+                            );
+                            if (maxDiff <= 16.0) {
+                                cgWid = hint_wid;
+                                matchedUniquely = YES;
+                            }
+                            break;
+                        }
+                    }
+                }
+                // 3) Fall back to bounds + window title match (never pass singleAsWindow=YES with multiple windows).
+                if (cgWid == 0) {
+                    cgWid = bg_match_cg_wid_ext(cgWins, bx, by, bw, bh, metaTitle, cgWins.count == 1);
+                }
+                // 4) Last-resort fallback to live hint_wid if bounds shifted during resize/animation.
                 if (cgWid == 0 && hint_wid > 0) {
                     for (NSDictionary *cw in cgWins) {
                         if ([cw[@"wid"] unsignedIntValue] == hint_wid) {
@@ -4504,7 +4560,13 @@ uint64_t bgcua_sys_resolve_tab_window(
                         }
                     }
                 }
-                if (cgWid > 0 && asWinId.length > 0) bg_as_win_cache_set_wid(pid, cgWid, asWinId);
+                // Avoid poisoning wid->asWinId cache with ambiguous identical-bounds matches.
+                if (cgWid > 0 && asWinId.length > 0) {
+                    NSString *existingAs = bg_as_win_cache_get_wid(pid, cgWid);
+                    if (matchedUniquely || existingAs.length == 0 || [existingAs isEqualToString:asWinId]) {
+                        bg_as_win_cache_set_wid(pid, cgWid, asWinId);
+                    }
+                }
                 NSDictionary *matchedCg = nil;
                 if (cgWid > 0) {
                     for (NSDictionary *cw in cgWins) {
