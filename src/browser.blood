@@ -208,6 +208,20 @@ pub fn list_tabs(
     bgcua.macos.take_buf(bgcua.macos.MacSys.list_tabs(bf, pf, wf, tf, uf)) ?? "[]"
 }
 
+pub fn normalize_open_mode(mode: Option<str>) -> str {
+    let raw = match mode {
+        .Some(m) => bgcua.types.to_ascii_lower(m.trim()),
+        .None => "",
+    }
+    if raw == "tab" || raw == "background_tab" || raw == "bg_tab" || raw == "new_tab" {
+        return "tab"
+    }
+    if raw == "window" || raw == "background_window" || raw == "bg_window" || raw == "new_window" {
+        return "window"
+    }
+    "auto"
+}
+
 pub fn open(
     url: str,
     browser: Option<str>,
@@ -222,7 +236,7 @@ pub fn open(
     let frame = compute_placement(width ?? 1200.0, height ?? 800.0, bgcua.macos.dock_frame())
     let b_str = browser ?? ""
     let p_str = profile ?? ""
-    let m_str = mode ?? "window"
+    let m_str = normalize_open_mode(mode)
     let twid = target_wid ?? 0u32
 
     let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.browser_open(
@@ -248,7 +262,7 @@ pub fn open(
     let loaded = bgcua.types.jbool(parsed, "loaded") ?? false
     let method = bgcua.types.jstr(parsed, "method") ?? "native_window"
 
-    let is_tab_mode = bgcua.types.to_ascii_lower(m_str) == "tab"
+    let is_tab_mode = method == "native_tab" || m_str == "tab"
     if is_tab_mode {
         if !tab_id_str.is_empty() {
             write_owned_tab(OwnedTabRecord { tab_id: tab_id_str.clone(), wid, pid, as_window_id: as_win_id.clone() })?

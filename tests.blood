@@ -637,3 +637,36 @@ test "vcard vault zero plaintext on disk, biometric gate, merchant lock, spend l
         assert bio_av >= 0i32 && bio_av <= 2i32
     }
 }
+
+test "normalize_open_mode defaults to auto and normalizes background_tab/window aliases" {
+    assert bgcua.browser.normalize_open_mode(.None) == "auto"
+    assert bgcua.browser.normalize_open_mode(.Some("")) == "auto"
+    assert bgcua.browser.normalize_open_mode(.Some("auto")) == "auto"
+    assert bgcua.browser.normalize_open_mode(.Some("tab")) == "tab"
+    assert bgcua.browser.normalize_open_mode(.Some("background_tab")) == "tab"
+    assert bgcua.browser.normalize_open_mode(.Some("bg_tab")) == "tab"
+    assert bgcua.browser.normalize_open_mode(.Some("new_tab")) == "tab"
+    assert bgcua.browser.normalize_open_mode(.Some("window")) == "window"
+    assert bgcua.browser.normalize_open_mode(.Some("background_window")) == "window"
+}
+
+test "cross-process fg_lock is re-entrant and MCP schema advertises auto mode" {
+    provide { std.sys.Host, bgcua.macos.MacSys } {
+        assert bgcua.macos.MacSys.fg_lock_acquire() == 1i32
+        assert bgcua.macos.MacSys.fg_lock_acquire() == 1i32
+        bgcua.macos.MacSys.fg_lock_release()
+        bgcua.macos.MacSys.fg_lock_release()
+        let schema = bgcua.mcp.compact_tools_schema()
+        assert schema.contains("\"auto\",\"tab\",\"window\"")
+    }
+}
+
+test "classify_foreground_leak never yanks focus when user switches to a third app" {
+    // Reproduces exact race: user starts in T3 Code (63261/34598), switches to Messages (92645/36314)
+    // while bgcua operates on Chrome (14298/27439). Must return .None and NEVER restore T3 Code.
+    let res = bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 92645i32, 36314u32, 14298i32, 27439u32, true)
+    assert res.is_none()
+    // Real cross-app leak (target Chrome actually became frontmost) still triggers!
+    let real_leak = bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 14298i32, 27439u32, 14298i32, 27439u32, true)
+    assert real_leak is .Some(k) && k == "app_foregrounded"
+}

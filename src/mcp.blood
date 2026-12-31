@@ -31,7 +31,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_open",
-    "description": "Open a background browser window (or alternative tab with mode='tab') in ANY signed-in browser profile (Google Chrome Default/Profile 1..N, Brave, Edge, Arc, Vivaldi, Safari) without any Chrome extension or separate debugging browser. Tucks new windows behind the Dock at the back of the window stack and guards/restores foreground focus. Returns window.wid and tabId for the other tools.",
+    "description": "Open a URL in ANY signed-in browser profile (Google Chrome Default/Profile 1..N, Brave, Edge, Arc, Vivaldi, Safari) without stealing focus or spawning extensions. Defaults to mode='auto', which opens a silent non-active background tab (0ms focus flash) whenever the requested browser/profile already has an open window, falling back to a Dock-tucked background window only if no window exists yet. Serialized across concurrent processes so parallel agents never race on foreground focus. Returns window.wid and tabId for the other tools.",
     "inputSchema": {
       "type": "object",
       "required": ["url"],
@@ -39,8 +39,8 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "url": {"type": "string", "description": "Full http(s) or browser-internal (chrome://, brave://, edge://, vivaldi://, arc://, about:) address"},
         "browser": {"type": "string", "description": "Browser name or bundle ID (e.g. 'Google Chrome', 'Brave', 'Edge', 'Safari'; defaults to running browser)"},
         "profile": {"type": "string", "description": "Profile directory ('Default', 'Profile 1'), display name ('Order', 'Adi'), or email address"},
-        "mode": {"type": "string", "enum": ["window", "tab"], "description": "window (default, opens Dock-tucked background window) or tab (opens non-active background tab in wid)"},
-        "wid": {"type": "integer", "description": "Target window ID when mode='tab'"},
+        "mode": {"type": "string", "enum": ["auto", "tab", "window"], "description": "auto (default: zero-flash background tab if profile window is open, else background window), tab (strict non-active background tab), or window (new Dock-tucked background window)"},
+        "wid": {"type": "integer", "description": "Target window ID when mode='tab' or 'auto'"},
         "width": {"type": "number"},
         "height": {"type": "number"},
         "timeoutMs": {"type": "integer", "description": "Page load wait, default 15000"}
