@@ -714,3 +714,32 @@ test "tab_act fill JS resolves contenteditable ancestors and uses rich-editor in
         assert js.contains("strategy: 'value_setter'")
     }
 }
+
+test "tab_act press/select/click_at JS dispatches pointer sequence and safely handles SVG hits" {
+    provide { bgcua.macos.MacSys } {
+        let press_js = bgcua.macos.tab_act_js("press", "")
+        assert press_js.contains("const op = \"press\"")
+        assert press_js.contains("const dispatchPress = (target, cx, cy) =>")
+        assert press_js.contains("target.getBoundingClientRect")
+        assert press_js.contains("scrollIntoView({block: 'center'})")
+        assert press_js.contains("bubbles: true, cancelable: true, composed: true, view: window, button: 0, buttons: 1, clientX: cx, clientY: cy")
+        assert press_js.contains("pointerId: 1, pointerType: 'mouse', isPrimary: true")
+        assert press_js.contains("typeof PointerEvent === 'function'")
+        assert press_js.contains("new PointerEvent('pointerdown'")
+        assert press_js.contains("new MouseEvent('mousedown'")
+        assert press_js.contains("target.focus?.();")
+        assert press_js.contains("new PointerEvent('pointerup'")
+        assert press_js.contains("new MouseEvent('mouseup'")
+        assert press_js.contains("buttons: 0")
+        assert press_js.contains("if (typeof target.click === 'function')")
+        assert press_js.contains("new MouseEvent('click', {bubbles: true, cancelable: true, composed: true, view: window, button: 0, clientX: cx, clientY: cy})")
+        assert press_js.contains("dispatchPress(el);")
+
+        let click_js = bgcua.macos.tab_act_js("click_at", "")
+        assert click_js.contains("const op = \"click_at\"")
+        assert click_js.contains("const hit = document.elementFromPoint(vx, vy);")
+        assert click_js.contains("hit.closest && hit.closest('button, a, [role=\"button\"], [role=\"menuitem\"], [role=\"option\"], [role=\"tab\"], [tabindex], input, select, textarea, label')")
+        assert click_js.contains("dispatchPress(target, vx, vy);")
+        assert click_js.contains("tag: target.tagName")
+    }
+}
