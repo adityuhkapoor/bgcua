@@ -63,6 +63,60 @@ test "macos keycodes and modifiers" {
     assert bgcua.macos.modifier_mask_for(["cmd", "shift"]) == (0x100000u64 | 0x20000u64)
 }
 
+test "ax menu bar modifiers, path parsing, shortcut routing, and result decoding" {
+    assert bgcua.macos.has_command_modifier(["cmd"])
+    assert bgcua.macos.has_command_modifier(["Command", "shift"])
+    assert !bgcua.macos.has_command_modifier(["ctrl", "shift"])
+    assert !bgcua.macos.has_command_modifier([])
+
+    // AXMenuItemCmdModifiers bitmask: 1=Shift, 2=Option, 4=Control, 8=NoCommand
+    assert bgcua.macos.ax_menu_mods_for(["cmd"]) == 0i32
+    assert bgcua.macos.ax_menu_mods_for(["cmd", "shift"]) == 1i32
+    assert bgcua.macos.ax_menu_mods_for(["cmd", "option"]) == 2i32
+    assert bgcua.macos.ax_menu_mods_for(["cmd", "shift", "alt"]) == 3i32
+    assert bgcua.macos.ax_menu_mods_for(["cmd", "ctrl"]) == 4i32
+    assert bgcua.macos.ax_menu_mods_for(["ctrl"]) == 12i32
+    assert bgcua.macos.ax_menu_mods_for([]) == 8i32
+
+    let parts = bgcua.macos.normalize_menu_path(" Go >  Go to Folder... > ")
+    assert parts.len() == 2u64
+    assert parts[0u64] == "Go"
+    assert parts[1u64] == "Go to Folder..."
+    assert bgcua.macos.encode_menu_path_json(parts) == "[\"Go\",\"Go to Folder...\"]"
+
+    // Request parsing accepts path as array or '>'-delimited string
+    let arr_v = std.json.Value.parse("{\"op\":\"menu\",\"path\":[\"Edit\",\"Copy\"]}")?
+    let arr_req = bgcua.types.parse_action_request(arr_v, .None)
+    assert arr_req is .Some(r) && r.op == "menu" && r.path.len() == 2u64 && r.path[0u64] == "Edit" && r.path[1u64] == "Copy"
+
+    let str_v = std.json.Value.parse("{\"op\":\"menu\",\"path\":\"Go > Go to Folder...\"}")?
+    let str_req = bgcua.types.parse_action_request(str_v, .None)
+    assert str_req is .Some(r) && r.op == "menu" && r.path.len() == 2u64 && r.path[0u64] == "Go" && r.path[1u64] == "Go to Folder..."
+
+    // Key -> AXMenuBar routing rules: native AppKit + command chord only (unless delivery="event")
+    assert bgcua.executor.should_try_ax_menu_for_key(false, .None, "c", ["cmd"])
+    assert bgcua.executor.should_try_ax_menu_for_key(false, .Some("auto"), "g", ["cmd", "shift"])
+    assert bgcua.executor.should_try_ax_menu_for_key(false, .Some("ax"), "v", ["command"])
+    assert !bgcua.executor.should_try_ax_menu_for_key(true, .None, "c", ["cmd"])
+    assert !bgcua.executor.should_try_ax_menu_for_key(false, .Some("event"), "c", ["cmd"])
+    assert !bgcua.executor.should_try_ax_menu_for_key(false, .None, "n", ["cmd"])
+    assert !bgcua.executor.should_try_ax_menu_for_key(false, .None, "c", ["ctrl"])
+    assert !bgcua.executor.should_try_ax_menu_for_key(false, .None, "return", [])
+
+    // Result decoding
+    let (ok1, found1, ref1, path1, _err1) = bgcua.executor.parse_ax_menu_result(.Some("{\"ok\":true,\"found\":true,\"path\":\"Edit > Copy\"}"))
+    assert ok1 && found1 && !ref1 && path1 == "Edit > Copy"
+
+    let (ok2, found2, ref2, path2, err2) = bgcua.executor.parse_ax_menu_result(.Some("{\"ok\":false,\"found\":true,\"enabled\":false,\"path\":\"Edit > Paste\",\"error\":\"Menu item 'Edit > Paste' is disabled\"}"))
+    assert !ok2 && found2 && !ref2 && path2 == "Edit > Paste" && err2.contains("disabled")
+
+    let (ok3, _found3, ref3, _path3, _err3) = bgcua.executor.parse_ax_menu_result(.Some("{\"ok\":false,\"found\":false,\"refused\":true,\"error\":\"refused\"}"))
+    assert !ok3 && ref3
+
+    let (ok4, found4, ref4, _path4, err4) = bgcua.executor.parse_ax_menu_result(.None)
+    assert !ok4 && !found4 && !ref4 && !err4.is_empty()
+}
+
 test "browser url check, browser detection, and dock placement" {
     let ok_https = try { bgcua.browser.check_url("https://example.com")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
     let ok_http = try { bgcua.browser.check_url("http://127.0.0.1:8080/")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
@@ -200,6 +254,8 @@ test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" 
         assert list_str.contains("bgcua_tabs")
         assert list_str.contains("bgcua_vcard_seal")
         assert list_str.contains("bgcua_vcard_fill")
+        assert list_str.contains("\"menu\"")
+        assert list_str.contains("\"path\"")
         assert !list_str.contains("BrowserMCP")
         let parsed = std.json.Value.parse(list_str)?
         let tools_len = match parsed.get_view("result") {

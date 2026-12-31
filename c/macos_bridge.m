@@ -61,6 +61,7 @@ typedef struct {
 
 static _Atomic int32_t g_last_fg_guard_interventions = 0;
 
+static int32_t bg_front_pid_fast(ProcessSerialNumber *outPsn);
 static BgFocusSnap bg_focus_snapshot(void);
 static void bg_focus_restore(BgFocusSnap snap, pid_t browserPid, NSString *browserName, NSString *prevAsWinId);
 static void bg_focus_restore_fast(const BgFocusSnap *snap, AXUIElementRef prevAx, int sameApp);
@@ -1226,7 +1227,7 @@ static void bg_ax_guard_begin_target(BgAxGuardScope *s, int32_t target_pid, uint
         if (s->isBrowser && s->prev.wid == 0 && differentApp) {
             bg_inspect_window_order(target_pid, 0, 0, &s->prevTopBrowserWid, NULL);
         }
-        NSSet<NSNumber *> *beforeWids = s->isBrowser ? bg_wids_for_pid((pid_t)target_pid) : nil;
+        NSSet<NSNumber *> *beforeWids = bg_wids_for_pid((pid_t)target_pid);
         bg_focus_guard_start(&s->guard, s->prev, target_pid, bundleId, beforeWids, target_wid);
         s->guarding = 1;
     }
@@ -1322,6 +1323,13 @@ static void bg_ax_guard_end_adaptive(BgAxGuardScope *s, useconds_t min_settle_us
         if (needRestore) {
             bg_focus_restore_fast(&s->prev, prevAx, sameApp);
             atomic_fetch_add_explicit(&s->guard.interventions, 1, memory_order_relaxed);
+            if (!sameApp) {
+                for (int retry = 0; retry < 10; retry++) {
+                    if (bg_front_pid_fast(NULL) != s->targetPid) break;
+                    usleep(5000);
+                    bg_focus_restore_fast(&s->prev, prevAx, 0);
+                }
+            }
         }
         if (shouldDemote) {
             uint32_t restorePrev = (sameApp && s->prev.wid > 0) ? s->prev.wid : 0;
@@ -4297,6 +4305,433 @@ uint64_t bgcua_sys_tab_act(
     }
 }
 
+static NSString *bg_ax_menu_normalize_title(NSString *s) {
+    if (!s) return @"";
+    NSString *trimmed = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *ellipsis = [trimmed stringByReplacingOccurrencesOfString:@"..." withString:@"\u2026"];
+    return [ellipsis lowercaseString];
+}
+
+static int32_t bg_ax_menu_mods_from_cg_flags(uint64_t flags_mask) {
+    int32_t m = 0;
+    if (flags_mask & kCGEventFlagMaskShift) m |= (1 << 0);          // kMenuShiftModifier
+    if (flags_mask & kCGEventFlagMaskAlternate) m |= (1 << 1);      // kMenuOptionModifier
+    if (flags_mask & kCGEventFlagMaskControl) m |= (1 << 2);        // kMenuControlModifier
+    if ((flags_mask & kCGEventFlagMaskCommand) == 0) m |= (1 << 3); // kMenuNoCommandModifier
+    return m;
+}
+
+static int32_t bg_ax_menu_copy_int(AXUIElementRef el, CFStringRef attr, BOOL *outHasVal) {
+    if (outHasVal) *outHasVal = NO;
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) {
+        return 0;
+    }
+    int32_t out = 0;
+    if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+        if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt32Type, &out) && outHasVal) {
+            *outHasVal = YES;
+        }
+    }
+    CFRelease(val);
+    return out;
+}
+
+static NSArray *bg_ax_menu_submenu_items(AXUIElementRef item) {
+    NSArray *children = ax_copy_children(item);
+    for (id obj in children) {
+        if (CFGetTypeID((__bridge CFTypeRef)obj) != AXUIElementGetTypeID()) continue;
+        AXUIElementRef c = (__bridge AXUIElementRef)obj;
+        NSString *role = ax_copy_string(c, kAXRoleAttribute);
+        if ([role isEqualToString:@"AXMenu"]) {
+            return ax_copy_children(c);
+        }
+    }
+    return @[];
+}
+
+static AXUIElementRef bg_ax_menu_match_child(NSArray *items, NSString *segment, NSString **outTitle) {
+    NSString *want = bg_ax_menu_normalize_title(segment);
+    if (want.length == 0) return NULL;
+    AXUIElementRef prefixHit = NULL;
+    NSString *prefixTitle = nil;
+    for (id obj in items) {
+        if (CFGetTypeID((__bridge CFTypeRef)obj) != AXUIElementGetTypeID()) continue;
+        AXUIElementRef el = (__bridge AXUIElementRef)obj;
+        NSString *title = ax_copy_string(el, kAXTitleAttribute);
+        if (title.length == 0) continue;
+        NSString *norm = bg_ax_menu_normalize_title(title);
+        if ([norm isEqualToString:want]) {
+            if (prefixHit) CFRelease(prefixHit);
+            CFRetain(el);
+            if (outTitle) *outTitle = title;
+            return el;
+        }
+        if (!prefixHit && [norm hasPrefix:want]) {
+            CFRetain(el);
+            prefixHit = el;
+            prefixTitle = title;
+        }
+    }
+    if (prefixHit && outTitle) *outTitle = prefixTitle;
+    return prefixHit;
+}
+
+static void bg_ax_menu_swap_main_begin(
+    int32_t pid,
+    uint32_t wid,
+    NSString *title,
+    BOOL guarding,
+    AXUIElementRef *outTargetWin,
+    AXUIElementRef *outPrevMainWin,
+    BOOL *outSwappedMain
+) {
+    if (outTargetWin) *outTargetWin = NULL;
+    if (outPrevMainWin) *outPrevMainWin = NULL;
+    if (outSwappedMain) *outSwappedMain = NO;
+    if (!guarding || wid == 0) return;
+    AXUIElementRef targetWin = ax_find_window(wid, pid, title ?: @"");
+    if (!targetWin) return;
+    if (outTargetWin) *outTargetWin = targetWin;
+    NSNumber *isMain = ax_copy_bool(targetWin, kAXMainAttribute);
+    if (!isMain || ![isMain boolValue]) {
+        AXUIElementRef appEl = AXUIElementCreateApplication(pid);
+        if (appEl) {
+            if (outPrevMainWin) *outPrevMainWin = ax_copy_element(appEl, kAXMainWindowAttribute);
+            CFRelease(appEl);
+        }
+        if (AXUIElementSetAttributeValue(targetWin, kAXMainAttribute, kCFBooleanTrue) == kAXErrorSuccess) {
+            if (outSwappedMain) *outSwappedMain = YES;
+            usleep(15000);
+        }
+    }
+}
+
+static void bg_ax_menu_swap_main_end(
+    AXUIElementRef targetWin,
+    AXUIElementRef prevMainWin,
+    BOOL swappedMain
+) {
+    if (swappedMain && prevMainWin) {
+        (void)AXUIElementSetAttributeValue(prevMainWin, kAXMainAttribute, kCFBooleanTrue);
+    }
+    if (prevMainWin) CFRelease(prevMainWin);
+    if (targetWin) CFRelease(targetWin);
+}
+
+typedef struct {
+    AXUIElementRef enabledEl;
+    AXUIElementRef disabledEl;
+    __strong NSString *enabledPath;
+    __strong NSString *disabledPath;
+    int visited;
+} BgAxMenuShortcutSearch;
+
+static void bg_ax_menu_walk_shortcut(
+    AXUIElementRef el,
+    NSString *prefix,
+    int depth,
+    NSString *wantCharLow,
+    int32_t wantKeycode,
+    int32_t wantMods,
+    BgAxMenuShortcutSearch *st
+) {
+    if (!st || st->enabledEl != NULL || depth > 5 || st->visited >= 1500) return;
+    NSArray *children = ax_copy_children(el);
+    for (id obj in children) {
+        if (st->enabledEl != NULL || st->visited >= 1500) return;
+        if (CFGetTypeID((__bridge CFTypeRef)obj) != AXUIElementGetTypeID()) continue;
+        AXUIElementRef c = (__bridge AXUIElementRef)obj;
+        st->visited++;
+        NSString *role = ax_copy_string(c, kAXRoleAttribute) ?: @"";
+        if ([role isEqualToString:@"AXMenu"]) {
+            bg_ax_menu_walk_shortcut(c, prefix, depth + 1, wantCharLow, wantKeycode, wantMods, st);
+            continue;
+        }
+        if (![role isEqualToString:@"AXMenuBarItem"] && ![role isEqualToString:@"AXMenuItem"]) {
+            continue;
+        }
+        NSString *title = ax_copy_string(c, kAXTitleAttribute) ?: @"";
+        if (depth == 0 && ([title isEqualToString:@"Apple"] || title.length == 0)) {
+            continue;
+        }
+        NSString *path = title.length > 0
+            ? (prefix.length > 0 ? [NSString stringWithFormat:@"%@ > %@", prefix, title] : title)
+            : prefix;
+
+        if ([role isEqualToString:@"AXMenuItem"]) {
+            NSString *cmdChar = ax_copy_string(c, kAXMenuItemCmdCharAttribute);
+            NSString *trimmedChar = cmdChar
+                ? [[cmdChar stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString]
+                : @"";
+            BOOL hasVk = NO;
+            int32_t cmdVk = bg_ax_menu_copy_int(c, kAXMenuItemCmdVirtualKeyAttribute, &hasVk);
+            BOOL keyMatches = NO;
+            if (trimmedChar.length > 0 && wantCharLow.length > 0) {
+                keyMatches = [trimmedChar isEqualToString:wantCharLow];
+            } else if (trimmedChar.length == 0 && hasVk && wantKeycode >= 0) {
+                keyMatches = (cmdVk == wantKeycode);
+            }
+            if (keyMatches) {
+                BOOL hasMods = NO;
+                int32_t itemMods = bg_ax_menu_copy_int(c, kAXMenuItemCmdModifiersAttribute, &hasMods);
+                if (!hasMods) itemMods = 0;
+                if (itemMods == wantMods) {
+                    NSNumber *enNum = ax_copy_bool(c, kAXEnabledAttribute);
+                    BOOL isEnabled = enNum ? [enNum boolValue] : YES;
+                    if (isEnabled) {
+                        CFRetain(c);
+                        st->enabledEl = c;
+                        st->enabledPath = path;
+                        return;
+                    }
+                    if (!st->disabledEl) {
+                        CFRetain(c);
+                        st->disabledEl = c;
+                        st->disabledPath = path;
+                    }
+                }
+            }
+        }
+        bg_ax_menu_walk_shortcut(c, path, depth + 1, wantCharLow, wantKeycode, wantMods, st);
+    }
+}
+
+uint64_t bgcua_sys_ax_menu_press(
+    int32_t pid,
+    uint32_t wid,
+    const uint8_t *title_ptr,
+    size_t title_len,
+    const uint8_t *path_ptr,
+    size_t path_len
+) {
+    @autoreleasepool {
+        NSString *pathJson = nsstr_from_slice(path_ptr, path_len);
+        NSData *data = [pathJson dataUsingEncoding:NSUTF8StringEncoding];
+        id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if (![parsed isKindOfClass:[NSArray class]] || [(NSArray *)parsed count] == 0) {
+            return buf_store_json(@{ @"ok": @NO, @"found": @NO, @"error": @"Menu path must be a non-empty array of item titles" });
+        }
+        NSMutableArray<NSString *> *segments = [NSMutableArray array];
+        for (id item in (NSArray *)parsed) {
+            if (![item isKindOfClass:[NSString class]]) continue;
+            NSString *s = [(NSString *)item stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (s.length > 0) [segments addObject:s];
+        }
+        if (segments.count == 0) {
+            return buf_store_json(@{ @"ok": @NO, @"found": @NO, @"error": @"Menu path must contain at least one non-empty title" });
+        }
+
+        BgFocusSnap front = bg_focus_snapshot();
+        if (wid > 0 && front.valid && front.pid == pid && front.wid != wid) {
+            return buf_store_json(@{
+                @"ok": @NO, @"found": @NO, @"refused": @YES,
+                @"error": @"Refused menu press on background window while user is actively working in another window of the same app",
+            });
+        }
+
+        BgAxGuardScope scope;
+        bg_ax_guard_begin_target(&scope, pid, wid);
+        BOOL guarding = scope.guarding && (front.valid && front.pid != pid);
+        NSString *title = nsstr_from_slice(title_ptr, title_len);
+        AXUIElementRef targetWin = NULL;
+        AXUIElementRef prevMainWin = NULL;
+        BOOL swappedMain = NO;
+        bg_ax_menu_swap_main_begin(pid, wid, title, guarding, &targetWin, &prevMainWin, &swappedMain);
+
+        AXUIElementRef appEl = AXUIElementCreateApplication(pid);
+        if (!appEl) {
+            bg_ax_menu_swap_main_end(targetWin, prevMainWin, swappedMain);
+            bg_ax_guard_end(&scope, 12000);
+            return buf_store_json(@{ @"ok": @NO, @"found": @NO, @"error": @"Failed to create AX application element" });
+        }
+        AXUIElementSetMessagingTimeout(appEl, 2.0f);
+
+        CFTypeRef mbRef = NULL;
+        AXError mbErr = AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute, &mbRef);
+        CFRelease(appEl);
+        if (mbErr != kAXErrorSuccess || !mbRef || CFGetTypeID(mbRef) != AXUIElementGetTypeID()) {
+            if (mbRef) CFRelease(mbRef);
+            bg_ax_menu_swap_main_end(targetWin, prevMainWin, swappedMain);
+            bg_ax_guard_end(&scope, 12000);
+            return buf_store_json(@{
+                @"ok": @NO, @"found": @NO, @"code": @((int)mbErr),
+                @"error": [NSString stringWithFormat:@"Application has no accessible AX menu bar (code %d)", (int)mbErr],
+            });
+        }
+
+        AXUIElementRef menuBar = (AXUIElementRef)mbRef;
+        NSArray *candidates = ax_copy_children(menuBar);
+        CFRelease(menuBar);
+        NSMutableArray<NSString *> *matched = [NSMutableArray array];
+        AXUIElementRef target = NULL;
+
+        for (NSUInteger i = 0; i < segments.count; i++) {
+            NSString *seg = segments[i];
+            NSString *hitTitle = nil;
+            AXUIElementRef hit = bg_ax_menu_match_child(candidates, seg, &hitTitle);
+            if (!hit) {
+                NSString *joined = [matched componentsJoinedByString:@" > "];
+                NSString *err = joined.length > 0
+                    ? [NSString stringWithFormat:@"Menu item '%@' not found under '%@'", seg, joined]
+                    : [NSString stringWithFormat:@"Top-level menu '%@' not found", seg];
+                bg_ax_menu_swap_main_end(targetWin, prevMainWin, swappedMain);
+                bg_ax_guard_end(&scope, 12000);
+                return buf_store_json(@{ @"ok": @NO, @"found": @NO, @"error": err, @"matched": matched });
+            }
+            [matched addObject:(hitTitle ?: seg)];
+            if (i + 1 == segments.count) {
+                target = hit;
+            } else {
+                candidates = bg_ax_menu_submenu_items(hit);
+                CFRelease(hit);
+                if (candidates.count == 0) {
+                    NSString *joined = [matched componentsJoinedByString:@" > "];
+                    bg_ax_menu_swap_main_end(targetWin, prevMainWin, swappedMain);
+                    bg_ax_guard_end(&scope, 12000);
+                    return buf_store_json(@{
+                        @"ok": @NO, @"found": @NO, @"matched": matched,
+                        @"error": [NSString stringWithFormat:@"Menu '%@' has no submenu items", joined],
+                    });
+                }
+            }
+        }
+
+        NSString *joinedPath = [matched componentsJoinedByString:@" > "];
+        if (!target) {
+            bg_ax_menu_swap_main_end(targetWin, prevMainWin, swappedMain);
+            bg_ax_guard_end(&scope, 12000);
+            return buf_store_json(@{ @"ok": @NO, @"found": @NO, @"matched": matched, @"error": @"Menu target not found" });
+        }
+
+        NSNumber *enabled = ax_copy_bool(target, kAXEnabledAttribute);
+        if (enabled && ![enabled boolValue]) {
+            CFRelease(target);
+            bg_ax_menu_swap_main_end(targetWin, prevMainWin, swappedMain);
+            bg_ax_guard_end(&scope, 12000);
+            return buf_store_json(@{
+                @"ok": @NO, @"found": @YES, @"enabled": @NO, @"path": joinedPath, @"matched": matched,
+                @"error": [NSString stringWithFormat:@"Menu item '%@' is disabled", joinedPath],
+            });
+        }
+
+        AXError err = AXUIElementPerformAction(target, kAXPressAction);
+        CFRelease(target);
+        bg_ax_menu_swap_main_end(targetWin, prevMainWin, swappedMain);
+        bg_ax_guard_end_adaptive(&scope, 250000, 750000, 200000);
+
+        if (err != kAXErrorSuccess) {
+            return buf_store_json(@{
+                @"ok": @NO, @"found": @YES, @"enabled": @YES, @"code": @((int)err),
+                @"path": joinedPath, @"matched": matched,
+                @"error": [NSString stringWithFormat:@"AXPress failed for menu item '%@' (code %d)", joinedPath, (int)err],
+            });
+        }
+        return buf_store_json(@{
+            @"ok": @YES, @"found": @YES, @"enabled": @YES,
+            @"actionUsed": @"AXPress", @"path": joinedPath, @"matched": matched,
+        });
+    }
+}
+
+uint64_t bgcua_sys_ax_menu_shortcut(
+    int32_t pid,
+    uint32_t wid,
+    const uint8_t *title_ptr,
+    size_t title_len,
+    const uint8_t *key_ptr,
+    size_t key_len,
+    int32_t keycode,
+    uint64_t flags_mask
+) {
+    @autoreleasepool {
+        NSString *keyRaw = nsstr_from_slice(key_ptr, key_len);
+        NSString *wantCharLow = [[keyRaw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+        if (wantCharLow.length != 1) {
+            wantCharLow = @"";
+        }
+        if (wantCharLow.length == 0 && keycode < 0) {
+            return buf_store_json(@{ @"ok": @NO, @"found": @NO, @"error": @"No key char or virtual keycode provided" });
+        }
+
+        BgFocusSnap front = bg_focus_snapshot();
+        if (wid > 0 && front.valid && front.pid == pid && front.wid != wid) {
+            return buf_store_json(@{
+                @"ok": @NO, @"found": @NO, @"refused": @YES,
+                @"error": @"Refused menu shortcut on background window while user is actively working in another window of the same app",
+            });
+        }
+
+        BgAxGuardScope scope;
+        bg_ax_guard_begin_target(&scope, pid, wid);
+        BOOL guarding = scope.guarding && (front.valid && front.pid != pid);
+        NSString *title = nsstr_from_slice(title_ptr, title_len);
+        AXUIElementRef targetWin = NULL;
+        AXUIElementRef prevMainWin = NULL;
+        BOOL swappedMain = NO;
+        bg_ax_menu_swap_main_begin(pid, wid, title, guarding, &targetWin, &prevMainWin, &swappedMain);
+
+        AXUIElementRef appEl = AXUIElementCreateApplication(pid);
+        if (!appEl) {
+            bg_ax_menu_swap_main_end(targetWin, prevMainWin, swappedMain);
+            bg_ax_guard_end(&scope, 12000);
+            return buf_store_json(@{ @"ok": @NO, @"found": @NO, @"error": @"Failed to create AX application element" });
+        }
+        AXUIElementSetMessagingTimeout(appEl, 2.0f);
+
+        CFTypeRef mbRef = NULL;
+        AXError mbErr = AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute, &mbRef);
+        CFRelease(appEl);
+        if (mbErr != kAXErrorSuccess || !mbRef || CFGetTypeID(mbRef) != AXUIElementGetTypeID()) {
+            if (mbRef) CFRelease(mbRef);
+            bg_ax_menu_swap_main_end(targetWin, prevMainWin, swappedMain);
+            bg_ax_guard_end(&scope, 12000);
+            return buf_store_json(@{
+                @"ok": @NO, @"found": @NO, @"code": @((int)mbErr),
+                @"error": [NSString stringWithFormat:@"Application has no accessible AX menu bar (code %d)", (int)mbErr],
+            });
+        }
+
+        int32_t wantMods = bg_ax_menu_mods_from_cg_flags(flags_mask);
+        BgAxMenuShortcutSearch st = { NULL, NULL, nil, nil, 0 };
+        bg_ax_menu_walk_shortcut((AXUIElementRef)mbRef, @"", 0, wantCharLow, keycode, wantMods, &st);
+        CFRelease(mbRef);
+
+        if (!st.enabledEl) {
+            if (st.disabledEl) {
+                NSString *path = st.disabledPath ?: @"";
+                CFRelease(st.disabledEl);
+                bg_ax_menu_swap_main_end(targetWin, prevMainWin, swappedMain);
+                bg_ax_guard_end(&scope, 12000);
+                return buf_store_json(@{
+                    @"ok": @NO, @"found": @YES, @"enabled": @NO, @"path": path,
+                    @"error": [NSString stringWithFormat:@"Menu item '%@' is disabled", path],
+                });
+            }
+            bg_ax_menu_swap_main_end(targetWin, prevMainWin, swappedMain);
+            bg_ax_guard_end(&scope, 12000);
+            return buf_store_json(@{ @"ok": @NO, @"found": @NO, @"error": @"No matching menu bar shortcut found" });
+        }
+
+        if (st.disabledEl) CFRelease(st.disabledEl);
+        NSString *path = st.enabledPath ?: @"";
+        AXError err = AXUIElementPerformAction(st.enabledEl, kAXPressAction);
+        CFRelease(st.enabledEl);
+        bg_ax_menu_swap_main_end(targetWin, prevMainWin, swappedMain);
+        bg_ax_guard_end_adaptive(&scope, 250000, 750000, 200000);
+
+        if (err != kAXErrorSuccess) {
+            return buf_store_json(@{
+                @"ok": @NO, @"found": @YES, @"enabled": @YES, @"code": @((int)err), @"path": path,
+                @"error": [NSString stringWithFormat:@"AXPress failed for menu item '%@' (code %d)", path, (int)err],
+            });
+        }
+        return buf_store_json(@{
+            @"ok": @YES, @"found": @YES, @"enabled": @YES, @"actionUsed": @"AXPress", @"path": path,
+        });
+    }
+}
+
 // Background-safe key delivery to a specific window ID (even occluded behind other windows of the same PID!).
 // Returns: 1 = delivered, -2 = refused because user is actively working in another window of the same PID, 0 = error.
 int32_t bgcua_sys_press_key_bg(
@@ -4346,11 +4781,15 @@ int32_t bgcua_sys_press_key_bg(
                 (void)AXUIElementSetAttributeValue(prevMainWin, kAXMainAttribute, kCFBooleanTrue);
             }
         }
+        BOOL isCommandChord = (flags_mask & kCGEventFlagMaskCommand) != 0;
         BOOL isActivationKey = (keycode == 36 || keycode == 76 || keycode == 49);
-        if (scope.isBrowser && isActivationKey) {
-            bg_ax_guard_end_adaptive(&scope, 250000, 600000, 150000);
+        if (isCommandChord) {
+            // Keep the focus guard alive across asynchronous sheet/panel creation (e.g., Finder Cmd+Shift+G).
+            bg_ax_guard_end_adaptive(&scope, 250000, 750000, 200000);
+        } else if (isActivationKey) {
+            bg_ax_guard_end_adaptive(&scope, scope.isBrowser ? 250000 : 120000, scope.isBrowser ? 600000 : 450000, 150000);
         } else {
-            bg_ax_guard_end(&scope, scope.isBrowser ? 30000 : 8000);
+            bg_ax_guard_end(&scope, scope.isBrowser ? 30000 : 12000);
         }
         if (prevMainWin) CFRelease(prevMainWin);
         if (targetWin) CFRelease(targetWin);
