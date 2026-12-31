@@ -743,3 +743,36 @@ test "tab_act press/select/click_at JS dispatches pointer sequence and safely ha
         assert click_js.contains("tag: target.tagName")
     }
 }
+
+test "tab_act findTarget pierces shadow DOM, prefers innermost clickable match, and guards toggle re-open" {
+    provide { bgcua.macos.MacSys } {
+        let js = bgcua.macos.tab_act_js("press", "")
+        assert js.contains("const queryAllDeep = (sel) =>")
+        assert js.contains("if (el.shadowRoot) walk(el.shadowRoot);")
+        assert js.contains("const isClickableHost = (el) =>")
+        assert js.contains("getComputedStyle(el).cursor === 'pointer'")
+        assert js.contains("const promoteClickable = (el) =>")
+        assert js.contains("rawMatches.filter((el) => !rawMatches.some((other) => other !== el && el.contains(other)))")
+        assert js.contains("const wasExpanded = !!(target.getAttribute && target.getAttribute('aria-expanded') === 'true');")
+        assert js.contains("const flippedClosed = wasExpanded && target.getAttribute && target.getAttribute('aria-expanded') === 'false';")
+        assert js.contains("if (!flippedClosed)")
+        assert !js.contains("// ")
+    }
+}
+
+test "append_missing_portal_text appends hidden-tab portal text without duplicating visible AX text" {
+    let base = "Row A\nRow B"
+    let visible_json = "{\"ok\":true,\"hidden\":false,\"portals\":[\"Hidden Menu\"]}"
+    let (v_out, v_trunc) = bgcua.executor.append_missing_portal_text(base, visible_json, 2000i32)
+    assert v_out == "Row A\nRow B"
+    assert !v_trunc
+
+    let hidden_json = "{\"ok\":true,\"hidden\":true,\"portals\":[\"Row A\",\"Option 1\\nOption 2\"]}"
+    let (h_out, h_trunc) = bgcua.executor.append_missing_portal_text(base, hidden_json, 2000i32)
+    assert h_out == "Row A\nRow B\nOption 1\nOption 2"
+    assert !h_trunc
+
+    let (t_out, t_trunc) = bgcua.executor.append_missing_portal_text(base, hidden_json, 18i32)
+    assert t_trunc
+    assert t_out.len() == 18u64
+}

@@ -4091,12 +4091,15 @@ uint64_t bgcua_sys_browser_close(
             asWinId = bg_resolve_as_win_id_for_cg_wid(spec, pid, wid, title) ?: @"";
         }
 
-        // Snapshot and guard foreground focus BEFORE closing — macOS/Chrome promotes its next window when a window closes!
+        // Snapshot and guard foreground focus BEFORE closing — macOS/Chrome promotes its next window when a window closes
+        // or raises the target window to show an in-page confirmation / beforeunload dialog.
         BgFocusSnap prev = bg_focus_snapshot();
         BgFocusGuard guard;
         int guarding = (prev.valid && pid > 0 && prev.wid != wid);
         if (guarding) {
-            bg_focus_guard_start(&guard, prev, pid, bundleId, nil, 0);
+            NSSet<NSNumber *> *beforeWids = (tabId.length == 0) ? bg_wids_for_pid(pid) : nil;
+            uint32_t avoidTarget = (tabId.length == 0 && wid > 0) ? wid : 0;
+            bg_focus_guard_start(&guard, prev, pid, bundleId, beforeWids, avoidTarget);
         }
 
         NSString *closedMethod = nil;
@@ -4127,13 +4130,47 @@ uint64_t bgcua_sys_browser_close(
             }
         }
 
+        BOOL stillOpen = NO;
         if (guarding) {
-            // Wait briefly for asynchronous post-close window promotion so the guard catches and suppresses it
-            if (closedMethod) usleep(120000);
+            // Wait for asynchronous post-close window promotion or beforeunload/confirm raise so the guard catches it.
+            if (closedMethod) {
+                if (tabId.length == 0 && wid > 0) {
+                    int waitedMs = 0;
+                    while (waitedMs < 240) {
+                        usleep(20000);
+                        waitedMs += 20;
+                        NSSet<NSNumber *> *nowWids = bg_wids_for_pid(pid);
+                        BOOL present = [nowWids containsObject:@(wid)];
+                        if (!present && waitedMs >= 120) break;
+                        stillOpen = present;
+                    }
+                } else {
+                    usleep(120000);
+                }
+                // Synchronous backstop before stopping guard: if target window or browser rose above prev, snap back.
+                int32_t curPid = bg_front_pid_fast(NULL);
+                uint32_t topB = 0;
+                int avoidAbove = 0;
+                bg_inspect_window_order(pid, prev.wid, (tabId.length == 0 ? wid : 0), &topB, &avoidAbove);
+                BOOL crossAppLeak = (prev.pid != pid && (curPid == pid || avoidAbove));
+                BOOL samePidLeak = (prev.pid == pid && wid > 0 && tabId.length == 0 && (avoidAbove || topB == wid));
+                if (crossAppLeak || samePidLeak) {
+                    AXUIElementRef prevAx = (prev.wid > 0) ? ax_find_window(prev.wid, prev.pid, @"") : NULL;
+                    if (prevAx) AXUIElementSetMessagingTimeout(prevAx, 0.05f);
+                    bg_focus_restore_fast(&prev, prevAx, (prev.pid == pid) ? 1 : 0);
+                    if (prevAx) CFRelease(prevAx);
+                }
+            }
             bg_focus_guard_stop(&guard);
+        } else if (closedMethod && tabId.length == 0 && wid > 0 && pid > 0) {
+            usleep(60000);
+            stillOpen = [bg_wids_for_pid(pid) containsObject:@(wid)];
         }
 
         if (closedMethod) {
+            if (stillOpen) {
+                return buf_store_json(@{ @"ok": @YES, @"method": closedMethod, @"stillOpen": @YES });
+            }
             return buf_store_json(@{ @"ok": @YES, @"method": closedMethod });
         }
         return buf_store_json(@{ @"ok": @NO, @"error": closeErr ?: @"Failed to close target window" });
@@ -4180,6 +4217,64 @@ uint64_t bgcua_sys_tab_read_text(
             }
         }
         return buf_store_json(@{ @"ok": @YES, @"text": valStr, @"truncated": @NO });
+    }
+}
+
+// Read text from mounted floating portals/popovers/dialogs when tab is occluded/hidden (Blink skips AX sync on hidden tabs).
+uint64_t bgcua_sys_tab_read_portals(
+    uint32_t wid, int32_t pid,
+    const uint8_t *bundle_ptr, size_t bundle_len,
+    const uint8_t *title_ptr, size_t title_len,
+    const uint8_t *as_win_ptr, size_t as_win_len,
+    const uint8_t *tab_id_ptr, size_t tab_id_len
+) {
+    @autoreleasepool {
+        NSString *bundleId = nsstr_from_slice(bundle_ptr, bundle_len);
+        NSString *title = nsstr_from_slice(title_ptr, title_len);
+        NSString *asWinId = nsstr_from_slice(as_win_ptr, as_win_len);
+        NSString *tabId = nsstr_from_slice(tab_id_ptr, tab_id_len);
+        const BgBrowserSpec *spec = bg_spec_for_bundle(bundleId);
+        if (!spec) return buf_store_json(@{ @"ok": @NO, @"error": @"Not a scriptable browser" });
+        if (asWinId.length == 0 && wid > 0 && pid > 0) {
+            asWinId = bg_resolve_as_win_id_for_cg_wid(spec, pid, wid, title) ?: @"";
+        }
+        NSString *js =
+            @"(() => {"
+            @"  if (!document.hidden) return JSON.stringify({ok: true, hidden: false, portals: []});"
+            @"  const sels = '[data-floating-ui-portal], [data-radix-popper-content-wrapper], [role=\"menu\"], [role=\"listbox\"], [role=\"dialog\"], [role=\"alertdialog\"]';"
+            @"  const out = [];"
+            @"  const seen = new Set();"
+            @"  const walk = (root) => {"
+            @"    if (!root || !root.querySelectorAll) return;"
+            @"    for (const el of root.querySelectorAll(sels)) {"
+            @"      if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') continue;"
+            @"      const cs = getComputedStyle(el);"
+            @"      if (cs.display === 'none' || cs.visibility === 'hidden') continue;"
+            @"      const t = (el.innerText || '').trim();"
+            @"      if (!t || seen.has(t)) continue;"
+            @"      seen.add(t);"
+            @"      out.push(t);"
+            @"    }"
+            @"    for (const el of root.querySelectorAll('*')) {"
+            @"      if (el.shadowRoot) walk(el.shadowRoot);"
+            @"    }"
+            @"  };"
+            @"  walk(document);"
+            @"  return JSON.stringify({ok: true, hidden: true, portals: out});"
+            @"})()";
+        NSDictionary *res = bg_exec_tab_js(spec, pid, asWinId, tabId, js);
+        if (![res[@"ok"] boolValue]) {
+            return buf_store_json(res);
+        }
+        NSString *valStr = res[@"value"] ?: @"";
+        NSData *d = [valStr dataUsingEncoding:NSUTF8StringEncoding];
+        if (d) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+            if ([parsed isKindOfClass:[NSDictionary class]]) {
+                return buf_store_json(parsed);
+            }
+        }
+        return buf_store_json(@{ @"ok": @NO, @"error": @"Invalid JSON from portal read" });
     }
 }
 
@@ -4290,6 +4385,7 @@ static NSString *bg_build_tab_act_js(
             @"      cx = r ? (r.left + r.width / 2) || 0 : 0;"
             @"      cy = r ? (r.top + r.height / 2) || 0 : 0;"
             @"    }"
+            @"    const wasExpanded = !!(target.getAttribute && target.getAttribute('aria-expanded') === 'true');"
             @"    const base = {bubbles: true, cancelable: true, composed: true, view: window, button: 0, buttons: 1, clientX: cx, clientY: cy};"
             @"    const ptrDown = Object.assign({}, base, {pointerId: 1, pointerType: 'mouse', isPrimary: true});"
             @"    const ptrUp = Object.assign({}, ptrDown, {buttons: 0});"
@@ -4299,26 +4395,66 @@ static NSString *bg_build_tab_act_js(
             @"    target.focus?.();"
             @"    if (typeof PointerEvent === 'function') target.dispatchEvent(new PointerEvent('pointerup', ptrUp));"
             @"    target.dispatchEvent(new MouseEvent('mouseup', mouseUp));"
-            @"    if (typeof target.click === 'function') {"
-            @"      target.click();"
-            @"    } else {"
-            @"      target.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, composed: true, view: window, button: 0, clientX: cx, clientY: cy}));"
+            @"    const flippedClosed = wasExpanded && target.getAttribute && target.getAttribute('aria-expanded') === 'false';"
+            @"    if (!flippedClosed) {"
+            @"      if (typeof target.click === 'function') {"
+            @"        target.click();"
+            @"      } else {"
+            @"        target.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, composed: true, view: window, button: 0, clientX: cx, clientY: cy}));"
+            @"      }"
             @"    }"
             @"  };"
             @"  const labelOf = (el) => ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.innerText || el.textContent || '') + ' ' + (el.value || '')).trim();"
+            @"  const interactiveSel = 'button, a, [role=\"button\"], [role=\"menuitem\"], [role=\"option\"], [role=\"tab\"], [role=\"combobox\"], [role=\"listbox\"], [tabindex], input, select, textarea, label';"
+            @"  const queryAllDeep = (sel) => {"
+            @"    const out = [];"
+            @"    const walk = (root) => {"
+            @"      if (!root || !root.querySelectorAll) return;"
+            @"      for (const el of root.querySelectorAll(sel)) out.push(el);"
+            @"      for (const el of root.querySelectorAll('*')) { if (el.shadowRoot) walk(el.shadowRoot); }"
+            @"    };"
+            @"    walk(document);"
+            @"    return out;"
+            @"  };"
+            @"  const isClickableHost = (el) => {"
+            @"    if (!el || !el.matches) return false;"
+            @"    if (el.matches(interactiveSel)) return true;"
+            @"    const r = (el.getAttribute && el.getAttribute('role')) || '';"
+            @"    if (r) return true;"
+            @"    try { return getComputedStyle(el).cursor === 'pointer'; } catch (_) { return false; }"
+            @"  };"
+            @"  const promoteClickable = (el) => {"
+            @"    if (!el || isClickableHost(el)) return el;"
+            @"    const wantLbl = labelOf(el).toLowerCase();"
+            @"    let cur = el.parentElement;"
+            @"    for (let depth = 0; depth < 4 && cur; depth++, cur = cur.parentElement) {"
+            @"      if (cur === document.body || cur === document.documentElement) break;"
+            @"      const curLbl = labelOf(cur).toLowerCase();"
+            @"      if (curLbl !== wantLbl) break;"
+            @"      if (isClickableHost(cur)) return cur;"
+            @"    }"
+            @"    return el;"
+            @"  };"
             @"  const findTarget = () => {"
             @"    const parts = wantText.includes('|') ? wantText.split('|').filter(Boolean) : [];"
-            @"    const all = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role],[tabindex],h1,h2,h3,div,span,p,li,td,th,label'));"
-            @"    let idx = 0;"
+            @"    const all = queryAllDeep('a,button,input,textarea,select,[role],[tabindex],h1,h2,h3,div,span,p,li,td,th,label');"
+            @"    const rawMatches = [];"
             @"    for (const el of all) {"
             @"      if (wantRole) { const er = roleOf(el); if (!er.includes(wantRole.replace(/^ax/, ''))) continue; }"
             @"      const lbl = labelOf(el).toLowerCase();"
             @"      if (wantExact && lbl !== wantExact && (el.getAttribute('aria-label')||'').toLowerCase() !== wantExact && (el.innerText||'').trim().toLowerCase() !== wantExact) continue;"
             @"      if (wantText) { const hit = lbl.includes(wantText) || (parts.length > 1 && parts.some(p => lbl.includes(p))); if (!hit) continue; }"
-            @"      if (idx === nth) return el;"
-            @"      idx++;"
+            @"      rawMatches.push(el);"
             @"    }"
-            @"    return null;"
+            @"    if (rawMatches.length === 0) return null;"
+            @"    const leafMatches = rawMatches.filter((el) => !rawMatches.some((other) => other !== el && el.contains(other)));"
+            @"    const pool = [];"
+            @"    const seen = new Set();"
+            @"    for (const el of leafMatches) {"
+            @"      const cand = wantRole ? el : promoteClickable(el);"
+            @"      if (!seen.has(cand)) { seen.add(cand); pool.push(cand); }"
+            @"    }"
+            @"    return pool[nth] || null;"
             @"  };"
             @"  if (op === 'scroll') { window.scrollBy(-dx, -dy); return JSON.stringify({ok: true, method: 'js_scroll', scrollY: Math.round(window.scrollY)}); }"
             @"  if (op === 'click_at') {"
