@@ -1026,8 +1026,7 @@ uint64_t bgcua_sys_ax_lookup(
         NSDictionary *item = nil;
         if (snapId.length > 0) {
             item = g_snapshot_cache[snapId][nodeId];
-        }
-        if (!item && g_snapshot_order.count > 0) {
+        } else if (g_snapshot_order.count > 0) {
             NSString *latest = g_snapshot_order.lastObject;
             item = g_snapshot_cache[latest][nodeId];
         }
@@ -1357,8 +1356,7 @@ uint64_t bgcua_sys_ax_press(uint64_t el_handle) {
         NSArray<NSString *> *preferred = @[
             (NSString *)kAXPressAction,
             (NSString *)kAXConfirmAction,
-            (NSString *)kAXPickAction,
-            (NSString *)kAXShowMenuAction
+            (NSString *)kAXPickAction
         ];
         for (NSString *act in preferred) {
             if ([actions containsObject:act]) {
@@ -2966,6 +2964,24 @@ static NSArray<NSDictionary *> *bg_cg_windows_for_pid(pid_t pid) {
     return out;
 }
 
+static NSString *bg_normalize_win_title(NSString *t) {
+    if (!t || t.length == 0) return @"";
+    NSString *s = [[t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+    for (NSString *suffix in @[
+        @" - google chrome",
+        @" - incognito",
+        @" (incognito)",
+        @" - high memory usage",
+        @" 🔊",
+        @" 🔇"
+    ]) {
+        if ([s hasSuffix:suffix]) {
+            s = [[s substringToIndex:(s.length - suffix.length)] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        }
+    }
+    return s;
+}
+
 static uint32_t bg_match_cg_wid(NSArray<NSDictionary *> *cgWins, double x, double y, double w, double h, NSString *winTitle) {
     NSMutableArray<NSDictionary *> *hits = [NSMutableArray array];
     for (NSDictionary *cw in cgWins) {
@@ -2976,20 +2992,40 @@ static uint32_t bg_match_cg_wid(NSArray<NSDictionary *> *cgWins, double x, doubl
         }
     }
     if (hits.count == 1) return [hits[0][@"wid"] unsignedIntValue];
-    if (hits.count > 1 && winTitle.length > 0) {
-        NSString *tl = [winTitle lowercaseString];
+    NSString *tl = bg_normalize_win_title(winTitle);
+    if (hits.count > 1 && tl.length > 0) {
+        // 1. Prefer exact normalized title match within bounds-matching windows (prevents Incognito/profile collisions at same bounds)
         for (NSDictionary *cw in hits) {
-            NSString *ct = [(NSString *)cw[@"title"] lowercaseString];
+            NSString *ct = bg_normalize_win_title(cw[@"title"]);
+            if (ct.length > 0 && [ct isEqualToString:tl]) {
+                return [cw[@"wid"] unsignedIntValue];
+            }
+        }
+        // 2. Fallback to substring match within bounds-matching windows
+        for (NSDictionary *cw in hits) {
+            NSString *ct = bg_normalize_win_title(cw[@"title"]);
             if (ct.length > 0 && ([ct containsString:tl] || [tl containsString:ct])) {
+                return [cw[@"wid"] unsignedIntValue];
+            }
+        }
+        // 3. Check exact normalized title across ALL windows before picking hits[0]
+        for (NSDictionary *cw in cgWins) {
+            NSString *ct = bg_normalize_win_title(cw[@"title"]);
+            if (ct.length > 0 && [ct isEqualToString:tl]) {
                 return [cw[@"wid"] unsignedIntValue];
             }
         }
     }
     if (hits.count > 0) return [hits[0][@"wid"] unsignedIntValue];
-    if (winTitle.length > 0) {
-        NSString *tl = [winTitle lowercaseString];
+    if (tl.length > 0) {
         for (NSDictionary *cw in cgWins) {
-            NSString *ct = [(NSString *)cw[@"title"] lowercaseString];
+            NSString *ct = bg_normalize_win_title(cw[@"title"]);
+            if (ct.length > 0 && [ct isEqualToString:tl]) {
+                return [cw[@"wid"] unsignedIntValue];
+            }
+        }
+        for (NSDictionary *cw in cgWins) {
+            NSString *ct = bg_normalize_win_title(cw[@"title"]);
             if (ct.length > 0 && ([ct containsString:tl] || [tl containsString:ct])) {
                 return [cw[@"wid"] unsignedIntValue];
             }
@@ -4183,6 +4219,131 @@ uint64_t bgcua_sys_tab_read_text(
     }
 }
 
+// Shared Shadow-DOM-piercing JS helpers used by tab_tree and tab_act.
+static NSString *bg_js_shadow_helpers(void) {
+    return
+        @"  const collectAll = (root, sel, out, seen) => {"
+        @"    if (!root || seen.has(root)) return out;"
+        @"    seen.add(root);"
+        @"    if (root.querySelectorAll) {"
+        @"      for (const el of root.querySelectorAll(sel)) out.push(el);"
+        @"      for (const el of root.querySelectorAll('*')) {"
+        @"        if (el.shadowRoot) collectAll(el.shadowRoot, sel, out, seen);"
+        @"      }"
+        @"    }"
+        @"    return out;"
+        @"  };"
+        @"  const deepElementFromPoint = (x, y) => {"
+        @"    let el = document.elementFromPoint(x, y);"
+        @"    let guard = 0;"
+        @"    while (el && el.shadowRoot && guard++ < 16) {"
+        @"      const inner = el.shadowRoot.elementFromPoint(x, y);"
+        @"      if (!inner || inner === el) break;"
+        @"      el = inner;"
+        @"    }"
+        @"    return el;"
+        @"  };"
+        @"  const deepActiveElement = () => {"
+        @"    let el = document.activeElement;"
+        @"    let guard = 0;"
+        @"    while (el && el.shadowRoot && el.shadowRoot.activeElement && guard++ < 16) {"
+        @"      const inner = el.shadowRoot.activeElement;"
+        @"      if (inner === el) break;"
+        @"      el = inner;"
+        @"    }"
+        @"    return el || document.body;"
+        @"  };"
+        @"  const isRendered = (el) => {"
+        @"    if (!el) return false;"
+        @"    if (typeof el.checkVisibility === 'function') return el.checkVisibility();"
+        @"    return el.getClientRects && el.getClientRects().length > 0;"
+        @"  };";
+}
+
+// Read a compact Shadow-DOM-piercing element tree from ANY tab (including non-active / Incognito tabs).
+uint64_t bgcua_sys_tab_tree(
+    uint32_t wid, int32_t pid,
+    const uint8_t *bundle_ptr, size_t bundle_len,
+    const uint8_t *title_ptr, size_t title_len,
+    const uint8_t *as_win_ptr, size_t as_win_len,
+    const uint8_t *tab_id_ptr, size_t tab_id_len,
+    int32_t interactive_only,
+    const uint8_t *filter_ptr, size_t filter_len,
+    int32_t max_nodes
+) {
+    @autoreleasepool {
+        NSString *bundleId = nsstr_from_slice(bundle_ptr, bundle_len);
+        NSString *title = nsstr_from_slice(title_ptr, title_len);
+        NSString *asWinId = nsstr_from_slice(as_win_ptr, as_win_len);
+        NSString *tabId = nsstr_from_slice(tab_id_ptr, tab_id_len);
+        NSString *filterStr = nsstr_from_slice(filter_ptr, filter_len);
+        const BgBrowserSpec *spec = bg_spec_for_bundle(bundleId);
+        if (!spec) return buf_store_json(@{ @"ok": @NO, @"error": @"Not a scriptable browser" });
+        if (asWinId.length == 0 && wid > 0 && pid > 0) {
+            asWinId = bg_resolve_as_win_id_for_cg_wid(spec, pid, wid, title) ?: @"";
+        }
+        if (max_nodes < 1) max_nodes = 400;
+        if (max_nodes > 2000) max_nodes = 2000;
+        NSString *snapId = [NSString stringWithFormat:@"tab-%u-%@", wid, tabId.length > 0 ? tabId : @"active"];
+        NSString *js = [NSString stringWithFormat:
+            @"(() => {"
+            @"%@"
+            @"  const interactiveOnly = %@, filterLow = %@.toLowerCase(), maxNodes = %d;"
+            @"  const parts = filterLow.includes('|') ? filterLow.split('|').filter(Boolean) : (filterLow ? [filterLow] : []);"
+            @"  const roleOf = (el) => {"
+            @"    const r = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();"
+            @"    if (r) return 'AX' + r.charAt(0).toUpperCase() + r.slice(1);"
+            @"    const tag = el.tagName.toLowerCase();"
+            @"    if (tag === 'button') return 'AXButton';"
+            @"    if (tag === 'a') return 'AXLink';"
+            @"    if (tag === 'textarea') return 'AXTextArea';"
+            @"    if (tag === 'input') { const t = (el.type || 'text').toLowerCase(); if (t === 'checkbox') return 'AXCheckBox'; if (t === 'radio') return 'AXRadioButton'; if (t === 'submit' || t === 'button') return 'AXButton'; return 'AXTextField'; }"
+            @"    if (tag === 'select') return 'AXPopUpButton';"
+            @"    if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4') return 'AXHeading';"
+            @"    return 'AXGroup';"
+            @"  };"
+            @"  const sel = interactiveOnly ? 'a[href],button,input,textarea,select,[role=button],[role=link],[role=tab],[role=menuitem],[role=checkbox],[role=radio],[tabindex]' : 'a[href],button,input,textarea,select,[role],h1,h2,h3,th,td,li,p,label';"
+            @"  const all = collectAll(document, sel, [], new Set());"
+            @"  const nodes = [];"
+            @"  let n = 0;"
+            @"  for (const el of all) {"
+            @"    if (nodes.length >= maxNodes) break;"
+            @"    if (!isRendered(el)) continue;"
+            @"    const role = roleOf(el);"
+            @"    const lbl = ((el.getAttribute && el.getAttribute('aria-label') || '') || (el.innerText || el.textContent || '') || (el.getAttribute && el.getAttribute('placeholder') || '')).trim().replace(/\\s+/g, ' ').slice(0, 160);"
+            @"    const val = (el.tagName === 'INPUT' && (el.type||'').toLowerCase() === 'password') ? '' : (typeof el.value === 'string' ? el.value.slice(0, 120) : '');"
+            @"    if (!lbl && !val && !interactiveOnly) continue;"
+            @"    if (parts.length > 0) {"
+            @"      const hay = (role + ' ' + lbl + ' ' + val).toLowerCase();"
+            @"      if (!parts.some(p => hay.includes(p))) continue;"
+            @"    }"
+            @"    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {x:0,y:0,width:0,height:0};"
+            @"    n++;"
+            @"    const node = {id: 'e' + n, role, title: lbl, enabled: !el.disabled, rect: {x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height)}};"
+            @"    if (val) node.value = val;"
+            @"    if (el.href) node.url = String(el.href).slice(0, 240);"
+            @"    nodes.push(node);"
+            @"  }"
+            @"  return JSON.stringify({ok: true, snapshotId: %@, tabId: %@, url: location.href, title: document.title || '', nodes, count: nodes.length});"
+            @"})()",
+            bg_js_shadow_helpers(),
+            interactive_only ? @"true" : @"false",
+            bg_js_literal(filterStr),
+            max_nodes,
+            bg_js_literal(snapId),
+            bg_js_literal(tabId)];
+        NSDictionary *res = bg_exec_tab_js(spec, pid, asWinId, tabId, js);
+        if (![res[@"ok"] boolValue]) return buf_store_json(res);
+        NSString *valStr = res[@"value"] ?: @"";
+        NSData *d = [valStr dataUsingEncoding:NSUTF8StringEncoding];
+        if (d) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+            if ([parsed isKindOfClass:[NSDictionary class]]) return buf_store_json(parsed);
+        }
+        return buf_store_json(@{ @"ok": @NO, @"error": @"Invalid JSON from tab tree JS" });
+    }
+}
+
 // Perform DOM action in ANY tab (including non-active / alternative tabs!) via Apple Events JS (0ms focus steal!)
 uint64_t bgcua_sys_tab_act(
     uint32_t wid, int32_t pid,
@@ -4219,9 +4380,10 @@ uint64_t bgcua_sys_tab_act(
 
         NSString *js = [NSString stringWithFormat:
             @"(() => {"
+            @"%@"
             @"  const op = %@, wantRole = %@.toLowerCase(), wantText = %@.toLowerCase(), wantExact = %@.toLowerCase(), nth = %d, val = %@, vx = %f, vy = %f, dx = %d, dy = %d, keyName = %@;"
             @"  const roleOf = (el) => {"
-            @"    const r = (el.getAttribute('role') || '').toLowerCase();"
+            @"    const r = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();"
             @"    if (r) return 'ax' + r;"
             @"    const tag = el.tagName.toLowerCase();"
             @"    if (tag === 'button') return 'axbutton';"
@@ -4231,28 +4393,37 @@ uint64_t bgcua_sys_tab_act(
             @"    if (tag === 'select') return 'axpopupbutton';"
             @"    return 'ax' + tag;"
             @"  };"
-            @"  const labelOf = (el) => ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.innerText || el.textContent || '') + ' ' + (el.value || '')).trim();"
-            @"  const findTarget = () => {"
+            @"  const norm = (s) => (s || '').trim().replace(/\\s+/g, ' ').toLowerCase();"
+            @"  const labelOf = (el) => ((el.getAttribute && el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute && el.getAttribute('placeholder') || '') + ' ' + (el.innerText || el.textContent || '') + ' ' + (el.value || '')).trim();"
+            @"  const matchIn = (all, requireVisible) => {"
             @"    const parts = wantText.includes('|') ? wantText.split('|').filter(Boolean) : [];"
-            @"    const all = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role],[tabindex],h1,h2,h3,div,span,p,li,td,th,label'));"
             @"    let idx = 0;"
             @"    for (const el of all) {"
+            @"      if (requireVisible && !isRendered(el)) continue;"
             @"      if (wantRole) { const er = roleOf(el); if (!er.includes(wantRole.replace(/^ax/, ''))) continue; }"
-            @"      const lbl = labelOf(el).toLowerCase();"
-            @"      if (wantExact && lbl !== wantExact && (el.getAttribute('aria-label')||'').toLowerCase() !== wantExact && (el.innerText||'').trim().toLowerCase() !== wantExact) continue;"
+            @"      const lbl = norm(labelOf(el));"
+            @"      const aria = norm(el.getAttribute && el.getAttribute('aria-label'));"
+            @"      const txt = norm(el.innerText || el.textContent);"
+            @"      const elv = norm(typeof el.value === 'string' ? el.value : '');"
+            @"      if (wantExact && lbl !== wantExact && aria !== wantExact && txt !== wantExact && elv !== wantExact) continue;"
             @"      if (wantText) { const hit = lbl.includes(wantText) || (parts.length > 1 && parts.some(p => lbl.includes(p))); if (!hit) continue; }"
             @"      if (idx === nth) return el;"
             @"      idx++;"
             @"    }"
             @"    return null;"
             @"  };"
+            @"  const findTarget = () => {"
+            @"    if (!wantRole && !wantText && !wantExact) return null;"
+            @"    const all = collectAll(document, 'a,button,input,textarea,select,[role],[tabindex],h1,h2,h3,div,span,p,li,td,th,label', [], new Set());"
+            @"    return matchIn(all, true) || matchIn(all, false);"
+            @"  };"
             @"  if (op === 'scroll') { window.scrollBy(-dx, -dy); return JSON.stringify({ok: true, method: 'js_scroll', scrollY: Math.round(window.scrollY)}); }"
-            @"  if (op === 'click_at') { const el = document.elementFromPoint(vx, vy); if (!el) return JSON.stringify({ok: false, error: 'no element at point'}); el.focus?.(); el.click(); return JSON.stringify({ok: true, method: 'js_click_at', tag: el.tagName}); }"
+            @"  if (op === 'click_at') { const raw = deepElementFromPoint(vx, vy); if (!raw) return JSON.stringify({ok: false, error: 'no element at point'}); const el = (raw.closest && raw.closest('button, a, [role=button], input, label, select, textarea')) || raw; el.focus?.(); const opts = {bubbles: true, cancelable: true, composed: true, view: window, clientX: vx, clientY: vy, button: 0, buttons: 1}; el.dispatchEvent(new PointerEvent('pointerdown', opts)); el.dispatchEvent(new MouseEvent('mousedown', opts)); el.dispatchEvent(new PointerEvent('pointerup', {...opts, buttons: 0})); el.dispatchEvent(new MouseEvent('mouseup', {...opts, buttons: 0})); if (typeof el.click === 'function') el.click(); else el.dispatchEvent(new MouseEvent('click', {...opts, buttons: 0})); return JSON.stringify({ok: true, method: 'js_click_at', tag: el.tagName}); }"
             @"  if (op === 'key') {"
-            @"    const el = document.activeElement || document.body;"
+            @"    const el = deepActiveElement();"
             @"    const k = keyName.toLowerCase() === 'return' || keyName.toLowerCase() === 'enter' ? 'Enter' : keyName;"
-            @"    el.dispatchEvent(new KeyboardEvent('keydown', {key: k, bubbles: true, cancelable: true}));"
-            @"    el.dispatchEvent(new KeyboardEvent('keyup', {key: k, bubbles: true, cancelable: true}));"
+            @"    el.dispatchEvent(new KeyboardEvent('keydown', {key: k, bubbles: true, cancelable: true, composed: true}));"
+            @"    el.dispatchEvent(new KeyboardEvent('keyup', {key: k, bubbles: true, cancelable: true, composed: true}));"
             @"    if (k === 'Enter' && el.form) { if (el.form.requestSubmit) el.form.requestSubmit(); else el.form.submit(); }"
             @"    return JSON.stringify({ok: true, method: 'js_key'});"
             @"  }"
@@ -4268,12 +4439,13 @@ uint64_t bgcua_sys_tab_act(
             @"      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;"
             @"      if (setter) setter.call(el, val); else el.value = val;"
             @"    }"
-            @"    el.dispatchEvent(new Event('input', {bubbles: true}));"
-            @"    el.dispatchEvent(new Event('change', {bubbles: true}));"
+            @"    el.dispatchEvent(new Event('input', {bubbles: true, composed: true}));"
+            @"    el.dispatchEvent(new Event('change', {bubbles: true, composed: true}));"
             @"    return JSON.stringify({ok: true, method: 'js_fill', role: roleOf(el)});"
             @"  }"
             @"  return JSON.stringify({ok: false, error: 'unsupported tab op: ' + op});"
             @"})()",
+            bg_js_shadow_helpers(),
             bg_js_literal(op), bg_js_literal(role), bg_js_literal(text), bg_js_literal(exact),
             nth, bg_js_literal(val), vx, vy, delta_x, delta_y, bg_js_literal(keyName)];
 

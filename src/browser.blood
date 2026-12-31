@@ -208,6 +208,40 @@ pub fn list_tabs(
     bgcua.macos.take_buf(bgcua.macos.MacSys.list_tabs(bf, pf, wf, tf, uf)) ?? "[]"
 }
 
+// Parse the owning macOS CGWindowID and PID for a specific tabId from bgcua_tabs JSON.
+pub fn parse_tab_owner_from_json(tabs_json: str, tab_id: str, pid_filter: Option<i32>) -> Option<(u32, i32)> {
+    if tab_id.is_empty() { return .None }
+    let parsed = try { std.json.Value.parse(tabs_json)? } catch { std.json.Bad { .. } => { return .None } }
+    if !parsed.is_array() { return .None }
+    let n = parsed.len()
+    let i: u64 = 0u64
+    while i < n {
+        if parsed.at_view(i) is .Some(item) {
+            let tid = jstr_local(item, "tabId")
+            if tid == tab_id {
+                let tpid = bgcua.types.ji32(item, "pid") ?? 0i32
+                if pid_filter is .Some(pf) {
+                    if tpid != pf {
+                        i = i + 1u64
+                        continue
+                    }
+                }
+                if bgcua.types.ju32(item, "wid") is .Some(twid) {
+                    if twid > 0u32 {
+                        return .Some((twid, tpid))
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn jstr_local(v: std.json.Value, key: str) -> str {
+    bgcua.types.jstr(v, key) ?? ""
+}
+
 pub fn open(
     url: str,
     browser: Option<str>,

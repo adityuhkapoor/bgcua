@@ -488,10 +488,16 @@ pub fn parse_action_request(v: std.json.Value, forced_op: Option<str>) -> Option
     req.allow_foreground = jbool(v, "allowForeground")
     req.scope = jstr(v, "scope")
     req.snapshot_id = jstr(v, "snapshotId")
-    req.id = jstr(v, "id")
+    req.id = match jstr(v, "id") {
+        .Some(s) if !s.is_empty() => .Some(s),
+        _ => jstr(v, "ref"),
+    }
     req.role = jstr(v, "role")
     req.text = jstr(v, "text")
-    req.exact_text = jstr(v, "exactText")
+    req.exact_text = match jstr(v, "exactText") {
+        .Some(s) if !s.is_empty() => .Some(s),
+        _ => jstr(v, "exact"),
+    }
     req.nth = ji32(v, "nth")
     req.value = jstr(v, "value")
     req.selected = jbool(v, "selected")

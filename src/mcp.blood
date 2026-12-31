@@ -108,15 +108,17 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_tree",
-    "description": "Read a background window's Accessibility tree without stealing focus or moving the cursor (~15-40ms). Caches live AX handles in RAM for instant <2ms actions.",
+    "description": "Read a background window's Accessibility tree (or a specific non-active tab's DOM+Shadow DOM tree when tabId is provided) without stealing focus or moving the cursor (~15-40ms). Caches live AX handles in RAM for instant <2ms actions.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "wid": {"type": "integer"},
         "pid": {"type": "integer"},
         "app": {"type": "string"},
+        "browser": {"type": "string"},
         "profile": {"type": "string"},
         "titleContains": {"type": "string"},
+        "tabId": {"type": "string", "description": "Optional tab ID to read a specific (including non-active) tab via Shadow-DOM-piercing JS"},
         "scope": {"type": "string", "enum": ["content", "window"], "description": "content (default, skips Chrome bookmarks/toolbars) or window"},
         "interactiveOnly": {"type": "boolean"},
         "filter": {"type": "string", "description": "Pipe-separated case-insensitive filter (e.g. 'Sign|Enable|Close')"},
@@ -160,9 +162,11 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "scope": {"type": "string", "enum": ["content", "window"]},
         "snapshotId": {"type": "string"},
         "id": {"type": "string", "description": "Element ID from bgcua_tree (e.g. e12)"},
+        "ref": {"type": "string", "description": "Alias for id"},
         "role": {"type": "string"},
         "text": {"type": "string", "description": "Case-insensitive text match if id omitted (supports pipe-separated alternatives like 'Saved|Updated')"},
         "exactText": {"type": "string"},
+        "exact": {"type": "string", "description": "Alias for exactText"},
         "nth": {"type": "integer"},
         "value": {"type": "string"},
         "selected": {"type": "boolean", "description": "Target state for op=select (default true)"},
@@ -320,14 +324,45 @@ pub fn dispatch_tool(
         }
 
         "bgcua_tree" => {
-            let sel = bgcua.types.WindowSelector {
-                wid: bgcua.types.ju32(args, "wid"),
-                pid: bgcua.types.ji32(args, "pid"),
-                app: bgcua.types.jstr(args, "app"),
-                profile: bgcua.types.jstr(args, "profile"),
-                title_contains: bgcua.types.jstr(args, "titleContains"),
+            let req_app: Option<str> = match bgcua.types.jstr(args, "app") {
+                .Some(a) if !a.is_empty() => .Some(a),
+                _ => bgcua.types.jstr(args, "browser"),
             }
-            let .Some(win) = bgcua.windows.resolve(sel) else {
+            let req_tab_id = bgcua.types.jstr(args, "tabId")
+            let req_wid = bgcua.types.ju32(args, "wid")
+            let req_pid = bgcua.types.ji32(args, "pid")
+            let req_profile = bgcua.types.jstr(args, "profile")
+            let req_title = bgcua.types.jstr(args, "titleContains")
+            let resolved_sel = if req_wid.is_none() {
+                match req_tab_id {
+                    .Some(tid) if !tid.is_empty() => {
+                        let tabs_json = bgcua.browser.list_tabs(req_app.clone(), req_profile.clone(), .None, .None, .None)
+                        match bgcua.browser.parse_tab_owner_from_json(tabs_json, tid, req_pid) {
+                            .Some((twid, tpid)) => bgcua.types.WindowSelector {
+                                wid: .Some(twid),
+                                pid: if tpid > 0i32 { .Some(tpid) } else { req_pid },
+                                app: req_app.clone(),
+                                profile: req_profile.clone(),
+                                title_contains: req_title.clone(),
+                            },
+                            .None => bgcua.types.WindowSelector {
+                                wid: req_wid, pid: req_pid, app: req_app.clone(),
+                                profile: req_profile.clone(), title_contains: req_title.clone(),
+                            },
+                        }
+                    }
+                    _ => bgcua.types.WindowSelector {
+                        wid: req_wid, pid: req_pid, app: req_app.clone(),
+                        profile: req_profile.clone(), title_contains: req_title.clone(),
+                    },
+                }
+            } else {
+                bgcua.types.WindowSelector {
+                    wid: req_wid, pid: req_pid, app: req_app.clone(),
+                    profile: req_profile.clone(), title_contains: req_title.clone(),
+                }
+            }
+            let .Some(win) = bgcua.windows.resolve(resolved_sel) else {
                 return "{\"ok\":false,\"error\":\"Window not found\"}"
             }
             let scope = bgcua.types.jstr(args, "scope") ?? "content"
@@ -335,6 +370,28 @@ pub fn dispatch_tool(
             let filter = bgcua.types.jstr(args, "filter") ?? ""
             let max_depth = bgcua.types.ji32(args, "maxDepth") ?? 28i32
             let max_nodes = bgcua.types.ji32(args, "maxNodes") ?? 400i32
+            if req_tab_id is .Some(tid) {
+                if !tid.is_empty() && bgcua.browser.is_browser(win) {
+                    let as_win = bgcua.browser.as_window_id_for(win)
+                    let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.tab_tree(
+                        win.wid, win.pid, win.bundle_id, win.title, as_win, tid,
+                        io_flag, filter, max_nodes,
+                    )) else {
+                        return "{\"ok\":false,\"error\":\"Tab tree failed for tab $tid\"}"
+                    }
+                    let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => .None }
+                    if parsed_opt is .Some(pv) {
+                        if bgcua.types.jbool(pv, "ok") ?? false {
+                            return bgcua.redact.redact_tree_json(raw)
+                        }
+                        if !(bgcua.types.jbool(pv, "jsDisabled") ?? false) {
+                            return raw
+                        }
+                    } else {
+                        return raw
+                    }
+                }
+            }
             match bgcua.macos.take_buf(bgcua.macos.MacSys.ax_tree(
                 win.wid, win.pid, win.title, scope, io_flag, filter, max_depth, max_nodes,
             )) {
