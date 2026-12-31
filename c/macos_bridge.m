@@ -4183,6 +4183,63 @@ uint64_t bgcua_sys_tab_read_text(
     }
 }
 
+static NSString *bg_mime_type_for_path(NSString *path) {
+    NSString *ext = path.pathExtension.lowercaseString ?: @"";
+    if (ext.length == 0) return @"application/octet-stream";
+
+    static NSDictionary<NSString *, NSString *> *kExplicitMime = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        kExplicitMime = @{
+            // Images
+            @"jpg": @"image/jpeg",
+            @"jpeg": @"image/jpeg",
+            @"png": @"image/png",
+            @"webp": @"image/webp",
+            @"gif": @"image/gif",
+            @"heic": @"image/heic",
+            @"heif": @"image/heif",
+            @"svg": @"image/svg+xml",
+            // Video
+            @"mp4": @"video/mp4",
+            @"m4v": @"video/x-m4v",
+            @"mov": @"video/quicktime",
+            @"webm": @"video/webm",
+            @"mkv": @"video/x-matroska",
+            // Audio
+            @"mp3": @"audio/mpeg",
+            @"wav": @"audio/wav",
+            @"m4a": @"audio/mp4",
+            @"aac": @"audio/aac",
+            @"ogg": @"audio/ogg",
+            @"flac": @"audio/flac",
+            // Documents, data, and archives
+            @"pdf": @"application/pdf",
+            @"txt": @"text/plain",
+            @"csv": @"text/csv",
+            @"json": @"application/json",
+            @"zip": @"application/zip",
+        };
+    });
+
+    NSString *hit = kExplicitMime[ext];
+    if (hit) return hit;
+
+    UTType *ut = [UTType typeWithFilenameExtension:ext];
+    if (ut && ut.preferredMIMEType.length > 0) {
+        return ut.preferredMIMEType;
+    }
+    return @"application/octet-stream";
+}
+
+uint64_t bgcua_sys_mime_type_for_path(const uint8_t *path_ptr, size_t path_len) {
+    @autoreleasepool {
+        NSString *p = nsstr_from_slice(path_ptr, path_len);
+        NSString *mime = bg_mime_type_for_path(p);
+        return buf_store_nsdata([mime dataUsingEncoding:NSUTF8StringEncoding]);
+    }
+}
+
 // Perform DOM action in ANY tab (including non-active / alternative tabs!) via Apple Events JS (0ms focus steal!)
 uint64_t bgcua_sys_tab_act(
     uint32_t wid, int32_t pid,
@@ -4217,9 +4274,35 @@ uint64_t bgcua_sys_tab_act(
         NSString *val = nsstr_from_slice(val_ptr, val_len);
         NSString *keyName = nsstr_from_slice(key_ptr, key_len);
 
+        // For op=upload, read local file paths on the host and pass base64 payloads into DataTransfer.
+        NSString *uploadJson = @"[]";
+        if ([op isEqualToString:@"upload"]) {
+            NSArray<NSString *> *paths = [val componentsSeparatedByString:@"\n"];
+            NSMutableArray *items = [NSMutableArray array];
+            for (NSString *rawPath in paths) {
+                NSString *p = [rawPath stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (p.length == 0) continue;
+                NSData *data = [NSData dataWithContentsOfFile:p];
+                if (!data) {
+                    return buf_store_json(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Failed to read file: %@", p] });
+                }
+                NSString *mime = bg_mime_type_for_path(p);
+                [items addObject:@{
+                    @"name": p.lastPathComponent ?: @"upload.bin",
+                    @"mime": mime,
+                    @"b64": [data base64EncodedStringWithOptions:0],
+                }];
+            }
+            if (items.count == 0) {
+                return buf_store_json(@{ @"ok": @NO, @"error": @"No file paths provided for op=upload" });
+            }
+            NSData *jd = [NSJSONSerialization dataWithJSONObject:items options:0 error:nil];
+            if (jd) uploadJson = [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] ?: @"[]";
+        }
+
         NSString *js = [NSString stringWithFormat:
-            @"(() => {"
-            @"  const op = %@, wantRole = %@.toLowerCase(), wantText = %@.toLowerCase(), wantExact = %@.toLowerCase(), nth = %d, val = %@, vx = %f, vy = %f, dx = %d, dy = %d, keyName = %@;"
+            @"(() => { try {"
+            @"  const op = %@, wantRole = %@.toLowerCase(), wantText = %@.toLowerCase(), wantExact = %@.toLowerCase(), nth = %d, val = %@, vx = %f, vy = %f, dx = %d, dy = %d, keyName = %@, uploadFiles = %@;"
             @"  const roleOf = (el) => {"
             @"    const r = (el.getAttribute('role') || '').toLowerCase();"
             @"    if (r) return 'ax' + r;"
@@ -4256,6 +4339,35 @@ uint64_t bgcua_sys_tab_act(
             @"    if (k === 'Enter' && el.form) { if (el.form.requestSubmit) el.form.requestSubmit(); else el.form.submit(); }"
             @"    return JSON.stringify({ok: true, method: 'js_key'});"
             @"  }"
+            @"  if (op === 'upload') {"
+            @"    const inputs = Array.from(document.querySelectorAll('input[type=\"file\"]'));"
+            @"    let target = null;"
+            @"    if (wantText || wantExact) {"
+            @"      const parts = wantText.includes('|') ? wantText.split('|').filter(Boolean) : [];"
+            @"      let idx = 0;"
+            @"      for (const inp of inputs) {"
+            @"        const lbl = (labelOf(inp) + ' ' + (inp.id || '') + ' ' + (inp.name || '') + ' ' + (inp.accept || '')).toLowerCase();"
+            @"        const hit = wantExact ? (lbl.includes(wantExact) || inp.id.toLowerCase() === wantExact) : (lbl.includes(wantText) || (parts.length > 1 && parts.some(p => lbl.includes(p))));"
+            @"        if (!hit) continue;"
+            @"        if (idx === nth) { target = inp; break; }"
+            @"        idx++;"
+            @"      }"
+            @"    } else {"
+            @"      target = inputs[nth] || inputs[0] || null;"
+            @"    }"
+            @"    if (!target) return JSON.stringify({ok: false, error: 'No matching <input type=file> found in tab'});"
+            @"    const dt = new DataTransfer();"
+            @"    for (const f of uploadFiles) {"
+            @"      const bin = atob(f.b64);"
+            @"      const bytes = new Uint8Array(bin.length);"
+            @"      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);"
+            @"      dt.items.add(new File([bytes], f.name, {type: f.mime}));"
+            @"    }"
+            @"    target.files = dt.files;"
+            @"    target.dispatchEvent(new Event('input', {bubbles: true, composed: true}));"
+            @"    target.dispatchEvent(new Event('change', {bubbles: true, composed: true}));"
+            @"    return JSON.stringify({ok: true, method: 'js_upload', files: dt.files.length, targetId: target.id || ''});"
+            @"  }"
             @"  const el = findTarget();"
             @"  if (!el) return JSON.stringify({ok: false, found: false, error: 'Element not found in tab'});"
             @"  if (op === 'find') return JSON.stringify({ok: true, found: true, role: roleOf(el), text: labelOf(el).slice(0, 120)});"
@@ -4273,12 +4385,13 @@ uint64_t bgcua_sys_tab_act(
             @"    return JSON.stringify({ok: true, method: 'js_fill', role: roleOf(el)});"
             @"  }"
             @"  return JSON.stringify({ok: false, error: 'unsupported tab op: ' + op});"
-            @"})()",
+            @"} catch (e) { return JSON.stringify({ok: false, error: String(e)}); } })()",
             bg_js_literal(op), bg_js_literal(role), bg_js_literal(text), bg_js_literal(exact),
-            nth, bg_js_literal(val), vx, vy, delta_x, delta_y, bg_js_literal(keyName)];
+            nth, bg_js_literal(val), vx, vy, delta_x, delta_y, bg_js_literal(keyName), uploadJson];
 
         BOOL isMutatingTabOp = [op isEqualToString:@"press"] ||
             [op isEqualToString:@"select"] ||
+            [op isEqualToString:@"upload"] ||
             [op isEqualToString:@"click_at"] ||
             [op isEqualToString:@"key"];
         BgAxGuardScope scope;

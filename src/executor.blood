@@ -238,6 +238,18 @@ priv fn landed_outcome(
     }
 }
 
+priv fn upload_value(files: Vec<str>, fallback: str) -> str {
+    if files.is_empty() { return fallback.clone() }
+    let out = ""
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        if fi > 0u64 { out = "$out\n" }
+        out = "$out${files[fi]}"
+        fi = fi + 1u64
+    }
+    out
+}
+
 priv fn try_tab_js_act(
     win: bgcua.types.WindowInfo,
     tab_id: str,
@@ -495,7 +507,7 @@ priv fn run_resolved(
                         }
                     }
                 }
-                "press" | "select" | "fill" | "click_at" | "scroll" | "key" => {
+                "press" | "select" | "fill" | "upload" | "click_at" | "scroll" | "key" => {
                     if req.op == "key" {
                         if req.key is .Some(k) {
                             if is_blocked_cmd_n(k, req.modifiers) {
@@ -508,10 +520,14 @@ priv fn run_resolved(
                     }
                     let vx = req.x ?? 0.0
                     let vy = req.y ?? 0.0
+                    let eff_val = (req.value ?? "").clone()
+                    if req.op == "upload" && !req.files.is_empty() {
+                        eff_val = upload_value(req.files, "")
+                    }
                     let (ok, method, err) = try_tab_js_act(
                         win, tid, req.op,
                         req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
-                        req.value ?? "", vx, vy, req.delta_x ?? 0i32, req.delta_y ?? -240i32, req.key ?? "",
+                        eff_val, vx, vy, req.delta_x ?? 0i32, req.delta_y ?? -240i32, req.key ?? "",
                     )
                     if ok {
                         return bgcua.types.ActionOutcome {
@@ -524,13 +540,32 @@ priv fn run_resolved(
                     }
                     // If JS-AE is disabled on this profile, fall through to pure AX on active tab!
                     let js_unavailable = err.contains("turned off") || err.contains("Apple Events") || err.contains("Allow JavaScript")
-                    if !js_unavailable {
+                    if !js_unavailable || req.op == "upload" {
                         return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err)
                     }
                 }
                 _ => {}
             }
         }
+    }
+
+    if req.op == "upload" {
+        let eff_val = upload_value(req.files, (req.value ?? "").clone())
+        let (ok, method, err) = try_tab_js_act(
+            win, "", "upload",
+            req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
+            eff_val, 0.0, 0.0, 0i32, 0i32, "",
+        )
+        if ok {
+            return bgcua.types.ActionOutcome {
+                op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                method: .Some("tab:$method"), message: .None,
+                node_json: .None, tree_json: .None, capture_json: .None,
+                window: .None, tab_id: .None, text: .None, truncated: .None,
+                foreground_leak: .None, error_code: .None, leak_json: .None,
+            }
+        }
+        return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err)
     }
 
     match req.op {

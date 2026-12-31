@@ -143,12 +143,12 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_act",
-    "description": "Perform one background UI action (press, select, fill, click_at, key, scroll, menu) without moving the cursor or stealing window focus (zero extensions). Uses direct AXPress/AXSetValue/AXSelected/AXScrollToVisible, AXMenuBar dispatch (both explicit op=menu and automatic Cmd shortcut fallback on native AppKit apps), and SkyLight CGEventField 51 window-targeted events (works on occluded same-PID Chrome windows across all profiles), plus direct alternative-tab actions when tabId is provided.",
+    "description": "Perform one background UI action (press, select, fill, upload, click_at, key, scroll, menu) without moving the cursor or stealing window focus (zero extensions). Uses direct AXPress/AXSetValue/AXSelected/AXScrollToVisible, AXMenuBar dispatch (both explicit op=menu and automatic Cmd shortcut fallback on native AppKit apps), and SkyLight CGEventField 51 window-targeted events (works on occluded same-PID Chrome windows across all profiles), plus direct alternative-tab actions when tabId is provided.",
     "inputSchema": {
       "type": "object",
       "required": ["op"],
       "properties": {
-        "op": {"type": "string", "enum": ["press", "select", "fill", "click_at", "key", "scroll", "menu"]},
+        "op": {"type": "string", "enum": ["press", "select", "fill", "upload", "click_at", "key", "scroll", "menu"]},
         "wid": {"type": "integer"},
         "pid": {"type": "integer"},
         "app": {"type": "string"},
@@ -174,6 +174,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "deltaY": {"type": "integer"},
         "key": {"type": "string"},
         "modifiers": {"type": "array", "items": {"type": "string"}},
+        "files": {"type": "array", "items": {"type": "string"}, "description": "Local file paths to attach for op=upload"},
         "path": {"description": "Menu path for op=menu as an array of titles (e.g. [\"Go\", \"Go to Folder...\"]) or a '>'-delimited string"},
         "delivery": {"type": "string", "enum": ["auto", "ax", "event"]}
       }
