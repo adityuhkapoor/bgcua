@@ -229,7 +229,7 @@ test "deterministic foreground leak classifier and loud outcome encoding" {
     assert encoded.contains("\"action\":\"FILE_BGCUA_PR\"")
 }
 
-test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" {
+test "mcp json-rpc initialize, ping, tools/list (15 tools), and unknown method" {
     provide { std.sys.Host, bgcua.macos.MacSys } {
         let state = bgcua.types.BridgeState.new()
         let init_resp = bgcua.mcp.handle_rpc_line(
@@ -265,7 +265,8 @@ test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" 
             },
             .None => 0u64,
         }
-        assert tools_len == 14u64
+        assert tools_len == 15u64
+        assert list_str.contains("bgcua_fanout")
         assert bgcua.cli_tool_name("vcard_seal") is .Some(n1) && n1 == "bgcua_vcard_seal"
         assert bgcua.cli_tool_name("vcard_fill") is .Some(n2) && n2 == "bgcua_vcard_fill"
     }
@@ -775,4 +776,129 @@ test "append_missing_portal_text appends hidden-tab portal text without duplicat
     let (t_out, t_trunc) = bgcua.executor.append_missing_portal_text(base, hidden_json, 18i32)
     assert t_trunc
     assert t_out.len() == 18u64
+}
+
+test "timeout helpers clamp bounds, detect timeout payloads, and encode structured timeout JSON" {
+    assert bgcua.ops.effective_timeout_ms(.None, bgcua.ops.DEFAULT_OP_TIMEOUT_MS) == 15000i64
+    assert bgcua.ops.effective_timeout_ms(.Some(10i64), bgcua.ops.DEFAULT_OP_TIMEOUT_MS) == 100i64
+    assert bgcua.ops.effective_timeout_ms(.Some(999999i64), bgcua.ops.DEFAULT_OP_TIMEOUT_MS) == 120000i64
+    assert bgcua.ops.effective_timeout_ms(.Some(4500i64), bgcua.ops.DEFAULT_OP_TIMEOUT_MS) == 4500i64
+
+    assert bgcua.ops.is_timeout_text("timeout")
+    assert bgcua.ops.is_timeout_text("timeout after 5000ms")
+    assert bgcua.ops.is_timeout_text("ScreenCaptureKit timed out listing shareable windows")
+    assert bgcua.ops.is_timeout_text("AppleScript error -1712")
+    assert !bgcua.ops.is_timeout_text("Window not found")
+
+    assert bgcua.ops.is_timeout_json_obj("{\"ok\":false,\"error\":\"timeout\",\"elapsedMs\":120.5}")
+    assert bgcua.ops.is_timeout_json_obj("{\"found\":false,\"timeout\":true}")
+    assert !bgcua.ops.is_timeout_json_obj("{\"ok\":false,\"error\":\"Permission denied\"}")
+
+    let tjson = bgcua.ops.timeout_json(1500.24, "timeout after 1500ms")
+    let tp = try { std.json.Value.parse(tjson)? } catch { std.json.Bad { .. } => { assert false; std.json.Value.Null } }
+    assert !(bgcua.types.jbool(tp, "ok") ?? true)
+    assert bgcua.types.jstr(tp, "error") == .Some("timeout")
+    assert bgcua.types.jstr(tp, "errorCode") == .Some("timeout")
+    assert bgcua.types.jf64(tp, "elapsedMs") == .Some(1500.2)
+
+    let tout = bgcua.ops.timeout_outcome("tree", 250.6, 250i64)
+    let encoded = bgcua.types.encode_outcome_json(tout)
+    let ep = try { std.json.Value.parse(encoded)? } catch { std.json.Bad { .. } => { assert false; std.json.Value.Null } }
+    assert !(bgcua.types.jbool(ep, "ok") ?? true)
+    assert bgcua.types.jstr(ep, "error") == .Some("timeout")
+    assert bgcua.types.jstr(ep, "errorCode") == .Some("timeout")
+    assert bgcua.types.jstr(ep, "op") == .Some("tree")
+    assert bgcua.types.jf64(ep, "elapsedMs") == .Some(250.6)
+}
+
+test "assert helpers normalize kinds, match text/url case-insensitively, and parse batch assert steps" {
+    assert bgcua.executor.is_read_only_op("assert")
+    assert bgcua.ops.normalize_assert_kind("text-contains") == "text_contains"
+    assert bgcua.ops.normalize_assert_kind("URL-Contains") == "url_contains"
+    assert bgcua.ops.normalize_assert_kind("element-exists") == "element_exists"
+    assert bgcua.ops.normalize_assert_kind("element_gone") == "element_gone"
+
+    assert bgcua.ops.assert_text_contains("Welcome to Example Docs", "example docs")
+    assert !bgcua.ops.assert_text_contains("Welcome to Example Docs", "missing phrase")
+    assert !bgcua.ops.assert_text_contains("anything", "")
+
+    let tabs = "[{\"wid\":10,\"tabId\":\"t1\",\"active\":false,\"url\":\"https://example.org/bg\"},{\"wid\":10,\"tabId\":\"t2\",\"active\":true,\"url\":\"https://example.com/dashboard\"}]"
+    let (ok_active, url_active) = bgcua.ops.assert_url_contains(tabs, 10u32, .None, "example.com/dash")
+    assert ok_active
+    assert url_active == "https://example.com/dashboard"
+
+    let (ok_tab, url_tab) = bgcua.ops.assert_url_contains(tabs, 10u32, .Some("t1"), "example.org")
+    assert ok_tab
+    assert url_tab == "https://example.org/bg"
+
+    let (ok_miss, _) = bgcua.ops.assert_url_contains(tabs, 10u32, .Some("t1"), "example.com")
+    assert !ok_miss
+
+    let raw_step = "{\"op\":\"assert\",\"kind\":\"text_contains\",\"expected\":\"Ready\",\"timeoutMs\":3000}"
+    let sv = try { std.json.Value.parse(raw_step)? } catch { std.json.Bad { .. } => { assert false; std.json.Value.Null } }
+    let req_opt = bgcua.types.parse_action_request(sv, .None)
+    assert req_opt is .Some(req) && req.op == "assert" && req.assert_kind == .Some("text_contains") && req.expected == .Some("Ready") && req.timeout_ms == .Some(3000i64)
+}
+
+test "fanout parses requests, routes CLI/MCP, and encodes summary JSON" {
+    assert bgcua.cli_tool_name("fanout") == .Some("bgcua_fanout")
+
+    let schema = bgcua.mcp.compact_tools_schema()
+    assert schema.contains("\"bgcua_fanout\"")
+    assert schema.contains("\"timeoutMs\"")
+
+    let raw = "{\"urls\":[\"https://example.com\",\"https://example.org\"],\"extract\":\"text\",\"maxChars\":2500,\"timeoutMs\":9000}"
+    let rv = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => { assert false; std.json.Value.Null } }
+    let freq_opt = bgcua.ops.parse_fanout_request(rv)
+    assert freq_opt is .Some(freq)
+        && freq.urls.len() == 2u64
+        && freq.extract == "text"
+        && freq.max_chars == 2500i32
+        && freq.timeout_ms == 9000i64
+        && freq.mode == .Some("window")
+        && !freq.keep_open
+
+    let items: Vec<bgcua.ops.FanoutItem> = [
+        bgcua.ops.FanoutItem {
+            url: "https://example.com",
+            ok: true,
+            elapsed_ms: 120.4,
+            wid: .None,
+            tab_id: .None,
+            text: .Some("Hello"),
+            truncated: .Some(false),
+            error: .None,
+            message: .None,
+        },
+        bgcua.ops.FanoutItem {
+            url: "https://example.org",
+            ok: false,
+            elapsed_ms: 9000.0,
+            wid: .None,
+            tab_id: .None,
+            text: .None,
+            truncated: .None,
+            error: .Some("timeout"),
+            message: .Some("timeout after 9000ms"),
+        },
+    ]
+    let out_json = bgcua.ops.encode_fanout_response_json(9120.4, items)
+    let op = try { std.json.Value.parse(out_json)? } catch { std.json.Bad { .. } => { assert false; std.json.Value.Null } }
+    assert !(bgcua.types.jbool(op, "ok") ?? true)
+    assert bgcua.types.ji64(op, "total") == .Some(2i64)
+    assert bgcua.types.ji64(op, "succeeded") == .Some(1i64)
+    assert bgcua.types.ji64(op, "failed") == .Some(1i64)
+    assert bgcua.types.jf64(op, "elapsedMs") == .Some(9120.4)
+    match op.get_view("results") {
+        .Some(arr) => {
+            assert arr.len() == 2u64
+            if arr.at_view(1u64) is .Some(r1) {
+                assert bgcua.types.jstr(r1, "error") == .Some("timeout")
+                assert !(bgcua.types.jbool(r1, "ok") ?? true)
+            } else {
+                assert false
+            }
+        }
+        .None => { assert false }
+    }
 }

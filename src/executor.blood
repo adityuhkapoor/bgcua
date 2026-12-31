@@ -6,7 +6,7 @@ priv fn elapsed_ms(timer: std.time.Timer) -> f64 needs { std.sys.Clock } {
 }
 
 pub fn is_read_only_op(op: str) -> bool {
-    op == "tree" || op == "capture" || op == "text" || op == "wait_for" || op == "wait_gone"
+    op == "tree" || op == "capture" || op == "text" || op == "wait_for" || op == "wait_gone" || op == "assert"
 }
 
 // Pure deterministic classifier for foreground / window z-order leaks.
@@ -347,6 +347,17 @@ priv fn run_single_tracked(
     let timer = std.time.Timer.start()
     state.seq = state.seq + 1i64
 
+    let op_default_timeout = if req.op == "wait_for" || req.op == "wait_gone" || req.op == "assert" {
+        bgcua.ops.DEFAULT_ASSERT_TIMEOUT_MS
+    } else {
+        bgcua.ops.DEFAULT_OP_TIMEOUT_MS
+    }
+    let eff_timeout_ms = bgcua.ops.effective_timeout_ms(req.timeout_ms, op_default_timeout)
+    if req.op != "sleep" {
+        bgcua.macos.MacSys.set_deadline(eff_timeout_ms)
+    }
+    defer bgcua.macos.MacSys.set_deadline(0i64)
+
     if req.op == "sleep" {
         let raw_ms = req.ms ?? 250i64
         let dur = std.num.clamp(raw_ms, 0i64, 30000i64)
@@ -443,6 +454,9 @@ priv fn run_single_tracked(
         title_contains: if req.title_contains.is_some() { req.title_contains.clone() } else { def_title },
     }
     let .Some(win) = bgcua.windows.resolve(sel) else {
+        if bgcua.macos.MacSys.deadline_expired() != 0i32 {
+            return (bgcua.ops.timeout_outcome(req.op, timer.elapsed_ns().to_f64() / 1000000.0, eff_timeout_ms), .None)
+        }
         return (bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Window not found for selector"), .None)
     }
     let eff_tab_id: Option<str> = match req.tab_id {
@@ -461,7 +475,12 @@ priv fn run_single_tracked(
     }
 
     let out = run_resolved(req, win, eff_tab_id, scope, timer)
-    let checked = enforce_zero_foreground(req.op, before_front, win.pid, win.wid, allow_fg, move out, timer)
+    let eff_out = if !out.ok && out.error_code.is_none() && (bgcua.macos.MacSys.deadline_expired() != 0i32 || match out.message { .Some(m) => bgcua.ops.is_timeout_text(m), .None => false }) {
+        bgcua.ops.timeout_outcome(req.op, timer.elapsed_ns().to_f64() / 1000000.0, eff_timeout_ms)
+    } else {
+        out
+    }
+    let checked = enforce_zero_foreground(req.op, before_front, win.pid, win.wid, allow_fg, move eff_out, timer)
     let pending: Option<PendingFgCheck> = if guard_leak && checked.foreground_leak != .Some(true) {
         match before_front {
             .Some(bf) => {
@@ -517,6 +536,9 @@ priv fn run_resolved(
                         let err = bgcua.types.jstr(parsed, "error") ?? "Failed to read tab $tid"
                         return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err)
                     }
+                }
+                "assert" => {
+                    return bgcua.ops.run_assert(win, eff_tab_id, scope, req, timer)
                 }
                 "wait_for" | "wait_gone" => {
                     let want_present = req.op == "wait_for"
@@ -617,23 +639,30 @@ priv fn run_resolved(
                 win.wid, win.pid, win.title, scope, io_flag, req.filter ?? "", 28i32, 400i32,
             ))
             match raw {
-                .Some(tree_json) => bgcua.types.ActionOutcome {
-                    op: req.op.clone(),
-                    ok: true,
-                    elapsed_ms: elapsed_ms(timer),
-                    method: .Some("ax"),
-                    message: .None,
-                    node_json: .None,
-                    tree_json: .Some(bgcua.redact.redact_tree_json(tree_json)),
-                    capture_json: .None,
-                    window: .None,
-                    tab_id: .None,
-                    text: .None,
-                    truncated: .None,
-                    foreground_leak: .None,
-                    error_code: .None,
-                    leak_json: .None,
-                },
+                .Some(tree_json) => {
+                    if bgcua.ops.is_timeout_json_obj(tree_json) {
+                        let tmo = bgcua.ops.effective_timeout_ms(req.timeout_ms, bgcua.ops.DEFAULT_OP_TIMEOUT_MS)
+                        bgcua.ops.timeout_outcome(req.op, timer.elapsed_ns().to_f64() / 1000000.0, tmo)
+                    } else {
+                        bgcua.types.ActionOutcome {
+                            op: req.op.clone(),
+                            ok: true,
+                            elapsed_ms: elapsed_ms(timer),
+                            method: .Some("ax"),
+                            message: .None,
+                            node_json: .None,
+                            tree_json: .Some(bgcua.redact.redact_tree_json(tree_json)),
+                            capture_json: .None,
+                            window: .None,
+                            tab_id: .None,
+                            text: .None,
+                            truncated: .None,
+                            foreground_leak: .None,
+                            error_code: .None,
+                            leak_json: .None,
+                        }
+                    }
+                }
                 .None => bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Failed to read AX tree for wid ${win.wid}"),
             }
         }
@@ -681,6 +710,14 @@ priv fn run_resolved(
                 std.json.Bad { .. } => {
                     return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Failed to read text for wid ${win.wid}")
                 }
+            }
+            if !(bgcua.types.jbool(parsed, "ok") ?? true) {
+                let err_msg = bgcua.types.jstr(parsed, "error") ?? "Failed to read text for wid ${win.wid}"
+                if bgcua.ops.is_timeout_text(err_msg) {
+                    let tmo = bgcua.ops.effective_timeout_ms(req.timeout_ms, bgcua.ops.DEFAULT_OP_TIMEOUT_MS)
+                    return bgcua.ops.timeout_outcome(req.op, timer.elapsed_ns().to_f64() / 1000000.0, tmo)
+                }
+                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err_msg)
             }
             let ax_text = bgcua.types.jstr(parsed, "text") ?? ""
             let ax_trunc = bgcua.types.jbool(parsed, "truncated") ?? false
@@ -754,6 +791,10 @@ priv fn run_resolved(
             }
             if !(bgcua.types.jbool(parsed, "ok") ?? false) {
                 let err_msg = bgcua.types.jstr(parsed, "error") ?? "Capture failed"
+                if bgcua.ops.is_timeout_text(err_msg) {
+                    let tmo = bgcua.ops.effective_timeout_ms(req.timeout_ms, bgcua.ops.DEFAULT_OP_TIMEOUT_MS)
+                    return bgcua.ops.timeout_outcome(req.op, timer.elapsed_ns().to_f64() / 1000000.0, tmo)
+                }
                 return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err_msg)
             }
             let cap_path = bgcua.types.jstr(parsed, "path") ?? out_path
@@ -779,6 +820,8 @@ priv fn run_resolved(
                 leak_json: .None,
             }
         }
+
+        "assert" => bgcua.ops.run_assert(win, eff_tab_id, scope, req, timer),
 
         "wait_for" | "wait_gone" => {
             let want_present = req.op == "wait_for"

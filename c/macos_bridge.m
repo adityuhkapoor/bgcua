@@ -195,8 +195,80 @@ void bgcua_sys_buf_free(uint64_t handle) {
 }
 
 // ============================================================================
-// 2. Misc Helpers (Executable check, random token)
+// 2. Misc Helpers (Thread-local deadline, subprocess wait, executable check)
 // ============================================================================
+
+static _Thread_local CFAbsoluteTime t_op_deadline = 0.0;
+
+static inline BOOL bg_deadline_expired(void) {
+    return t_op_deadline > 0.0 && CFAbsoluteTimeGetCurrent() >= t_op_deadline;
+}
+
+static inline double bg_deadline_remaining_sec(double default_sec) {
+    if (t_op_deadline <= 0.0) return default_sec;
+    double rem = t_op_deadline - CFAbsoluteTimeGetCurrent();
+    if (rem <= 0.0) return 0.0;
+    return rem < default_sec ? rem : default_sec;
+}
+
+static inline float bg_ax_timeout_remaining(float default_sec) {
+    if (t_op_deadline <= 0.0) return default_sec;
+    double rem = t_op_deadline - CFAbsoluteTimeGetCurrent();
+    if (rem <= 0.05) return 0.05f;
+    return rem < (double)default_sec ? (float)rem : default_sec;
+}
+
+static inline void bg_apply_ax_timeout(AXUIElementRef el, float default_sec) {
+    if (el) AXUIElementSetMessagingTimeout(el, bg_ax_timeout_remaining(default_sec));
+}
+
+// Wait for child PID up to deadline; terminates with SIGTERM then SIGKILL on timeout.
+// Returns YES if child exited cleanly within deadline, NO if killed due to timeout.
+static BOOL bg_waitpid_timeout(pid_t pid, int *out_status, CFAbsoluteTime deadline) {
+    int st = 0;
+    for (;;) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) {
+            if (out_status) *out_status = st;
+            return YES;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (out_status) *out_status = -1;
+            return NO;
+        }
+        if (CFAbsoluteTimeGetCurrent() >= deadline) {
+            kill(pid, SIGTERM);
+            CFAbsoluteTime killAt = CFAbsoluteTimeGetCurrent() + 0.10;
+            for (;;) {
+                r = waitpid(pid, &st, WNOHANG);
+                if (r == pid) break;
+                if (r < 0 && errno != EINTR) break;
+                if (CFAbsoluteTimeGetCurrent() >= killAt) {
+                    kill(pid, SIGKILL);
+                    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+                    break;
+                }
+                usleep(10000);
+            }
+            if (out_status) *out_status = st;
+            return NO;
+        }
+        usleep(20000);
+    }
+}
+
+void bgcua_sys_set_deadline(int64_t timeout_ms) {
+    if (timeout_ms > 0) {
+        t_op_deadline = CFAbsoluteTimeGetCurrent() + ((double)timeout_ms / 1000.0);
+    } else {
+        t_op_deadline = 0.0;
+    }
+}
+
+int32_t bgcua_sys_deadline_expired(void) {
+    return bg_deadline_expired() ? 1 : 0;
+}
 
 int32_t bgcua_sys_is_executable(const uint8_t *path_ptr, size_t path_len) {
     if (!path_ptr || path_len == 0) return 0;
@@ -425,7 +497,7 @@ static void ax_ensure_enhanced(pid_t pid) {
     if ([g_enhanced_pids containsObject:key]) return;
     AXUIElementRef appEl = AXUIElementCreateApplication(pid);
     if (appEl) {
-        AXUIElementSetMessagingTimeout(appEl, 1.0f);
+        bg_apply_ax_timeout(appEl, 1.0f);
         AXUIElementSetAttributeValue(appEl, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
         AXUIElementSetAttributeValue(appEl, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
         CFRelease(appEl);
@@ -474,6 +546,8 @@ static NSDictionary *ax_extract_rect(id posRef, id sizeRef) {
 }
 
 static NSDictionary<NSString *, id> *ax_copy_multiple(AXUIElementRef el, NSArray<NSString *> *attrs) {
+    if (bg_deadline_expired()) return @{};
+    bg_apply_ax_timeout(el, 0.5f);
     CFArrayRef valuesRef = NULL;
     AXError err = AXUIElementCopyMultipleAttributeValues(el, (__bridge CFArrayRef)attrs, 0, &valuesRef);
     if (err != kAXErrorSuccess || !valuesRef) return @{};
@@ -491,6 +565,8 @@ static NSDictionary<NSString *, id> *ax_copy_multiple(AXUIElementRef el, NSArray
 }
 
 static NSString *ax_copy_string(AXUIElementRef el, CFStringRef attr) {
+    if (bg_deadline_expired()) return nil;
+    bg_apply_ax_timeout(el, 0.5f);
     CFTypeRef ref = NULL;
     if (AXUIElementCopyAttributeValue(el, attr, &ref) != kAXErrorSuccess || !ref) return nil;
     id obj = (__bridge_transfer id)ref;
@@ -498,6 +574,8 @@ static NSString *ax_copy_string(AXUIElementRef el, CFStringRef attr) {
 }
 
 static NSNumber *ax_copy_bool(AXUIElementRef el, CFStringRef attr) {
+    if (bg_deadline_expired()) return nil;
+    bg_apply_ax_timeout(el, 0.5f);
     CFTypeRef ref = NULL;
     if (AXUIElementCopyAttributeValue(el, attr, &ref) != kAXErrorSuccess || !ref) return nil;
     id obj = (__bridge_transfer id)ref;
@@ -505,6 +583,8 @@ static NSNumber *ax_copy_bool(AXUIElementRef el, CFStringRef attr) {
 }
 
 static NSArray *ax_copy_children(AXUIElementRef el) {
+    if (bg_deadline_expired()) return @[];
+    bg_apply_ax_timeout(el, 0.5f);
     CFTypeRef ref = NULL;
     if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &ref) != kAXErrorSuccess || !ref) return @[];
     id obj = (__bridge_transfer id)ref;
@@ -512,6 +592,8 @@ static NSArray *ax_copy_children(AXUIElementRef el) {
 }
 
 static NSArray<NSString *> *ax_copy_actions(AXUIElementRef el) {
+    if (bg_deadline_expired()) return @[];
+    bg_apply_ax_timeout(el, 0.5f);
     CFArrayRef names = NULL;
     if (AXUIElementCopyActionNames(el, &names) != kAXErrorSuccess || !names) return @[];
     id obj = (__bridge_transfer id)names;
@@ -544,9 +626,11 @@ static NSDictionary *ax_copy_rect_dict(AXUIElementRef el) {
 }
 
 static AXUIElementRef ax_find_window(uint32_t wid, int32_t pid, NSString *winTitle) {
+    if (bg_deadline_expired()) return NULL;
     ax_ensure_enhanced(pid);
     AXUIElementRef appEl = AXUIElementCreateApplication(pid);
     if (!appEl) return NULL;
+    bg_apply_ax_timeout(appEl, 1.0f);
     CFTypeRef windowsRef = NULL;
     AXError err = AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute, &windowsRef);
     CFRelease(appEl);
@@ -588,6 +672,7 @@ static AXUIElementRef ax_find_web_area(AXUIElementRef window) {
     NSUInteger head = 0;
     int visited = 0;
     while (head < queue.count && visited < 120) {
+        if (bg_deadline_expired()) break;
         NSArray *pair = queue[head++];
         AXUIElementRef el = (__bridge AXUIElementRef)pair[0];
         int depth = [pair[1] intValue];
@@ -615,6 +700,7 @@ static AXUIElementRef ax_find_content_root(AXUIElementRef window) {
     AXUIElementRef webArea = NULL;
     int visited = 0;
     while (head < queue.count && visited < 120) {
+        if (bg_deadline_expired()) break;
         NSArray *pair = queue[head++];
         AXUIElementRef el = (__bridge AXUIElementRef)pair[0];
         int depth = [pair[1] intValue];
@@ -737,7 +823,13 @@ uint64_t bgcua_sys_ax_tree(
         NSString *filter = nsstr_from_slice(filter_ptr, filter_len);
 
         AXUIElementRef axWin = ax_find_window(wid, pid, winTitle);
-        if (!axWin) return 0;
+        if (!axWin) {
+            if (bg_deadline_expired()) {
+                double elMs = round((CFAbsoluteTimeGetCurrent() - t0) * 10000.0) / 10.0;
+                return buf_store_json(@{ @"ok": @NO, @"error": @"timeout", @"elapsedMs": @(elMs) });
+            }
+            return 0;
+        }
         AXUIElementRef root = [scope isEqualToString:@"window"] ? (CFRetain(axWin), axWin) : ax_find_content_root(axWin);
         CFRelease(axWin);
 
@@ -784,11 +876,13 @@ uint64_t bgcua_sys_ax_tree(
 
         __block int walked = 0;
         __block int idCounter = 0;
+        __block BOOL timedOut = NO;
         __block void (^walk)(AXUIElementRef, int);
         __weak __block void (^weakWalk)(AXUIElementRef, int);
 
         walk = ^(AXUIElementRef el, int depth) {
-            if (depth > max_depth || (int)nodes.count >= max_nodes || walked > 6000) return;
+            if (timedOut || depth > max_depth || (int)nodes.count >= max_nodes || walked > 6000) return;
+            if (bg_deadline_expired()) { timedOut = YES; return; }
             walked++;
 
             NSDictionary *attrs = ax_copy_multiple(el, walkAttrs);
@@ -882,6 +976,11 @@ uint64_t bgcua_sys_ax_tree(
         walk(root, 0);
         CFRelease(root);
 
+        if (timedOut || bg_deadline_expired()) {
+            double elMs = round((CFAbsoluteTimeGetCurrent() - t0) * 10000.0) / 10.0;
+            return buf_store_json(@{ @"ok": @NO, @"error": @"timeout", @"elapsedMs": @(elMs) });
+        }
+
         g_snapshot_cache[snapId] = cacheForSnap;
         [g_snapshot_order addObject:snapId];
         if (g_snapshot_order.count > 12) {
@@ -913,13 +1012,20 @@ uint64_t bgcua_sys_ax_read_text(
     int32_t max_chars
 ) {
     @autoreleasepool {
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
         NSString *winTitle = nsstr_from_slice(title_ptr, title_len);
         NSString *scope = nsstr_from_slice(scope_ptr, scope_len);
         if (scope.length == 0) scope = @"content";
         if (max_chars < 1) max_chars = 1;
 
         AXUIElementRef axWin = ax_find_window(wid, pid, winTitle);
-        if (!axWin) return 0;
+        if (!axWin) {
+            if (bg_deadline_expired()) {
+                double elMs = round((CFAbsoluteTimeGetCurrent() - t0) * 10000.0) / 10.0;
+                return buf_store_json(@{ @"ok": @NO, @"error": @"timeout", @"elapsedMs": @(elMs) });
+            }
+            return 0;
+        }
         AXUIElementRef root = [scope isEqualToString:@"window"] ? (CFRetain(axWin), axWin) : ax_find_content_root(axWin);
         CFRelease(axWin);
 
@@ -939,6 +1045,7 @@ uint64_t bgcua_sys_ax_read_text(
         __block NSInteger count = 0;
         __block int walked = 0;
         __block BOOL truncated = NO;
+        __block BOOL timedOut = NO;
 
         void (^flush)(void) = ^{
             if (line.length == 0) return;
@@ -957,7 +1064,8 @@ uint64_t bgcua_sys_ax_read_text(
         __block void (^walk)(AXUIElementRef, int);
         __weak __block void (^weakWalk)(AXUIElementRef, int);
         walk = ^(AXUIElementRef el, int depth) {
-            if (truncated || depth > 80) return;
+            if (timedOut || truncated || depth > 80) return;
+            if (bg_deadline_expired()) { timedOut = YES; return; }
             walked++;
             if (count >= max_chars || walked > 40000) { truncated = YES; return; }
 
@@ -1001,6 +1109,11 @@ uint64_t bgcua_sys_ax_read_text(
         walk(root, 0);
         flush();
         CFRelease(root);
+
+        if (timedOut || bg_deadline_expired()) {
+            double elMs = round((CFAbsoluteTimeGetCurrent() - t0) * 10000.0) / 10.0;
+            return buf_store_json(@{ @"ok": @NO, @"error": @"timeout", @"elapsedMs": @(elMs) });
+        }
 
         NSString *fullText = [lines componentsJoinedByString:@"\n"];
         BOOL wasTruncated = truncated || ((NSInteger)fullText.length > max_chars);
@@ -1084,13 +1197,15 @@ uint64_t bgcua_sys_ax_find_live(
 
         __block int matchIndex = 0;
         __block int walked = 0;
+        __block BOOL timedOut = NO;
         __block AXUIElementRef foundEl = NULL;
         __block NSDictionary *foundInfo = nil;
 
         __block void (^walk)(AXUIElementRef, int);
         __weak __block void (^weakWalk)(AXUIElementRef, int);
         walk = ^(AXUIElementRef el, int depth) {
-            if (foundEl != NULL || depth > 28 || walked > 6000) return;
+            if (timedOut || foundEl != NULL || depth > 28 || walked > 6000) return;
+            if (bg_deadline_expired()) { timedOut = YES; return; }
             walked++;
             NSDictionary *attrs = ax_copy_multiple(el, walkAttrs);
             NSString *r = [attrs[(NSString *)kAXRoleAttribute] isKindOfClass:[NSString class]]
@@ -1167,6 +1282,9 @@ uint64_t bgcua_sys_ax_find_live(
         CFRelease(root);
 
         if (!foundEl) {
+            if (timedOut || bg_deadline_expired()) {
+                return buf_store_json(@{ @"found": @NO, @"timeout": @YES });
+            }
             return buf_store_json(@{ @"found": @NO });
         }
         uint64_t h = ax_retain_handle(foundEl);
@@ -1971,12 +2089,13 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
             contentErr = error;
             contentDone = YES;
         }];
-        CFAbsoluteTime contentDeadline = CFAbsoluteTimeGetCurrent() + 10.0;
+        CFAbsoluteTime contentDeadline = CFAbsoluteTimeGetCurrent() + bg_deadline_remaining_sec(10.0);
         while (!contentDone && CFAbsoluteTimeGetCurrent() < contentDeadline) {
             [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
         }
         if (!contentDone) {
-            return buf_store_json(@{ @"ok": @NO, @"error": @"ScreenCaptureKit timed out listing shareable windows" });
+            double elMs = round((CFAbsoluteTimeGetCurrent() - t0) * 10000.0) / 10.0;
+            return buf_store_json(@{ @"ok": @NO, @"error": @"timeout", @"message": @"ScreenCaptureKit timed out listing shareable windows", @"elapsedMs": @(elMs) });
         }
 
         if (contentErr || !shareable) {
@@ -2018,14 +2137,19 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
             capErr = error;
             capDone = YES;
         }];
-        CFAbsoluteTime capDeadline = CFAbsoluteTimeGetCurrent() + 1.5;
+        CFAbsoluteTime capDeadline = CFAbsoluteTimeGetCurrent() + bg_deadline_remaining_sec(1.5);
         while (!capDone && CFAbsoluteTimeGetCurrent() < capDeadline) {
             [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
         }
 
         // Fast fallback on macOS versions where SCScreenshotManager stalls in headless/CLI subshells:
         // `/usr/sbin/screencapture -l <wid> -o -x` captures the exact occluded window in ~50ms with zero focus change!
+        BOOL scTimedOut = NO;
         if (!cgImage) {
+            if (bg_deadline_expired()) {
+                double elMs = round((CFAbsoluteTimeGetCurrent() - t0) * 10000.0) / 10.0;
+                return buf_store_json(@{ @"ok": @NO, @"error": @"timeout", @"message": @"Window capture timed out", @"elapsedMs": @(elMs) });
+            }
             NSString *tmpPath = [NSString stringWithFormat:@"/tmp/bgcua-sc-%u-%u.png", wid, arc4random()];
             NSString *widArg = [NSString stringWithFormat:@"%u", wid];
             char *argv[] = {
@@ -2042,8 +2166,10 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
             pid_t scPid = 0;
             if (posix_spawn(&scPid, "/usr/sbin/screencapture", &fa, NULL, argv, environ) == 0) {
                 int st = 0;
-                waitpid(scPid, &st, 0);
-                if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+                CFAbsoluteTime procDeadline = CFAbsoluteTimeGetCurrent() + bg_deadline_remaining_sec(8.0);
+                if (!bg_waitpid_timeout(scPid, &st, procDeadline)) {
+                    scTimedOut = YES;
+                } else if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
                     NSURL *tmpUrl = [NSURL fileURLWithPath:tmpPath];
                     CGImageSourceRef srcImg = CGImageSourceCreateWithURL((__bridge CFURLRef)tmpUrl, NULL);
                     if (srcImg) {
@@ -2076,6 +2202,11 @@ uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len,
             }
             posix_spawn_file_actions_destroy(&fa);
             [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+        }
+
+        if (scTimedOut) {
+            double elMs = round((CFAbsoluteTimeGetCurrent() - t0) * 10000.0) / 10.0;
+            return buf_store_json(@{ @"ok": @NO, @"error": @"timeout", @"message": @"screencapture subprocess timed out", @"elapsedMs": @(elMs) });
         }
 
         if (capErr || !cgImage) {
@@ -2262,6 +2393,7 @@ static NSDictionary<NSNumber *, NSString *> *bg_chromium_wid_profiles(NSDictiona
     NSMutableDictionary<NSNumber *, NSString *> *out = [NSMutableDictionary dictionary];
     NSMutableSet<NSNumber *> *seenPids = [NSMutableSet set];
     for (NSNumber *pidNum in appMeta) {
+        if (bg_deadline_expired()) break;
         NSArray<NSString *> *meta = appMeta[pidNum];
         if (meta.count < 2) continue;
         const BgBrowserSpec *spec = bg_spec_for_bundle(meta[1]);
@@ -2281,7 +2413,7 @@ static NSDictionary<NSNumber *, NSString *> *bg_chromium_wid_profiles(NSDictiona
 
         AXUIElementRef appEl = AXUIElementCreateApplication([pidNum intValue]);
         if (!appEl) continue;
-        AXUIElementSetMessagingTimeout(appEl, 0.3f);
+        bg_apply_ax_timeout(appEl, 0.3f);
         CFTypeRef winsRef = NULL;
         if (AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
             for (id wObj in (__bridge_transfer NSArray *)winsRef) {
@@ -2346,6 +2478,16 @@ static pid_t g_osa_target_pid = 0;
 static ComponentInstance g_osa_ci = NULL;
 static OSASendUPP g_osa_send_upp = NULL;
 
+static SInt32 bg_clamped_ae_timeout_ticks(SInt32 requestedTicks) {
+    if (t_op_deadline <= 0.0) return requestedTicks;
+    double rem = t_op_deadline - CFAbsoluteTimeGetCurrent();
+    if (rem <= 0.0) return 0;
+    SInt32 remTicks = (SInt32)(rem * 60.0);
+    if (remTicks < 15) remTicks = 15;
+    if (requestedTicks > 0 && requestedTicks < remTicks) return requestedTicks;
+    return remTicks;
+}
+
 static OSErr bg_osa_pid_send_proc(
     const AppleEvent *theAppleEvent,
     AppleEvent *reply,
@@ -2357,6 +2499,10 @@ static OSErr bg_osa_pid_send_proc(
     SRefCon refcon
 ) {
     (void)sendPriority; (void)idleProc; (void)filterProc; (void)refcon;
+    SInt32 effTicks = bg_clamped_ae_timeout_ticks(timeOutInTicks);
+    if (t_op_deadline > 0.0 && effTicks <= 0) {
+        return errAETimeout;
+    }
     if (g_osa_target_pid > 0) {
         // Leave local scripting-addition events (kCurrentProcess) untouched; redirect all external app events to g_osa_target_pid.
         BOOL isSelf = NO;
@@ -2379,33 +2525,37 @@ static OSErr bg_osa_pid_send_proc(
                     AEPutAttributeDesc(&patched, keyAddressAttr, &pidAddr);
                     AEDisposeDesc(&pidAddr);
                 }
-                OSErr err = AESendMessage(&patched, reply, sendMode, timeOutInTicks);
+                OSErr err = AESendMessage(&patched, reply, sendMode, effTicks);
                 AEDisposeDesc(&patched);
                 return err;
             }
         }
     }
-    return AESendMessage(theAppleEvent, reply, sendMode, timeOutInTicks);
+    return AESendMessage(theAppleEvent, reply, sendMode, effTicks);
+}
+
+static BOOL bg_lock_as_mu_bounded(void) {
+    if (t_op_deadline <= 0.0) {
+        pthread_mutex_lock(&g_as_mu);
+        return YES;
+    }
+    while (pthread_mutex_trylock(&g_as_mu) != 0) {
+        if (bg_deadline_expired()) return NO;
+        usleep(10000);
+    }
+    return YES;
 }
 
 static NSAppleEventDescriptor *bg_run_applescript_for_pid(NSString *source, pid_t targetPid, NSString **outErr) {
-    if (targetPid <= 0) {
-        pthread_mutex_lock(&g_as_mu);
-        NSAppleScript *script = [[NSAppleScript alloc] initWithSource:source];
-        NSDictionary *errDict = nil;
-        NSAppleEventDescriptor *res = [script executeAndReturnError:&errDict];
-        pthread_mutex_unlock(&g_as_mu);
-        if (errDict) {
-            if (outErr) {
-                NSString *msg = errDict[NSAppleScriptErrorMessage] ?: [errDict description];
-                *outErr = msg;
-            }
-            return nil;
-        }
-        return res;
+    if (bg_deadline_expired()) {
+        if (outErr) *outErr = @"timeout";
+        return nil;
     }
 
-    pthread_mutex_lock(&g_as_mu);
+    if (!bg_lock_as_mu_bounded()) {
+        if (outErr) *outErr = @"timeout";
+        return nil;
+    }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     if (!g_osa_ci) {
@@ -2417,11 +2567,23 @@ static NSAppleEventDescriptor *bg_run_applescript_for_pid(NSString *source, pid_
     }
 #pragma clang diagnostic pop
     if (!g_osa_ci) {
+        if (targetPid <= 0) {
+            NSAppleScript *script = [[NSAppleScript alloc] initWithSource:source];
+            NSDictionary *errDict = nil;
+            NSAppleEventDescriptor *res = [script executeAndReturnError:&errDict];
+            pthread_mutex_unlock(&g_as_mu);
+            if (errDict) {
+                if (outErr) *outErr = errDict[NSAppleScriptErrorMessage] ?: [errDict description];
+                return nil;
+            }
+            return res;
+        }
         pthread_mutex_unlock(&g_as_mu);
-        return bg_run_applescript_for_pid(source, 0, outErr);
+        if (outErr) *outErr = @"OSA component unavailable";
+        return nil;
     }
 
-    g_osa_target_pid = targetPid;
+    g_osa_target_pid = targetPid > 0 ? targetPid : 0;
     NSData *utf8 = [source dataUsingEncoding:NSUTF8StringEncoding];
     AEDesc srcDesc;
     memset(&srcDesc, 0, sizeof(srcDesc));
@@ -3339,6 +3501,7 @@ static NSDictionary *bg_resolve_profile_entry(const BgBrowserSpec *spec, NSStrin
 
 static BOOL bg_wait_for_load(const BgBrowserSpec *spec, pid_t pid, uint32_t wid, NSString *asWinId, NSString *tabId, int64_t timeoutMs) {
     CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + ((double)MAX(500, timeoutMs) / 1000.0);
+    if (t_op_deadline > 0.0 && t_op_deadline < deadline) deadline = t_op_deadline;
     NSString *appName = [NSString stringWithUTF8String:spec->name];
     int consecutiveAsFails = 0;
     while (CFAbsoluteTimeGetCurrent() < deadline) {
