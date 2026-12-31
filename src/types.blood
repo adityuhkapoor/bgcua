@@ -83,6 +83,8 @@ pub struct ActionRequest {
     pub width: Option<f64>,
     pub height: Option<f64>,
     pub max_chars: Option<i32>,
+    pub assert_kind: Option<str>,
+    pub expected: Option<str>,
 }
 
 pub fn ActionRequest.new(op: str) -> ActionRequest {
@@ -128,6 +130,8 @@ pub fn ActionRequest.new(op: str) -> ActionRequest {
         width: .None,
         height: .None,
         max_chars: .None,
+        assert_kind: .None,
+        expected: .None,
     }
 }
 
@@ -439,6 +443,9 @@ pub fn push_outcome_json(mut out: std.bytes.Bytes, o: ActionOutcome) {
         push_json_bool(mut out, fl)
     }
     if o.error_code is .Some(ec) {
+        if ec == "timeout" {
+            out.push_str(",\"error\":\"timeout\"")
+        }
         out.push_str(",\"errorCode\":")
         push_json_str(mut out, ec)
     }
@@ -529,6 +536,11 @@ pub fn parse_action_request(v: std.json.Value, forced_op: Option<str>) -> Option
     req.width = jf64(v, "width")
     req.height = jf64(v, "height")
     req.max_chars = ji32(v, "maxChars")
+    req.assert_kind = match jstr(v, "kind") {
+        .Some(k) => .Some(k),
+        .None => jstr(v, "assertion"),
+    }
+    req.expected = jstr(v, "expected")
     .Some(req)
 }
 

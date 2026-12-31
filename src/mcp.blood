@@ -3,7 +3,7 @@ namespace bgcua.mcp
 pub const SERVER_NAME: str = "bgcua"
 pub const SERVER_VERSION: str = "2.0.0"
 
-// 14-tool zero-extension MCP tools/list schema (multi-browser, multi-profile, alternative-tab, zero-leak vcard vault)
+// 15-tool zero-extension MCP tools/list schema (multi-browser, multi-profile, alternative-tab, fanout, zero-leak vcard vault)
 pub const TOOLS_SCHEMA_JSON: str = r#"[
   {
     "name": "bgcua_profiles",
@@ -76,7 +76,8 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "titleContains": {"type": "string"},
         "tabId": {"type": "string", "description": "Optional tab ID to read a specific (including non-active) tab"},
         "scope": {"type": "string", "enum": ["content", "window"]},
-        "maxChars": {"type": "integer", "description": "Default 20000"}
+        "maxChars": {"type": "integer", "description": "Default 20000"},
+        "timeoutMs": {"type": "integer", "description": "Bounded deadline in ms, default 15000"}
       }
     }
   },
@@ -102,7 +103,8 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "profile": {"type": "string", "description": "Filter by browser profile name substring"},
         "titleContains": {"type": "string", "description": "Filter by window title substring"},
         "pid": {"type": "integer", "description": "Filter by process ID"},
-        "includeEmptyTitles": {"type": "boolean", "description": "Include untitled standard windows (default false)"}
+        "includeEmptyTitles": {"type": "boolean", "description": "Include untitled standard windows (default false)"},
+        "timeoutMs": {"type": "integer", "description": "Bounded deadline in ms, default 15000"}
       }
     }
   },
@@ -121,7 +123,8 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "interactiveOnly": {"type": "boolean"},
         "filter": {"type": "string", "description": "Pipe-separated case-insensitive filter (e.g. 'Sign|Enable|Close')"},
         "maxDepth": {"type": "integer"},
-        "maxNodes": {"type": "integer"}
+        "maxNodes": {"type": "integer"},
+        "timeoutMs": {"type": "integer", "description": "Bounded deadline in ms, default 15000"}
       }
     }
   },
@@ -137,7 +140,8 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "profile": {"type": "string"},
         "titleContains": {"type": "string"},
         "outPath": {"type": "string"},
-        "maxWidth": {"type": "integer", "description": "Default 1280"}
+        "maxWidth": {"type": "integer", "description": "Default 1280"},
+        "timeoutMs": {"type": "integer", "description": "Bounded deadline in ms, default 15000"}
       }
     }
   },
@@ -176,7 +180,8 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "modifiers": {"type": "array", "items": {"type": "string"}},
         "files": {"type": "array", "items": {"type": "string"}, "description": "Local file paths to attach for op=upload"},
         "path": {"description": "Menu path for op=menu as an array of titles (e.g. [\"Go\", \"Go to Folder...\"]) or a '>'-delimited string"},
-        "delivery": {"type": "string", "enum": ["auto", "ax", "event"]}
+        "delivery": {"type": "string", "enum": ["auto", "ax", "event"]},
+        "timeoutMs": {"type": "integer", "description": "Bounded deadline in ms, default 15000"}
       }
     }
   },
@@ -204,7 +209,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_batch",
-    "description": "Execute a deterministic multi-step background UI sequence (open, navigate, text, close, press, select, fill, wait_for, wait_gone, tree, capture, key, scroll, click_at, menu, sleep) in ONE tool call with zero LLM round trips and zero cursor/focus stealing. Steps after an open automatically target the window (and tabId in mode='tab') it created.",
+    "description": "Execute a deterministic multi-step background UI sequence (open, navigate, text, close, press, select, fill, wait_for, wait_gone, assert, tree, capture, key, scroll, click_at, menu, sleep) in ONE tool call with zero LLM round trips and zero cursor/focus stealing. Steps after an open automatically target the window (and tabId in mode='tab') it created. assert supports kind in ['text_contains','url_contains','element_exists','element_gone'] with polling and timeoutMs.",
     "inputSchema": {
       "type": "object",
       "required": ["steps"],
@@ -220,6 +225,25 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
           "type": "array",
           "items": {"type": "object"}
         }
+      }
+    }
+  },
+  {
+    "name": "bgcua_fanout",
+    "description": "Open, extract (text, title, or none), and cleanly close multiple URLs in one call with per-URL bounded timeoutMs. Returns structured {ok, total, succeeded, failed, elapsedMs, results:[{url, ok, elapsedMs, text, truncated, error, message}]}.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["urls"],
+      "properties": {
+        "urls": {"type": "array", "items": {"type": "string"}},
+        "extract": {"type": "string", "enum": ["text", "title", "none"], "description": "Default 'text'"},
+        "maxChars": {"type": "integer", "description": "Default 4000"},
+        "timeoutMs": {"type": "integer", "description": "Per-URL bounded deadline in ms, default 15000"},
+        "browser": {"type": "string"},
+        "profile": {"type": "string"},
+        "mode": {"type": "string", "enum": ["window", "tab"]},
+        "wid": {"type": "integer", "description": "Target window ID when mode='tab'"},
+        "keepOpen": {"type": "boolean", "description": "Default false (closes every opened window/tab)"}
       }
     }
   },
@@ -311,16 +335,27 @@ pub fn dispatch_tool(
         }
 
         "bgcua_windows" => {
+            let timer = std.time.Timer.start()
+            let tmo = bgcua.ops.effective_timeout_ms(bgcua.types.ji64(args, "timeoutMs"), bgcua.ops.DEFAULT_OP_TIMEOUT_MS)
+            bgcua.macos.MacSys.set_deadline(tmo)
+            defer bgcua.macos.MacSys.set_deadline(0i64)
             let app = bgcua.types.jstr(args, "app")
             let profile = bgcua.types.jstr(args, "profile")
             let title = bgcua.types.jstr(args, "titleContains")
             let pid = bgcua.types.ji32(args, "pid")
             let include_empty = bgcua.types.jbool(args, "includeEmptyTitles") ?? false
             let wins = bgcua.windows.list_windows(app, profile, title, pid, include_empty)
+            if bgcua.macos.MacSys.deadline_expired() != 0i32 || timer.elapsed_ms().to_i64() >= tmo {
+                return bgcua.ops.timeout_json(timer.elapsed_ns().to_f64() / 1000000.0, "timeout after ${tmo}ms")
+            }
             bgcua.types.encode_windows_json(wins)
         }
 
         "bgcua_tree" => {
+            let timer = std.time.Timer.start()
+            let tmo = bgcua.ops.effective_timeout_ms(bgcua.types.ji64(args, "timeoutMs"), bgcua.ops.DEFAULT_OP_TIMEOUT_MS)
+            bgcua.macos.MacSys.set_deadline(tmo)
+            defer bgcua.macos.MacSys.set_deadline(0i64)
             let sel = bgcua.types.WindowSelector {
                 wid: bgcua.types.ju32(args, "wid"),
                 pid: bgcua.types.ji32(args, "pid"),
@@ -329,6 +364,9 @@ pub fn dispatch_tool(
                 title_contains: bgcua.types.jstr(args, "titleContains"),
             }
             let .Some(win) = bgcua.windows.resolve(sel) else {
+                if bgcua.macos.MacSys.deadline_expired() != 0i32 || timer.elapsed_ms().to_i64() >= tmo {
+                    return bgcua.ops.timeout_json(timer.elapsed_ns().to_f64() / 1000000.0, "timeout after ${tmo}ms")
+                }
                 return "{\"ok\":false,\"error\":\"Window not found\"}"
             }
             let scope = bgcua.types.jstr(args, "scope") ?? "content"
@@ -339,8 +377,20 @@ pub fn dispatch_tool(
             match bgcua.macos.take_buf(bgcua.macos.MacSys.ax_tree(
                 win.wid, win.pid, win.title, scope, io_flag, filter, max_depth, max_nodes,
             )) {
-                .Some(tree_json) => bgcua.redact.redact_tree_json(tree_json),
-                .None => "{\"ok\":false,\"error\":\"AX tree failed for wid ${win.wid}\"}",
+                .Some(tree_json) => {
+                    if bgcua.ops.is_timeout_json_obj(tree_json) {
+                        bgcua.ops.timeout_json(timer.elapsed_ns().to_f64() / 1000000.0, "timeout after ${tmo}ms")
+                    } else {
+                        bgcua.redact.redact_tree_json(tree_json)
+                    }
+                }
+                .None => {
+                    if bgcua.macos.MacSys.deadline_expired() != 0i32 || timer.elapsed_ms().to_i64() >= tmo {
+                        bgcua.ops.timeout_json(timer.elapsed_ns().to_f64() / 1000000.0, "timeout after ${tmo}ms")
+                    } else {
+                        "{\"ok\":false,\"error\":\"AX tree failed for wid ${win.wid}\"}"
+                    }
+                }
             }
         }
 
@@ -398,6 +448,8 @@ pub fn dispatch_tool(
             let outcomes = bgcua.executor.run_batch(mut state, steps, .Some(default_target), default_tab_id, stop_on_error)
             bgcua.types.encode_outcomes_json(outcomes)
         }
+
+        "bgcua_fanout" => bgcua.ops.run_fanout(mut state, args),
 
         "bgcua_vcard_seal" => bgcua.vcard_vault.mcp_vcard_seal(args),
 

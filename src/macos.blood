@@ -7,6 +7,8 @@ pub shareable extern service MacSys {
     fn buf_free(handle: u64) = "bgcua_sys_buf_free";
 
     // Misc helpers
+    fn set_deadline(timeout_ms: i64) = "bgcua_sys_set_deadline";
+    fn deadline_expired() -> i32 = "bgcua_sys_deadline_expired";
     fn is_executable(path: [u8]) -> i32 = "bgcua_sys_is_executable";
     fn mime_type_for_path(path: [u8]) -> u64 = "bgcua_sys_mime_type_for_path";
     fn tab_act_js(op: [u8], val: [u8]) -> u64 = "bgcua_sys_tab_act_js";
