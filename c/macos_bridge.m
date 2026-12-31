@@ -1357,8 +1357,7 @@ uint64_t bgcua_sys_ax_press(uint64_t el_handle) {
         NSArray<NSString *> *preferred = @[
             (NSString *)kAXPressAction,
             (NSString *)kAXConfirmAction,
-            (NSString *)kAXPickAction,
-            (NSString *)kAXShowMenuAction
+            (NSString *)kAXPickAction
         ];
         for (NSString *act in preferred) {
             if ([actions containsObject:act]) {
@@ -4247,7 +4246,19 @@ uint64_t bgcua_sys_tab_act(
             @"    return null;"
             @"  };"
             @"  if (op === 'scroll') { window.scrollBy(-dx, -dy); return JSON.stringify({ok: true, method: 'js_scroll', scrollY: Math.round(window.scrollY)}); }"
-            @"  if (op === 'click_at') { const el = document.elementFromPoint(vx, vy); if (!el) return JSON.stringify({ok: false, error: 'no element at point'}); el.focus?.(); el.click(); return JSON.stringify({ok: true, method: 'js_click_at', tag: el.tagName}); }"
+            @"  if (op === 'click_at') {"
+            @"    const raw = document.elementFromPoint(vx, vy);"
+            @"    if (!raw) return JSON.stringify({ok: false, error: 'no element at point'});"
+            @"    const el = (raw.closest && raw.closest('button, a, [role=button], input, label, select, textarea')) || raw;"
+            @"    el.focus?.();"
+            @"    const opts = {bubbles: true, cancelable: true, composed: true, view: window, clientX: vx, clientY: vy, button: 0, buttons: 1};"
+            @"    el.dispatchEvent(new PointerEvent('pointerdown', opts));"
+            @"    el.dispatchEvent(new MouseEvent('mousedown', opts));"
+            @"    el.dispatchEvent(new PointerEvent('pointerup', {...opts, buttons: 0}));"
+            @"    el.dispatchEvent(new MouseEvent('mouseup', {...opts, buttons: 0}));"
+            @"    if (typeof el.click === 'function') el.click(); else el.dispatchEvent(new MouseEvent('click', {...opts, buttons: 0}));"
+            @"    return JSON.stringify({ok: true, method: 'js_click_at', tag: el.tagName});"
+            @"  }"
             @"  if (op === 'key') {"
             @"    const el = document.activeElement || document.body;"
             @"    const k = keyName.toLowerCase() === 'return' || keyName.toLowerCase() === 'enter' ? 'Enter' : keyName;"
