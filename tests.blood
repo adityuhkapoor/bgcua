@@ -637,3 +637,190 @@ test "vcard vault zero plaintext on disk, biometric gate, merchant lock, spend l
         assert bio_av >= 0i32 && bio_av <= 2i32
     }
 }
+
+test "windows zero-console launcher strictly uses hidden wscript/CREATE_NO_WINDOW and self-cleaning lifecycle" {
+    let cfg = bgcua.win_bridge.WinBridgeConfig.new("text")
+    cfg.task_name = "my task; evil & test"
+    cfg.session_user = .Some("dad")
+    cfg.browser = .Some("edge")
+    cfg.title_contains = .Some("Order \"Status\"")
+    cfg.url_contains = .Some("example.com")
+    cfg.max_chars = 8000i32
+    cfg.timeout_ms = 12000i64
+
+    let spec = bgcua.win_bridge.build_launcher_spec(cfg, "abc123")
+    let (valid, reason) = bgcua.win_bridge.verify_launcher_invariants(spec)
+    assert valid
+    assert reason == "ok"
+    assert spec.creation_flags == 0x08000000u32
+    assert spec.vbs_window_style == 0i32
+    assert spec.vbs_source.contains("CreateObject(\"WScript.Shell\")")
+    assert spec.vbs_source.contains(", 0, True)")
+    assert spec.vbs_source.contains("DeleteFile WScript.ScriptFullName, True")
+    assert spec.schtasks_create_cmd.contains("wscript.exe //B //NoLogo")
+    assert spec.schtasks_create_cmd.contains("/RU \"dad\" /IT")
+    assert spec.task_name.starts_with("bgcua-")
+    assert !spec.task_name.contains(";")
+    assert !spec.task_name.contains("&")
+
+    // Self-cleaning lifecycle invariants: stop + unregister task + remove temp files inside finally block
+    assert spec.cleanup_cmd.contains("Stop-ScheduledTask")
+    assert spec.cleanup_cmd.contains("Unregister-ScheduledTask")
+    assert spec.cleanup_cmd.contains("Remove-Item")
+    assert spec.cleanup_cmd.contains(spec.vbs_path)
+    assert spec.cleanup_cmd.contains(spec.script_path)
+    assert spec.cleanup_cmd.contains(spec.result_path)
+    assert spec.cleanup_cmd.contains(spec.log_path)
+    assert spec.ssh_orchestration_ps.contains("try {")
+    assert spec.ssh_orchestration_ps.contains("} finally {")
+    assert spec.ssh_orchestration_ps.contains("WIN_BG_TIMEOUT")
+
+    // Validator MUST reject raw visible console launchers and accept hidden wscript launchers
+    assert bgcua.win_bridge.is_valid_hidden_launcher_cmd(spec.schtasks_create_cmd)
+    assert bgcua.win_bridge.is_valid_hidden_launcher_cmd("C:\\Windows\\System32\\wscript.exe //B //NoLogo \"C:\\Temp\\run.vbs\"")
+    assert !bgcua.win_bridge.is_valid_hidden_launcher_cmd("schtasks /Create /F /TN test /SC ONCE /ST 23:59 /TR \"powershell.exe -File C:\\Temp\\a.ps1\"")
+    assert !bgcua.win_bridge.is_valid_hidden_launcher_cmd("powershell.exe -NoProfile -Command Get-Date")
+    assert !bgcua.win_bridge.is_valid_hidden_launcher_cmd("pwsh.exe -File script.ps1")
+    assert !bgcua.win_bridge.is_valid_hidden_launcher_cmd("cmd.exe /c echo hi")
+    assert !bgcua.win_bridge.is_valid_hidden_launcher_cmd("wscript.exe C:\\Temp\\run.vbs") // missing //B //NoLogo
+    assert !bgcua.win_bridge.is_valid_hidden_launcher_cmd("wscript.exe //B //NoLogo \"C:\\Temp\\run.vbs\" -WindowStyle Normal")
+
+    // Injection escaping & CREATE_NO_WINDOW spec JSON
+    assert bgcua.win_bridge.escape_vbs_str("a\"b\r\nc") == "a\"\"bc"
+    assert bgcua.win_bridge.escape_ps_argv_arg("Order \"Status\"") == "Order \\\"Status\\\""
+    // build_hidden_vbs doubles every " once, producing valid VBScript literal for -TitleContains "Order \"Status\""
+    assert spec.vbs_source.contains("-TitleContains \"\"Order \\\"\"Status\\\"\"\"\"")
+    assert spec.vbs_source.contains("-File \"\"${spec.script_path}\"\"")
+    assert !spec.vbs_source.contains("\"\"\"\"\"\"")
+    assert bgcua.win_bridge.escape_ps_single("dad's pc") == "dad''s pc"
+    assert !bgcua.win_bridge.is_safe_win_path("C:\\Temp\\..\\evil")
+    assert !bgcua.win_bridge.is_safe_win_path("C:\\Temp;whoami")
+    assert bgcua.win_bridge.is_safe_win_path("C:\\ProgramData\\bgcua\\tmp")
+
+    let cnw = bgcua.win_bridge.build_create_no_window_spec("wscript.exe", "[\"//B\",\"//NoLogo\"]")
+    let cnw_p = std.json.Value.parse(cnw)?
+    assert (bgcua.types.ji64(cnw_p, "creationFlags") ?? 0i64) == 134217728i64
+    assert (bgcua.types.ji64(cnw_p, "windowStyle") ?? -1i64) == 0i64
+    assert (bgcua.types.jbool(cnw_p, "showWindow") ?? true) == false
+    assert (bgcua.types.jbool(cnw_p, "createNoWindow") ?? false) == true
+
+    // Encoded spec JSON roundtrips cleanly and reports ok=true
+    let encoded = bgcua.win_bridge.encode_launcher_spec_json(spec)
+    let parsed = std.json.Value.parse(encoded)?
+    assert (bgcua.types.jbool(parsed, "ok") ?? false) == true
+    assert (bgcua.types.ji64(parsed, "vbsWindowStyle") ?? -1i64) == 0i64
+}
+
+test "windows foreground guard classifies before_hwnd != after_hwnd and redacts output" {
+    // Clean: unchanged foreground HWND
+    let clean = bgcua.win_bridge.WinFgSnapshot {
+        before_hwnd: 1001u64, before_pid: 100u32,
+        after_hwnd: 1001u64, after_pid: 100u32,
+        target_hwnd: 2002u64, target_pid: 200u32,
+    }
+    assert bgcua.win_bridge.classify_win_foreground_leak(clean).is_none()
+
+    // Clean: both zero (locked / headless)
+    let locked = bgcua.win_bridge.WinFgSnapshot {
+        before_hwnd: 0u64, before_pid: 0u32,
+        after_hwnd: 0u64, after_pid: 0u32,
+        target_hwnd: 2002u64, target_pid: 200u32,
+    }
+    assert bgcua.win_bridge.classify_win_foreground_leak(locked).is_none()
+
+    // Leak 1: target window activated
+    let act = bgcua.win_bridge.WinFgSnapshot {
+        before_hwnd: 1001u64, before_pid: 100u32,
+        after_hwnd: 2002u64, after_pid: 200u32,
+        target_hwnd: 2002u64, target_pid: 200u32,
+    }
+    let r1 = bgcua.win_bridge.classify_win_foreground_leak(act)
+    assert r1 is .Some(l) && l.kind == "target_window_activated"
+
+    // Leak 2: target process took foreground via another HWND
+    let proc_fg = bgcua.win_bridge.WinFgSnapshot {
+        before_hwnd: 1001u64, before_pid: 100u32,
+        after_hwnd: 2999u64, after_pid: 200u32,
+        target_hwnd: 2002u64, target_pid: 200u32,
+    }
+    let r2 = bgcua.win_bridge.classify_win_foreground_leak(proc_fg)
+    assert r2 is .Some(l) && l.kind == "target_process_foregrounded"
+
+    // Leak 3: any other foreground HWND change still caught loudly
+    let any_chg = bgcua.win_bridge.WinFgSnapshot {
+        before_hwnd: 1001u64, before_pid: 100u32,
+        after_hwnd: 3003u64, after_pid: 300u32,
+        target_hwnd: 2002u64, target_pid: 200u32,
+    }
+    let r3 = bgcua.win_bridge.classify_win_foreground_leak(any_chg)
+    assert r3 is .Some(l) && l.kind == "foreground_hwnd_changed"
+
+    // guard_win_outcome fails loudly with FOREGROUND_LEAK_DETECTED and still redacts PAN
+    let leaked_out = bgcua.win_bridge.check_fg_json(
+        "{\"op\":\"text\",\"method\":\"uia_readonly\",\"ok\":true,\"beforeHwnd\":1001,\"afterHwnd\":2002,\"beforePid\":100,\"afterPid\":200,\"targetHwnd\":2002,\"targetPid\":200,\"text\":\"Card 4111 1111 1111 1111\"}",
+    )
+    assert !leaked_out.ok
+    assert leaked_out.foreground_leak == .Some(true)
+    assert leaked_out.error_code == .Some("FOREGROUND_LEAK_DETECTED")
+    assert leaked_out.text is .Some(t) && t.contains("[REDACTED_PAN_••••1111]") && !t.contains("4111 1111")
+    let leak_json = bgcua.types.encode_outcome_json(leaked_out)
+    assert leak_json.contains("\"target_window_activated\"")
+    assert leak_json.contains("\"action\":\"FILE_BGCUA_PR\"")
+
+    // Clean check_fg_json keeps ok=true and redacts sensitive text
+    let ok_out = bgcua.win_bridge.check_fg_json(
+        "{\"op\":\"text\",\"method\":\"cdp_ws\",\"ok\":true,\"beforeHwnd\":1001,\"afterHwnd\":1001,\"text\":\"Authorization: Bearer secret_abc_123\"}",
+    )
+    assert ok_out.ok
+    assert ok_out.foreground_leak == .Some(false)
+    assert ok_out.error_code.is_none()
+    assert ok_out.text is .Some(t) && t.contains("[REDACTED_TOKEN]") && !t.contains("secret_abc_123")
+}
+
+test "windows cdp target filtering, loopback enforcement, and eval payload" {
+    assert bgcua.win_bridge.is_safe_cdp_ws_url("ws://127.0.0.1:9222/devtools/page/ABC")
+    assert bgcua.win_bridge.is_safe_cdp_ws_url("ws://localhost:9222/devtools/page/ABC")
+    assert bgcua.win_bridge.is_safe_cdp_ws_url("ws://[::1]:9222/devtools/page/ABC")
+    assert !bgcua.win_bridge.is_safe_cdp_ws_url("ws://evil.example.com:9222/devtools/page/ABC")
+    assert !bgcua.win_bridge.is_safe_cdp_ws_url("wss://127.0.0.1:9222/devtools/page/ABC")
+    assert !bgcua.win_bridge.is_safe_cdp_ws_url("")
+
+    let raw = r#"[
+      {"id":"bg1","type":"service_worker","title":"SW","url":"https://app.example.com/sw.js","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/page/bg1"},
+      {"id":"ext1","type":"page","title":"Extension","url":"chrome-extension://abcdef/popup.html","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/page/ext1"},
+      {"id":"remote1","type":"page","title":"Remote","url":"https://example.com","webSocketDebuggerUrl":"ws://10.0.0.5:9222/devtools/page/r1"},
+      {"id":"blank1","type":"page","title":"New Tab","url":"about:blank","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/page/blank1"},
+      {"id":"page1","type":"page","title":"Order Dashboard","url":"https://shop.example.com/orders","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/page/page1"},
+      {"id":"page2","type":"page","title":"Docs","url":"https://docs.example.com","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/page/page2"}
+    ]"#
+
+    let targets = bgcua.win_bridge.parse_cdp_targets(raw, 9222u16)
+    assert targets.len() == 6u64
+
+    let safe = bgcua.win_bridge.filter_cdp_targets(targets, .None, .None)
+    assert safe.len() == 3u64 // blank1, page1, page2 only
+
+    let best_all = bgcua.win_bridge.select_best_cdp_target(targets, .None, .None)
+    assert best_all is .Some(b) && b.id == "page1" // skips about:blank
+
+    let filtered = bgcua.win_bridge.filter_cdp_targets(targets, .Some("order"), .Some("shop.example"))
+    assert filtered.len() == 1u64
+    assert filtered[0u64].id == "page1"
+
+    let list_url = bgcua.win_bridge.build_cdp_list_url(9223u16)
+    assert list_url == "http://127.0.0.1:9223/json/list"
+
+    let payload = bgcua.win_bridge.build_cdp_eval_payload(7i64, bgcua.win_bridge.SHADOW_DOM_TEXT_JS)
+    let pv = std.json.Value.parse(payload)?
+    assert (bgcua.types.ji64(pv, "id") ?? 0i64) == 7i64
+    assert (bgcua.types.jstr(pv, "method") ?? "") == "Runtime.evaluate"
+    assert pv.get_view("params") is .Some(pr)
+        && (bgcua.types.jbool(pr, "returnByValue") ?? false) == true
+        && (bgcua.types.jbool(pr, "userGesture") ?? true) == false
+
+    let tree_js = bgcua.win_bridge.build_shadow_dom_tree_js(150i32, 12i32, true)
+    assert tree_js.contains("const maxNodes = 150;")
+    assert tree_js.contains("const maxDepth = 12;")
+    assert tree_js.contains("const interactiveOnly = true;")
+    assert !tree_js.contains("__MAX_NODES__")
+}

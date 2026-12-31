@@ -5148,3 +5148,7 @@ uint64_t bgcua_sys_tab_vcard_fill(
         return buf_store_json(@{ @"ok": @NO, @"error": @"Invalid JSON returned from tab vcard fill" });
     }
 }
+
+int32_t bgcua_sys_win_daemon_run(void) {
+    return 0;
+}

@@ -1,0 +1,1003 @@
+namespace bgcua.win_bridge
+
+// Windows ProcessCreationFlags bit for CREATE_NO_WINDOW (winbase.h)
+pub const CREATE_NO_WINDOW: u32 = 0x08000000u32
+// WshShell.Run intWindowStyle = 0 (SW_HIDE: completely hidden, zero console flash)
+pub const VBS_WINDOW_STYLE_HIDDEN: i32 = 0i32
+pub const DEFAULT_WIN_REMOTE_DIR: str = "C:\\ProgramData\\bgcua\\tmp"
+pub const DEFAULT_WIN_CDP_PORT: u16 = 9222u16
+pub const DEFAULT_WIN_TIMEOUT_MS: i64 = 15000i64
+
+// Read-only JS extraction expressions executed strictly via CDP Runtime.evaluate
+// (userGesture=false, zero activation, walks open Shadow DOM + same-origin iframes).
+pub const SHADOW_DOM_TEXT_JS: str = r#"(() => {
+  const out = [];
+  const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','SVG']);
+  const walk = (root) => {
+    if (!root) return;
+    const tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    let n = tw.nextNode();
+    while (n) {
+      if (n.nodeType === 3) {
+        const p = n.parentElement;
+        if (p && !skip.has(p.tagName)) {
+          const t = (n.nodeValue || '').trim();
+          if (t) out.push(t);
+        }
+      } else if (n.nodeType === 1) {
+        if (n.shadowRoot) walk(n.shadowRoot);
+        if (n.tagName === 'IFRAME') {
+          try { if (n.contentDocument) walk(n.contentDocument); } catch (_) {}
+        }
+      }
+      n = tw.nextNode();
+    }
+  };
+  walk(document.body || document.documentElement);
+  return { title: document.title || '', url: location.href || '', text: out.join('\n') };
+})()"#
+
+pub const SHADOW_DOM_TREE_JS: str = r#"(() => {
+  const nodes = [];
+  const interactive = new Set(['A','BUTTON','INPUT','SELECT','TEXTAREA','SUMMARY','OPTION']);
+  const maxNodes = __MAX_NODES__;
+  const maxDepth = __MAX_DEPTH__;
+  const interactiveOnly = __INTERACTIVE_ONLY__;
+  const walk = (root, depth) => {
+    if (!root || depth > maxDepth || nodes.length >= maxNodes) return;
+    const kids = root.children || [];
+    for (let i = 0; i < kids.length && nodes.length < maxNodes; i++) {
+      const el = kids[i];
+      const tag = (el.tagName || '').toUpperCase();
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') continue;
+      const role = el.getAttribute('role') || tag.toLowerCase();
+      const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '').trim();
+      const isInt = interactive.has(tag) || el.hasAttribute('onclick') || (el.getAttribute('tabindex') !== null && el.getAttribute('tabindex') !== '-1') || ['button','link','textbox','checkbox','radio','combobox','tab','menuitem'].includes(role);
+      const val = (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') ? (el.value || '') : '';
+      const rawText = (el.childNodes.length === 1 && el.childNodes[0].nodeType === 3) ? (el.childNodes[0].nodeValue || '').trim() : '';
+      if (!interactiveOnly || isInt) {
+        if (isInt || label || rawText) {
+          const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {x:0,y:0,width:0,height:0};
+          nodes.push({ id: 'w' + (nodes.length + 1), role, name: label || rawText.slice(0, 120), value: val, depth, rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) } });
+        }
+      }
+      if (el.shadowRoot) walk(el.shadowRoot, depth + 1);
+      walk(el, depth + 1);
+    }
+  };
+  walk(document.body || document.documentElement, 0);
+  return { title: document.title || '', url: location.href || '', nodes };
+})()"#
+
+pub struct WinBridgeConfig {
+    pub op: str,
+    pub task_name: str,
+    pub remote_dir: str,
+    pub session_user: Option<str>,
+    pub browser: Option<str>,
+    pub title_contains: Option<str>,
+    pub url_contains: Option<str>,
+    pub cdp_ports: Vec<u16>,
+    pub max_chars: i32,
+    pub max_nodes: i32,
+    pub max_depth: i32,
+    pub interactive_only: bool,
+    pub timeout_ms: i64,
+    pub cleanup: bool,
+}
+
+pub fn default_cdp_ports() -> Vec<u16> {
+    [9222u16, 9223u16, 9333u16, 9224u16, 9225u16]
+}
+
+pub fn WinBridgeConfig.new(op: str) -> WinBridgeConfig {
+    WinBridgeConfig {
+        op: op.clone(),
+        task_name: "bgcua-win-bg",
+        remote_dir: DEFAULT_WIN_REMOTE_DIR,
+        session_user: .None,
+        browser: .None,
+        title_contains: .None,
+        url_contains: .None,
+        cdp_ports: default_cdp_ports(),
+        max_chars: 20000i32,
+        max_nodes: 400i32,
+        max_depth: 28i32,
+        interactive_only: false,
+        timeout_ms: DEFAULT_WIN_TIMEOUT_MS,
+        cleanup: true,
+    }
+}
+
+pub struct LauncherSpec {
+    pub task_name: str,
+    pub vbs_path: str,
+    pub script_path: str,
+    pub result_path: str,
+    pub log_path: str,
+    pub creation_flags: u32,
+    pub vbs_window_style: i32,
+    pub vbs_source: str,
+    pub schtasks_create_cmd: str,
+    pub schtasks_run_cmd: str,
+    pub cleanup_cmd: str,
+    pub ssh_orchestration_ps: str,
+}
+
+pub struct CdpTarget {
+    pub id: str,
+    pub target_type: str,
+    pub title: str,
+    pub url: str,
+    pub ws_debugger_url: str,
+    pub port: u16,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WinFgSnapshot {
+    pub before_hwnd: u64,
+    pub before_pid: u32,
+    pub after_hwnd: u64,
+    pub after_pid: u32,
+    pub target_hwnd: u64,
+    pub target_pid: u32,
+}
+
+pub struct WinLeakReport {
+    pub kind: str,
+    pub before_hwnd: u64,
+    pub after_hwnd: u64,
+    pub before_pid: u32,
+    pub after_pid: u32,
+    pub target_hwnd: u64,
+    pub target_pid: u32,
+}
+
+// ============================================================================
+// Sanitization & Escaping
+// ============================================================================
+
+priv fn is_safe_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)       // 0-9
+        || (b >= 65u8 && b <= 90u8) // A-Z
+        || (b >= 97u8 && b <= 122u8) // a-z
+        || b == 95u8                // _
+        || b == 45u8                // -
+}
+
+pub fn sanitize_task_name(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    let n = raw.len()
+    let i: u64 = 0u64
+    let written: u64 = 0u64
+    while i < n && written < 64u64 {
+        let b = raw.byte(i)
+        if is_safe_ident_byte(b) {
+            out.push_byte(b)
+            written = written + 1u64
+        } else {
+            out.push_byte(45u8) // '-'
+            written = written + 1u64
+        }
+        i = i + 1u64
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "bgcua-win-bg" }
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return "bgcua-win-bg"
+    }
+    if trimmed.starts_with("bgcua-") {
+        trimmed
+    } else {
+        "bgcua-$trimmed"
+    }
+}
+
+// Escapes string for embedding inside VBScript double-quoted literal "..."
+// Doubles internal quotes and strips CR/LF/NUL to block line injection.
+pub fn escape_vbs_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 { // '"'
+            out.push_byte(34u8)
+            out.push_byte(34u8)
+        } else if b == 0u8 || b == 10u8 || b == 13u8 {
+            // strip control chars
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+// Escapes string for embedding inside PowerShell single-quoted literal '...'
+// Doubles internal single quotes and strips NUL.
+pub fn escape_ps_single(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 39u8 { // '\''
+            out.push_byte(39u8)
+            out.push_byte(39u8)
+        } else if b == 0u8 {
+            // strip NUL
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn trim_trailing_win_sep(dir: str) -> str {
+    let d = dir.trim()
+    while d.len() > 3u64 && (d.ends_with("\\") || d.ends_with("/")) {
+        let out = std.bytes.Bytes.with_capacity(d.len() - 1u64)
+        let i: u64 = 0u64
+        while i + 1u64 < d.len() {
+            out.push_byte(d.byte(i))
+            i = i + 1u64
+        }
+        d = try { out.to_str()? } catch { std.Malformed { .. } => break }
+    }
+    d
+}
+
+pub fn is_safe_win_path(p: str) -> bool {
+    if p.is_empty() || p.len() > 240u64 { return false }
+    if p.contains("..") { return false }
+    let n = p.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = p.byte(i)
+        // Reject control chars, quotes, shell metacharacters
+        if b < 32u8 || b == 34u8 || b == 39u8 || b == 59u8 || b == 38u8 || b == 124u8 || b == 60u8 || b == 62u8 || b == 96u8 || b == 36u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn is_safe_op(op: str) -> bool {
+    op == "probe" || op == "tabs" || op == "text" || op == "tree"
+}
+
+pub fn is_safe_cdp_ws_url(ws_url: str) -> bool {
+    let low = bgcua.types.to_ascii_lower(ws_url.trim())
+    low.starts_with("ws://127.0.0.1:")
+        || low.starts_with("ws://localhost:")
+        || low.starts_with("ws://[::1]:")
+}
+
+// ============================================================================
+// Zero-Console Session-1 Launcher Builder & Invariant Checker
+// ============================================================================
+
+pub fn build_hidden_vbs(ps_script_path: str, ps_args: str, self_delete: bool) -> str {
+    let esc_script = escape_vbs_str(ps_script_path)
+    let esc_args = escape_vbs_str(ps_args)
+    let ps_cmd = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"\"$esc_script\"\""
+    let full_cmd = if esc_args.is_empty() { ps_cmd } else { "$ps_cmd $esc_args" }
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("Option Explicit\r\n")
+    out.push_str("On Error Resume Next\r\n")
+    out.push_str("Dim sh, rc\r\n")
+    out.push_str("Set sh = CreateObject(\"WScript.Shell\")\r\n")
+    out.push_str("rc = sh.Run(\"")
+    out.push_str(full_cmd)
+    out.push_str("\", 0, True)\r\n")
+    out.push_str("If Err.Number <> 0 Then rc = 1\r\n")
+    if self_delete {
+        out.push_str("Dim fso\r\n")
+        out.push_str("Set fso = CreateObject(\"Scripting.FileSystemObject\")\r\n")
+        out.push_str("If fso.FileExists(WScript.ScriptFullName) Then fso.DeleteFile WScript.ScriptFullName, True\r\n")
+    }
+    out.push_str("WScript.Quit rc\r\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn build_create_no_window_spec(exe: str, args_json_array: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"executable\":")
+    bgcua.types.push_json_str(mut out, exe)
+    out.push_str(",\"args\":")
+    out.push_str(args_json_array)
+    out.push_str(",\"creationFlags\":")
+    out.push_u64(CREATE_NO_WINDOW.to_u64())
+    out.push_str(",\"creationFlagsHex\":\"0x08000000\"")
+    out.push_str(",\"windowStyle\":0,\"showWindow\":false,\"createNoWindow\":true}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+// Strict validator for the top-level scheduled-task / Session-1 launch command.
+// Guarantees wscript.exe //B //NoLogo is used and NEVER a raw visible shell executable.
+pub fn is_valid_hidden_launcher_cmd(cmd: str) -> bool {
+    let low = bgcua.types.to_ascii_lower(cmd.trim())
+    if low.is_empty() { return false }
+
+    // Extract the /TR payload when inspecting a schtasks /Create command.
+    let target = if low.contains(" /tr ") {
+        match find_substr(low, " /tr ") {
+            .Some(pos) => slice_from(low, pos + 5u64).trim(),
+            .None => low,
+        }
+    } else {
+        low
+    }
+    let clean = strip_leading_quote(target)
+
+    // Must launch strictly via hidden wscript.exe //B //NoLogo
+    let uses_wscript = clean.starts_with("wscript.exe ") || clean.starts_with("c:\\windows\\system32\\wscript.exe ")
+    if !uses_wscript { return false }
+    if !clean.contains("//b") || !clean.contains("//nologo") { return false }
+
+    // Must never directly spawn a console shell as the task action
+    if clean.starts_with("powershell") || clean.starts_with("pwsh") || clean.starts_with("cmd.exe") {
+        return false
+    }
+    if clean.contains("-windowstyle normal") || clean.contains("-windowstyle maximized") || clean.contains("-windowstyle minimized") {
+        return false
+    }
+    true
+}
+
+priv fn find_substr(hay: str, needle: str) -> Option<u64> {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0u64 { return .Some(0u64) }
+    if nlen > hlen { return .None }
+    let i: u64 = 0u64
+    let limit = hlen - nlen
+    while i <= limit {
+        let matched = true
+        let j: u64 = 0u64
+        while j < nlen {
+            if hay.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j = j + 1u64
+        }
+        if matched { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn slice_from(s: str, start: u64) -> str {
+    if start >= s.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(s.len() - start)
+    let i = start
+    while i < s.len() {
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn strip_leading_quote(s: str) -> str {
+    if s.starts_with("\"") { slice_from(s, 1u64) } else { s }
+}
+
+priv fn format_ports_ps(ports: Vec<u16>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    let first = true
+    while i < ports.len() {
+        let p = ports[i]
+        if p > 0u16 {
+            if !first { out.push_byte(44u8) }
+            out.push_u64(p.to_u64())
+            first = false
+        }
+        i = i + 1u64
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    if s.is_empty() { "9222,9223,9333" } else { s }
+}
+
+// Escapes string for embedding inside a PowerShell double-quoted argument
+// before VBScript literal escaping (internal quotes -> \", CR/LF/NUL stripped).
+pub fn escape_ps_argv_arg(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 { // '"' -> \" for CommandLineToArgvW
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 0u8 || b == 10u8 || b == 13u8 {
+            // strip control chars
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn build_cleanup_ps(
+    task_name: str,
+    vbs_path: str,
+    script_path: str,
+    result_path: str,
+    log_path: str,
+) -> str {
+    let t = escape_ps_single(task_name)
+    let v = escape_ps_single(vbs_path)
+    let sc = escape_ps_single(script_path)
+    let r = escape_ps_single(result_path)
+    let lg = escape_ps_single(log_path)
+    "Stop-ScheduledTask -TaskName '$t' -ErrorAction SilentlyContinue | Out-Null; Unregister-ScheduledTask -TaskName '$t' -Confirm:$$false -ErrorAction SilentlyContinue | Out-Null; Remove-Item -LiteralPath @('$v','$sc','$r','$lg') -Force -ErrorAction SilentlyContinue"
+}
+
+pub fn build_launcher_spec(cfg: WinBridgeConfig, run_id: str) -> LauncherSpec {
+    let base_name = sanitize_task_name(cfg.task_name)
+    let safe_run = sanitize_task_name(run_id)
+    let task_name = if run_id.is_empty() { base_name } else { "${base_name}-${safe_run}" }
+    let trimmed_dir = trim_trailing_win_sep(cfg.remote_dir)
+    let safe_dir = if is_safe_win_path(trimmed_dir) { trimmed_dir } else { DEFAULT_WIN_REMOTE_DIR }
+    let op = if is_safe_op(cfg.op) { cfg.op } else { "text" }
+
+    let vbs_path = "$safe_dir\\$task_name.vbs"
+    let script_path = "$safe_dir\\$task_name.ps1"
+    let result_path = "$safe_dir\\$task_name.result.json"
+    let log_path = "$safe_dir\\$task_name.log"
+
+    let ports_csv = format_ports_ps(cfg.cdp_ports)
+    let mc = std.num.max(1i32, cfg.max_chars)
+    let mn = std.num.max(1i32, cfg.max_nodes)
+    let md = std.num.max(1i32, cfg.max_depth)
+    let timeout_ms = std.num.clamp(cfg.timeout_ms, 1000i64, 120000i64)
+    let timeout_sec = std.num.max(1i64, (timeout_ms + 999i64) / 1000i64)
+
+    let ps_args = std.bytes.Bytes.with_capacity(256u64)
+    ps_args.push_str("-Op $op -OutPath \"$result_path\" -CdpPorts \"$ports_csv\" -MaxChars $mc -MaxNodes $mn -MaxDepth $md -TimeoutMs $timeout_ms")
+    if cfg.interactive_only {
+        ps_args.push_str(" -InteractiveOnly")
+    }
+    if cfg.browser is .Some(b) {
+        if !b.is_empty() {
+            ps_args.push_str(" -Browser \"")
+            ps_args.push_str(escape_ps_argv_arg(b))
+            ps_args.push_str("\"")
+        }
+    }
+    if cfg.title_contains is .Some(tc) {
+        if !tc.is_empty() {
+            ps_args.push_str(" -TitleContains \"")
+            ps_args.push_str(escape_ps_argv_arg(tc))
+            ps_args.push_str("\"")
+        }
+    }
+    if cfg.url_contains is .Some(uc) {
+        if !uc.is_empty() {
+            ps_args.push_str(" -UrlContains \"")
+            ps_args.push_str(escape_ps_argv_arg(uc))
+            ps_args.push_str("\"")
+        }
+    }
+    if cfg.cleanup {
+        ps_args.push_str(" -TaskName \"")
+        ps_args.push_str(escape_ps_argv_arg(task_name))
+        ps_args.push_str("\"")
+    }
+    let ps_args_str = try { ps_args.to_str()? } catch { std.Malformed { .. } => "-Op $op" }
+    let vbs_source = build_hidden_vbs(script_path, ps_args_str, cfg.cleanup)
+
+    let user_clause = match cfg.session_user {
+        .Some(u) if !u.trim().is_empty() => " /RU \"${escape_vbs_str(u.trim())}\" /IT",
+        _ => "",
+    }
+    let schtasks_create_cmd = "schtasks /Create /F /TN \"$task_name\" /SC ONCE /ST 23:59$user_clause /TR \"wscript.exe //B //NoLogo \\\"$vbs_path\\\"\""
+    let schtasks_run_cmd = "schtasks /Run /TN \"$task_name\""
+    let cleanup_cmd = build_cleanup_ps(task_name, vbs_path, script_path, result_path, log_path)
+
+    let ps_task = escape_ps_single(task_name)
+    let ps_dir = escape_ps_single(safe_dir)
+    let ps_vbs = escape_ps_single(vbs_path)
+    let ps_script = escape_ps_single(script_path)
+    let ps_res = escape_ps_single(result_path)
+    let ps_log = escape_ps_single(log_path)
+    let ps_vbs_src = escape_ps_single(vbs_source)
+    let principal_block = match cfg.session_user {
+        .Some(u) if !u.trim().is_empty() => {
+            let eu = escape_ps_single(u.trim())
+            "$$principal = New-ScheduledTaskPrincipal -UserId '$eu' -LogonType Interactive -RunLevel Limited"
+        }
+        _ => "$$principal = New-ScheduledTaskPrincipal -UserId $$env:USERNAME -LogonType Interactive -RunLevel Limited",
+    }
+
+    let ssh_ps = std.bytes.Bytes.with_capacity(2048u64)
+    ssh_ps.push_str("$$ErrorActionPreference = 'Stop'\n")
+    ssh_ps.push_str("$$dir = '$ps_dir'\n")
+    ssh_ps.push_str("$$task = '$ps_task'\n")
+    ssh_ps.push_str("$$vbs = '$ps_vbs'\n")
+    ssh_ps.push_str("$$script = '$ps_script'\n")
+    ssh_ps.push_str("$$res = '$ps_res'\n")
+    ssh_ps.push_str("$$log = '$ps_log'\n")
+    ssh_ps.push_str("New-Item -ItemType Directory -Path $$dir -Force | Out-Null\n")
+    ssh_ps.push_str("try {\n")
+    ssh_ps.push_str("  if (-not (Test-Path -LiteralPath $$script)) { throw \"Missing helper script: $$script\" }\n")
+    ssh_ps.push_str("  Set-Content -LiteralPath $$vbs -Value '$ps_vbs_src' -Encoding Ascii\n")
+    ssh_ps.push_str("  $$action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument ('//B //NoLogo \"' + $$vbs + '\"')\n")
+    ssh_ps.push_str("  $$settings = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds ")
+    ssh_ps.push_i64(timeout_sec + 15i64)
+    ssh_ps.push_str(")\n")
+    ssh_ps.push_str("  $principal_block\n")
+    ssh_ps.push_str("  Register-ScheduledTask -TaskName $$task -Action $$action -Settings $$settings -Principal $$principal -Force | Out-Null\n")
+    ssh_ps.push_str("  Start-ScheduledTask -TaskName $$task\n")
+    ssh_ps.push_str("  $$sw = [System.Diagnostics.Stopwatch]::StartNew()\n")
+    ssh_ps.push_str("  while (-not (Test-Path -LiteralPath $$res) -and $$sw.ElapsedMilliseconds -lt ")
+    ssh_ps.push_i64(timeout_ms)
+    ssh_ps.push_str(") { Start-Sleep -Milliseconds 100 }\n")
+    ssh_ps.push_str("  if (Test-Path -LiteralPath $$res) { Get-Content -LiteralPath $$res -Raw }\n")
+    ssh_ps.push_str("  else { '{\"ok\":false,\"errorCode\":\"WIN_BG_TIMEOUT\",\"message\":\"Timed out waiting for Session-1 helper result\"}' }\n")
+    ssh_ps.push_str("} finally {\n")
+    if cfg.cleanup {
+        ssh_ps.push_str("  $cleanup_cmd\n")
+    } else {
+        ssh_ps.push_str("  Unregister-ScheduledTask -TaskName $$task -Confirm:$$false -ErrorAction SilentlyContinue | Out-Null\n")
+    }
+    ssh_ps.push_str("}\n")
+
+    let ssh_orchestration_ps = try { ssh_ps.to_str()? } catch { std.Malformed { .. } => "" }
+
+    LauncherSpec {
+        task_name,
+        vbs_path,
+        script_path,
+        result_path,
+        log_path,
+        creation_flags: CREATE_NO_WINDOW,
+        vbs_window_style: VBS_WINDOW_STYLE_HIDDEN,
+        vbs_source,
+        schtasks_create_cmd,
+        schtasks_run_cmd,
+        cleanup_cmd,
+        ssh_orchestration_ps,
+    }
+}
+
+pub fn verify_launcher_invariants(spec: LauncherSpec) -> (bool, str) {
+    if spec.creation_flags != CREATE_NO_WINDOW {
+        return (false, "creation_flags must equal CREATE_NO_WINDOW (0x08000000)")
+    }
+    if spec.vbs_window_style != VBS_WINDOW_STYLE_HIDDEN {
+        return (false, "vbs_window_style must equal 0 (hidden)")
+    }
+    if !is_valid_hidden_launcher_cmd(spec.schtasks_create_cmd) {
+        return (false, "schtasks_create_cmd must launch via hidden wscript.exe //B //NoLogo")
+    }
+    if !spec.vbs_source.contains(", 0, True)") {
+        return (false, "vbs_source must call WshShell.Run with windowStyle=0 and wait=True")
+    }
+    if !spec.cleanup_cmd.contains("Unregister-ScheduledTask") || !spec.cleanup_cmd.contains("Remove-Item") {
+        return (false, "cleanup_cmd must unregister scheduled task and remove temp files")
+    }
+    if !spec.ssh_orchestration_ps.contains("try {") || !spec.ssh_orchestration_ps.contains("} finally {") {
+        return (false, "ssh_orchestration_ps must wrap execution in try/finally cleanup")
+    }
+    (true, "ok")
+}
+
+pub fn encode_launcher_spec_json(spec: LauncherSpec) -> str {
+    let (valid, reason) = verify_launcher_invariants(spec)
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"ok\":")
+    bgcua.types.push_json_bool(mut out, valid)
+    out.push_str(",\"invariantStatus\":")
+    bgcua.types.push_json_str(mut out, reason)
+    out.push_str(",\"taskName\":")
+    bgcua.types.push_json_str(mut out, spec.task_name)
+    out.push_str(",\"vbsPath\":")
+    bgcua.types.push_json_str(mut out, spec.vbs_path)
+    out.push_str(",\"scriptPath\":")
+    bgcua.types.push_json_str(mut out, spec.script_path)
+    out.push_str(",\"resultPath\":")
+    bgcua.types.push_json_str(mut out, spec.result_path)
+    out.push_str(",\"logPath\":")
+    bgcua.types.push_json_str(mut out, spec.log_path)
+    out.push_str(",\"creationFlags\":")
+    out.push_u64(spec.creation_flags.to_u64())
+    out.push_str(",\"creationFlagsHex\":\"0x08000000\"")
+    out.push_str(",\"vbsWindowStyle\":")
+    out.push_i64(spec.vbs_window_style.to_i64())
+    out.push_str(",\"vbsSource\":")
+    bgcua.types.push_json_str(mut out, spec.vbs_source)
+    out.push_str(",\"schtasksCreateCmd\":")
+    bgcua.types.push_json_str(mut out, spec.schtasks_create_cmd)
+    out.push_str(",\"schtasksRunCmd\":")
+    bgcua.types.push_json_str(mut out, spec.schtasks_run_cmd)
+    out.push_str(",\"cleanupCmd\":")
+    bgcua.types.push_json_str(mut out, spec.cleanup_cmd)
+    out.push_str(",\"sshOrchestrationPs\":")
+    bgcua.types.push_json_str(mut out, spec.ssh_orchestration_ps)
+    out.push_byte('}')
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+// ============================================================================
+// Windows Foreground Guard (GetForegroundWindow before vs after)
+// ============================================================================
+
+pub fn classify_win_foreground_leak(snap: WinFgSnapshot) -> Option<WinLeakReport> {
+    if snap.before_hwnd == 0u64 && snap.after_hwnd == 0u64 {
+        return .None
+    }
+    if snap.before_hwnd == snap.after_hwnd {
+        return .None
+    }
+    let kind = if snap.target_hwnd != 0u64 && snap.after_hwnd == snap.target_hwnd {
+        "target_window_activated"
+    } else if snap.target_pid != 0u32 && snap.before_pid != snap.target_pid && snap.after_pid == snap.target_pid {
+        "target_process_foregrounded"
+    } else {
+        "foreground_hwnd_changed"
+    }
+    .Some(WinLeakReport {
+        kind,
+        before_hwnd: snap.before_hwnd,
+        after_hwnd: snap.after_hwnd,
+        before_pid: snap.before_pid,
+        after_pid: snap.after_pid,
+        target_hwnd: snap.target_hwnd,
+        target_pid: snap.target_pid,
+    })
+}
+
+pub fn encode_win_leak_json(r: WinLeakReport, op: str, method: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"kind\":")
+    bgcua.types.push_json_str(mut out, r.kind)
+    out.push_str(",\"op\":")
+    bgcua.types.push_json_str(mut out, op)
+    out.push_str(",\"method\":")
+    bgcua.types.push_json_str(mut out, method)
+    out.push_str(",\"beforeHwnd\":")
+    out.push_u64(r.before_hwnd)
+    out.push_str(",\"afterHwnd\":")
+    out.push_u64(r.after_hwnd)
+    out.push_str(",\"beforePid\":")
+    out.push_u64(r.before_pid.to_u64())
+    out.push_str(",\"afterPid\":")
+    out.push_u64(r.after_pid.to_u64())
+    out.push_str(",\"targetHwnd\":")
+    out.push_u64(r.target_hwnd)
+    out.push_str(",\"targetPid\":")
+    out.push_u64(r.target_pid.to_u64())
+    out.push_str(",\"action\":\"FILE_BGCUA_PR\"}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn guard_win_outcome(
+    op: str,
+    method: str,
+    snap: WinFgSnapshot,
+    elapsed_ms: f64,
+    base_ok: bool,
+    text_opt: Option<str>,
+    tree_json_opt: Option<str>,
+    message_opt: Option<str>,
+) -> bgcua.types.ActionOutcome {
+    let red_text: Option<str> = match text_opt {
+        .Some(t) => .Some(bgcua.redact.redact_sensitive_text(t)),
+        .None => .None,
+    }
+    let red_tree: Option<str> = match tree_json_opt {
+        .Some(tj) => .Some(bgcua.redact.redact_tree_json(tj)),
+        .None => .None,
+    }
+    match classify_win_foreground_leak(snap) {
+        .Some(rep) => {
+            let lj = encode_win_leak_json(rep, op, method)
+            let msg = "FOREGROUND_LEAK_DETECTED (${rep.kind}) during Windows op=$op (method=$method, beforeHwnd=${rep.before_hwnd}, afterHwnd=${rep.after_hwnd}, targetHwnd=${rep.target_hwnd})."
+            bgcua.types.ActionOutcome {
+                op: op.clone(),
+                ok: false,
+                elapsed_ms,
+                method: .Some(method.clone()),
+                message: .Some(msg),
+                node_json: .None,
+                tree_json: red_tree,
+                capture_json: .None,
+                window: .None,
+                tab_id: .None,
+                text: red_text,
+                truncated: .None,
+                foreground_leak: .Some(true),
+                error_code: .Some("FOREGROUND_LEAK_DETECTED"),
+                leak_json: .Some(lj),
+            }
+        }
+        .None => bgcua.types.ActionOutcome {
+            op: op.clone(),
+            ok: base_ok,
+            elapsed_ms,
+            method: .Some(method.clone()),
+            message: message_opt.clone(),
+            node_json: .None,
+            tree_json: red_tree,
+            capture_json: .None,
+            window: .None,
+            tab_id: .None,
+            text: red_text,
+            truncated: .None,
+            foreground_leak: .Some(false),
+            error_code: .None,
+            leak_json: .None,
+        },
+    }
+}
+
+priv fn ju64(v: std.json.Value, key: str) -> u64 {
+    match bgcua.types.ji64(v, key) {
+        .Some(n) if n >= 0i64 => n.to_u64(),
+        _ => 0u64,
+    }
+}
+
+pub fn check_fg_json(raw_json: str) -> bgcua.types.ActionOutcome {
+    let parsed = try {
+        std.json.Value.parse(raw_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            return bgcua.types.ActionOutcome.fail_msg("win_fg_check", 0.0, "Invalid JSON input")
+        }
+    }
+    let op = bgcua.types.jstr(parsed, "op") ?? "win_fg_check"
+    let method = bgcua.types.jstr(parsed, "method") ?? "win_fg_guard"
+    let snap = WinFgSnapshot {
+        before_hwnd: ju64(parsed, "beforeHwnd"),
+        before_pid: bgcua.types.ju32(parsed, "beforePid") ?? 0u32,
+        after_hwnd: ju64(parsed, "afterHwnd"),
+        after_pid: bgcua.types.ju32(parsed, "afterPid") ?? 0u32,
+        target_hwnd: ju64(parsed, "targetHwnd"),
+        target_pid: bgcua.types.ju32(parsed, "targetPid") ?? 0u32,
+    }
+    let base_ok = bgcua.types.jbool(parsed, "ok") ?? true
+    let text_opt = bgcua.types.jstr(parsed, "text")
+    let tree_opt: Option<str> = match parsed.get_view("tree") {
+        .Some(tv) => .Some(tv.encode()),
+        .None => bgcua.types.jstr(parsed, "treeJson"),
+    }
+    let msg_opt = bgcua.types.jstr(parsed, "message")
+    let elapsed = bgcua.types.jf64(parsed, "elapsedMs") ?? 0.0
+    guard_win_outcome(op, method, snap, elapsed, base_ok, text_opt, tree_opt, msg_opt)
+}
+
+// ============================================================================
+// CDP Discovery, Filtering & Evaluation Payloads
+// ============================================================================
+
+pub fn build_cdp_list_url(port: u16) -> str {
+    "http://127.0.0.1:${port}/json/list"
+}
+
+pub fn build_cdp_eval_payload(request_id: i64, expression: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(expression.len() + 128u64)
+    out.push_str("{\"id\":")
+    out.push_i64(request_id)
+    out.push_str(",\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":")
+    bgcua.types.push_json_str(mut out, expression)
+    out.push_str(",\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":false}}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn replace_once(hay: str, needle: str, repl: str) -> str {
+    let .Some(pos) = find_substr(hay, needle) else { return hay.clone() }
+    let out = std.bytes.Bytes.with_capacity(hay.len() + repl.len())
+    let i: u64 = 0u64
+    while i < pos {
+        out.push_byte(hay.byte(i))
+        i = i + 1u64
+    }
+    out.push_str(repl)
+    let after = pos + needle.len()
+    let j = after
+    while j < hay.len() {
+        out.push_byte(hay.byte(j))
+        j = j + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => hay.clone() }
+}
+
+pub fn build_shadow_dom_tree_js(max_nodes: i32, max_depth: i32, interactive_only: bool) -> str {
+    let mn = std.num.max(1i32, max_nodes)
+    let md = std.num.max(1i32, max_depth)
+    let io_s = if interactive_only { "true" } else { "false" }
+    let s1 = replace_once(SHADOW_DOM_TREE_JS, "__MAX_NODES__", "$mn")
+    let s2 = replace_once(s1, "__MAX_DEPTH__", "$md")
+    replace_once(s2, "__INTERACTIVE_ONLY__", io_s)
+}
+
+pub fn parse_cdp_targets(raw_json: str, port: u16) -> Vec<CdpTarget> {
+    let parsed = try { std.json.Value.parse(raw_json)? } catch { std.json.Bad { .. } => { return [] } }
+    if !parsed.is_array() { return [] }
+    let out: Vec<CdpTarget> = []
+    let n = parsed.len()
+    let i: u64 = 0u64
+    while i < n {
+        if parsed.at_view(i) is .Some(item) {
+            if item.is_object() {
+                let ws = bgcua.types.jstr(item, "webSocketDebuggerUrl") ?? ""
+                let t = CdpTarget {
+                    id: bgcua.types.jstr(item, "id") ?? "",
+                    target_type: bgcua.types.jstr(item, "type") ?? "",
+                    title: bgcua.types.jstr(item, "title") ?? "",
+                    url: bgcua.types.jstr(item, "url") ?? "",
+                    ws_debugger_url: ws,
+                    port,
+                }
+                out.push(move t)
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn is_automatable_cdp_target(t: CdpTarget) -> bool {
+    if bgcua.types.to_ascii_lower(t.target_type) != "page" { return false }
+    if !is_safe_cdp_ws_url(t.ws_debugger_url) { return false }
+    let u = bgcua.types.to_ascii_lower(t.url)
+    if u.starts_with("devtools://") || u.starts_with("chrome-extension://") || u.starts_with("edge://extensions") {
+        return false
+    }
+    true
+}
+
+pub fn filter_cdp_targets(
+    targets: Vec<CdpTarget>,
+    title_contains: Option<str>,
+    url_contains: Option<str>,
+) -> Vec<CdpTarget> {
+    let title_low: Option<str> = match title_contains {
+        .Some(s) if !s.is_empty() => .Some(bgcua.types.to_ascii_lower(s)),
+        _ => .None,
+    }
+    let url_low: Option<str> = match url_contains {
+        .Some(s) if !s.is_empty() => .Some(bgcua.types.to_ascii_lower(s)),
+        _ => .None,
+    }
+    let out: Vec<CdpTarget> = []
+    for t in targets {
+        if !is_automatable_cdp_target(t) { continue }
+        if title_low is .Some(tl) {
+            if !bgcua.types.to_ascii_lower(t.title).contains(tl) { continue }
+        }
+        if url_low is .Some(ul) {
+            if !bgcua.types.to_ascii_lower(t.url).contains(ul) { continue }
+        }
+        out.push(t.clone())
+    }
+    out
+}
+
+priv fn is_blank_target_url(url: str) -> bool {
+    let u = bgcua.types.to_ascii_lower(url.trim())
+    u.is_empty() || u == "about:blank" || u.starts_with("chrome://newtab") || u.starts_with("edge://newtab")
+}
+
+pub fn select_best_cdp_target(
+    targets: Vec<CdpTarget>,
+    title_contains: Option<str>,
+    url_contains: Option<str>,
+) -> Option<CdpTarget> {
+    let matches = filter_cdp_targets(targets, title_contains, url_contains)
+    if matches.is_empty() { return .None }
+    let i: u64 = 0u64
+    while i < matches.len() {
+        if !is_blank_target_url(matches[i].url) {
+            return .Some(matches[i].clone())
+        }
+        i = i + 1u64
+    }
+    .Some(matches[0u64].clone())
+}
+
+pub fn encode_cdp_targets_json(targets: Vec<CdpTarget>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < targets.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let t = targets[i]
+        out.push_str("{\"id\":")
+        bgcua.types.push_json_str(mut out, t.id)
+        out.push_str(",\"type\":")
+        bgcua.types.push_json_str(mut out, t.target_type)
+        out.push_str(",\"title\":")
+        bgcua.types.push_json_str(mut out, t.title)
+        out.push_str(",\"url\":")
+        bgcua.types.push_json_str(mut out, t.url)
+        out.push_str(",\"webSocketDebuggerUrl\":")
+        bgcua.types.push_json_str(mut out, t.ws_debugger_url)
+        out.push_str(",\"port\":")
+        out.push_u64(t.port.to_u64())
+        out.push_byte('}')
+        i = i + 1u64
+    }
+    out.push_byte(']')
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+// ============================================================================
+// CLI JSON Parsers for win_plan & win_cdp_filter
+// ============================================================================
+
+pub fn parse_config_json(raw_json: str) -> WinBridgeConfig {
+    let parsed = try {
+        std.json.Value.parse(raw_json)?
+    } catch {
+        std.json.Bad { .. } => { return WinBridgeConfig.new("text") }
+    }
+    let op = bgcua.types.jstr(parsed, "op") ?? "text"
+    let cfg = WinBridgeConfig.new(op)
+    if bgcua.types.jstr(parsed, "taskName") is .Some(tn) { cfg.task_name = tn }
+    if bgcua.types.jstr(parsed, "remoteDir") is .Some(rd) { cfg.remote_dir = rd }
+    cfg.session_user = bgcua.types.jstr(parsed, "sessionUser")
+    cfg.browser = bgcua.types.jstr(parsed, "browser")
+    cfg.title_contains = bgcua.types.jstr(parsed, "titleContains")
+    cfg.url_contains = bgcua.types.jstr(parsed, "urlContains")
+    if bgcua.types.ji32(parsed, "maxChars") is .Some(mc) { cfg.max_chars = mc }
+    if bgcua.types.ji32(parsed, "maxNodes") is .Some(mn) { cfg.max_nodes = mn }
+    if bgcua.types.ji32(parsed, "maxDepth") is .Some(md) { cfg.max_depth = md }
+    if bgcua.types.jbool(parsed, "interactiveOnly") is .Some(io) { cfg.interactive_only = io }
+    if bgcua.types.ji64(parsed, "timeoutMs") is .Some(tm) { cfg.timeout_ms = tm }
+    if bgcua.types.jbool(parsed, "cleanup") is .Some(cl) { cfg.cleanup = cl }
+
+    match parsed.get_view("cdpPorts") {
+        .Some(pv) if pv.is_array() => {
+            let ports: Vec<u16> = []
+            let i: u64 = 0u64
+            while i < pv.len() {
+                if pv.at_view(i) is .Some(item) {
+                    if item.as_i64() is .Some(p) {
+                        if p > 0i64 && p <= 65535i64 {
+                            ports.push(p.to_u16())
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+            if !ports.is_empty() { cfg.cdp_ports = ports }
+        }
+        _ => {}
+    }
+    cfg
+}
+
+pub fn filter_cdp_json(raw_json: str) -> str {
+    let parsed = try {
+        std.json.Value.parse(raw_json)?
+    } catch {
+        std.json.Bad { .. } => { return "{\"ok\":false,\"error\":\"Invalid JSON\"}" }
+    }
+    let port_i64 = bgcua.types.ji64(parsed, "port") ?? DEFAULT_WIN_CDP_PORT.to_i64()
+    let port: u16 = if port_i64 > 0i64 && port_i64 <= 65535i64 { port_i64.to_u16() } else { DEFAULT_WIN_CDP_PORT }
+    let title_f = bgcua.types.jstr(parsed, "titleContains")
+    let url_f = bgcua.types.jstr(parsed, "urlContains")
+    let targets_raw = match parsed.get_view("targets") {
+        .Some(tv) => tv.encode(),
+        .None => "[]",
+    }
+    let parsed_targets = parse_cdp_targets(targets_raw, port)
+    let filtered = filter_cdp_targets(parsed_targets, title_f, url_f)
+    let best = select_best_cdp_target(filtered, .None, .None)
+    let best_id_json = match best {
+        .Some(b) => std.json.encode(b.id),
+        .None => "null",
+    }
+    let list_json = encode_cdp_targets_json(filtered)
+    "{\"ok\":true,\"count\":${filtered.len()},\"selectedId\":$best_id_json,\"targets\":$list_json}"
+}

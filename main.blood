@@ -35,13 +35,34 @@ priv fn run_cli(args: Vec<str>, mut state: bgcua.types.BridgeState) -> u8
         bgcua.mcp.run_stdio_server(mut state)
         return 0u8
     }
+    if cmd == "--s1-daemon" || cmd == "s1_daemon" {
+        let rc = bgcua.macos.MacSys.win_daemon_run()
+        return if rc == 0i32 { 0u8 } else { 1u8 }
+    }
+
+    let json_str = if args.len() > 1u64 { args[1u64] } else { "{}" }
+    if cmd == "win_plan" {
+        let cfg = bgcua.win_bridge.parse_config_json(json_str)
+        let run_id = bgcua.macos.random_token8()
+        let spec = bgcua.win_bridge.build_launcher_spec(cfg, run_id)
+        let _ = write_stdout_line(bgcua.win_bridge.encode_launcher_spec_json(spec))
+        return 0u8
+    }
+    if cmd == "win_cdp_filter" {
+        let _ = write_stdout_line(bgcua.win_bridge.filter_cdp_json(json_str))
+        return 0u8
+    }
+    if cmd == "win_fg_check" {
+        let out = bgcua.win_bridge.check_fg_json(json_str)
+        let _ = write_stdout_line(bgcua.types.encode_outcome_json(out))
+        return if out.ok { 0u8 } else { 1u8 }
+    }
 
     let .Some(tool_name) = cli_tool_name(cmd) else {
         std.sys.Stdio.eprintln("Unknown command: $cmd")
         return 1u8
     }
 
-    let json_str = if args.len() > 1u64 { args[1u64] } else { "{}" }
     let arg_val = try {
         std.json.Value.parse(json_str)?
     } catch {
@@ -56,7 +77,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, bgcua.macos.MacSys } {
         let args = std.os.args()
         if args.is_empty() {
-            std.sys.Stdio.eprintln("bgcua: usage: bgcua <mcp | profiles | tabs | open | navigate | text | close | windows | tree | capture | act | wait | batch | vcard_seal | vcard_fill> [json]")
+            std.sys.Stdio.eprintln("bgcua: usage: bgcua <mcp | profiles | tabs | open | navigate | text | close | windows | tree | capture | act | wait | batch | vcard_seal | vcard_fill | win_plan | win_cdp_filter | win_fg_check> [json]")
             return 1u8
         }
 
