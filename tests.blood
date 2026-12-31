@@ -229,8 +229,8 @@ test "deterministic foreground leak classifier and loud outcome encoding" {
     assert encoded.contains("\"action\":\"FILE_BGCUA_PR\"")
 }
 
-test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" {
-    provide { std.sys.Host, bgcua.macos.MacSys } {
+test "mcp json-rpc initialize, ping, tools/list (15 tools), and unknown method" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bgcua.macos.MacSys } {
         let state = bgcua.types.BridgeState.new()
         let init_resp = bgcua.mcp.handle_rpc_line(
             mut state,
@@ -252,6 +252,7 @@ test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" 
         let list_str = list ?? ""
         assert list_str.contains("bgcua_profiles")
         assert list_str.contains("bgcua_tabs")
+        assert list_str.contains("bgcua_parallel")
         assert list_str.contains("bgcua_vcard_seal")
         assert list_str.contains("bgcua_vcard_fill")
         assert list_str.contains("\"menu\"")
@@ -265,9 +266,144 @@ test "mcp json-rpc initialize, ping, tools/list (14 tools), and unknown method" 
             },
             .None => 0u64,
         }
-        assert tools_len == 14u64
+        assert tools_len == 15u64
+        assert bgcua.cli_tool_name("parallel") is .Some(np) && np == "bgcua_parallel"
         assert bgcua.cli_tool_name("vcard_seal") is .Some(n1) && n1 == "bgcua_vcard_seal"
         assert bgcua.cli_tool_name("vcard_fill") is .Some(n2) && n2 == "bgcua_vcard_fill"
+    }
+}
+
+test "parallel task resource keying and lane grouping" {
+    let tasks_json = r#"{
+        "tasks": [
+            {"id": "ro1", "wid": 100, "op": "tree"},
+            {"id": "ro2", "wid": 100, "op": "text"},
+            {"id": "slp", "op": "sleep", "ms": 10},
+            {"id": "m_w10_ta_1", "wid": 10, "tabId": "tA", "op": "press", "text": "Go"},
+            {"id": "m_w10_tb",   "wid": 10, "tabId": "tB", "op": "press", "text": "Go"},
+            {"id": "m_w10_ta_2", "wid": 10, "tabId": "tA", "steps": [{"op": "fill", "value": "hi"}]},
+            {"id": "m_w20_act1", "wid": 20, "op": "press", "text": "OK"},
+            {"id": "m_w20_act2", "wid": 20, "op": "press", "text": "Save"},
+            {"id": "open_p1", "browser": "Chrome", "profile": "Default", "op": "open", "url": "https://example.com"},
+            {"id": "open_p2", "browser": "Chrome", "profile": "Profile 1", "op": "open", "url": "https://example.org"},
+            {"id": "sel_p1", "app": "Chrome", "profile": "Default", "op": "press", "text": "OK"},
+            {"id": "sel_p2", "app": "Chrome", "profile": "Order", "op": "press", "text": "OK"}
+        ]
+    }"#
+    let v = std.json.Value.parse(tasks_json)?
+    let .Some(tasks) = bgcua.types.parse_parallel_tasks(v, true) else { assert false; return }
+    assert tasks.len() == 12u64
+
+    // Read-only, sleep, and open(mode='window') are lock-free (empty key)
+    assert bgcua.executor.task_resource_key(tasks[0u64]) == ""
+    assert bgcua.executor.task_resource_key(tasks[1u64]) == ""
+    assert bgcua.executor.task_resource_key(tasks[2u64]) == ""
+    assert bgcua.executor.task_resource_key(tasks[8u64]) == ""
+    assert bgcua.executor.task_resource_key(tasks[9u64]) == ""
+
+    // Same (wid, tabId) shares key; different tabId or wid gets distinct key
+    assert bgcua.executor.task_resource_key(tasks[3u64]) == "wid:10:tab:tA"
+    assert bgcua.executor.task_resource_key(tasks[4u64]) == "wid:10:tab:tB"
+    assert bgcua.executor.task_resource_key(tasks[5u64]) == "wid:10:tab:tA"
+    assert bgcua.executor.task_resource_key(tasks[6u64]) == "wid:20:active"
+    assert bgcua.executor.task_resource_key(tasks[7u64]) == "wid:20:active"
+
+    // Different profiles get distinct selector keys
+    let sk1 = bgcua.executor.task_resource_key(tasks[10u64])
+    let sk2 = bgcua.executor.task_resource_key(tasks[11u64])
+    assert sk1 != sk2 && !sk1.is_empty() && !sk2.is_empty()
+
+    // Grouping 12 tasks produces 10 lanes: [3, 5] merged and [6, 7] merged; all others run independently
+    let lanes = bgcua.executor.group_parallel_lanes(tasks)
+    assert lanes.len() == 10u64
+    assert lanes[3u64].len() == 2u64 && lanes[3u64][0u64] == 3u64 && lanes[3u64][1u64] == 5u64
+    assert lanes[5u64].len() == 2u64 && lanes[5u64][0u64] == 6u64 && lanes[5u64][1u64] == 7u64
+}
+
+test "bgcua_parallel executes independent sleep tasks concurrently and preserves input order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bgcua.macos.MacSys } {
+        let state = bgcua.types.BridgeState.new()
+        let args_json = r#"{
+            "maxConcurrency": 4,
+            "tasks": [
+                {"id": "p0", "op": "sleep", "ms": 150},
+                {"id": "p1", "steps": [{"op": "sleep", "ms": 150}]},
+                {"id": "p2", "op": "sleep", "ms": 150},
+                {"id": "p3", "op": "sleep", "ms": 150}
+            ]
+        }"#
+        let args = std.json.Value.parse(args_json)?
+        let out_str = bgcua.mcp.dispatch_tool(mut state, "bgcua_parallel", args)
+        let parsed = std.json.Value.parse(out_str)?
+        assert (bgcua.types.jbool(parsed, "ok") ?? false) == true
+        let elapsed = bgcua.types.jf64(parsed, "elapsedMs") ?? 99999.0
+        // 4 x 150ms sequentially would be >= 600ms; in parallel it finishes well under 450ms!
+        assert elapsed < 450.0
+        match parsed.get_view("results") {
+            .Some(rv) => {
+                assert rv.len() == 4u64
+                assert (bgcua.types.jstr(rv.at_view(0u64) ?? std.json.Value.Null, "id") ?? "") == "p0"
+                assert (bgcua.types.jstr(rv.at_view(1u64) ?? std.json.Value.Null, "id") ?? "") == "p1"
+                assert (bgcua.types.jstr(rv.at_view(2u64) ?? std.json.Value.Null, "id") ?? "") == "p2"
+                assert (bgcua.types.jstr(rv.at_view(3u64) ?? std.json.Value.Null, "id") ?? "") == "p3"
+                assert (rv.at_view(0u64) ?? std.json.Value.Null).get_view("result").is_some()
+                assert (rv.at_view(1u64) ?? std.json.Value.Null).get_view("outcomes").is_some()
+            }
+            .None => { assert false }
+        }
+    }
+}
+
+test "bgcua_parallel isolates task errors without cancelling siblings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bgcua.macos.MacSys } {
+        let state = bgcua.types.BridgeState.new()
+        let args_json = r#"{
+            "tasks": [
+                {"id": "ok_before", "op": "sleep", "ms": 20},
+                {"id": "fail_mid", "wid": 999999999, "op": "press", "text": "Nope"},
+                {"id": "ok_after", "op": "sleep", "ms": 20}
+            ]
+        }"#
+        let args = std.json.Value.parse(args_json)?
+        let out_str = bgcua.mcp.dispatch_tool(mut state, "bgcua_parallel", args)
+        let parsed = std.json.Value.parse(out_str)?
+        assert (bgcua.types.jbool(parsed, "ok") ?? true) == false
+        match parsed.get_view("results") {
+            .Some(rv) => {
+                assert rv.len() == 3u64
+                let r0 = rv.at_view(0u64) ?? std.json.Value.Null
+                let r1 = rv.at_view(1u64) ?? std.json.Value.Null
+                let r2 = rv.at_view(2u64) ?? std.json.Value.Null
+                assert (bgcua.types.jstr(r0, "id") ?? "") == "ok_before"
+                assert (bgcua.types.jbool(r0, "ok") ?? false) == true
+                assert (bgcua.types.jstr(r1, "id") ?? "") == "fail_mid"
+                assert (bgcua.types.jbool(r1, "ok") ?? true) == false
+                assert (bgcua.types.jstr(r2, "id") ?? "") == "ok_after"
+                assert (bgcua.types.jbool(r2, "ok") ?? false) == true
+            }
+            .None => { assert false }
+        }
+    }
+}
+
+test "concurrent macos bridge uuid8, ax_lookup, and fg_guard tls isolation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bgcua.macos.MacSys } {
+        let oks: Vec<bool> = std.tasks.for_n_bounded(8u64, 8u64, |_idx: u64| -> bool {
+            let i: i32 = 0i32
+            while i < 16i32 {
+                bgcua.macos.MacSys.fg_guard_reset()
+                let _ = bgcua.macos.take_buf(bgcua.macos.MacSys.ax_lookup("missing_snap", "e1"))
+                let tok = bgcua.macos.random_token8()
+                if tok.len() != 8u64 { return false }
+                if bgcua.macos.MacSys.fg_guard_interventions() != 0i32 { return false }
+                i = i + 1i32
+            }
+            true
+        })
+        assert oks.len() == 8u64
+        for ok in oks {
+            assert ok
+        }
     }
 }
 
