@@ -229,21 +229,25 @@ priv fn try_tab_js_act(
     dx: i32,
     dy: i32,
     key: str,
-) -> (bool, str, str) needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } {
+) -> (bool, str, str, Option<str>) needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } {
     let as_win = bgcua.browser.as_window_id_for(win)
     let .Some(raw) = bgcua.macos.take_buf(bgcua.macos.MacSys.tab_act(
         win.wid, win.pid, win.bundle_id, win.title, as_win, tab_id,
         op, role, text, exact, nth, val, vx, vy, dx, dy, key,
     )) else {
-        return (false, "", "No response from tab action")
+        return (false, "", "No response from tab action", .None)
     }
     let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => {
-        return (false, "", "Invalid JSON from tab action")
+        return (false, "", "Invalid JSON from tab action", .None)
     } }
     let ok = bgcua.types.jbool(parsed, "ok") ?? false
     let method = bgcua.types.jstr(parsed, "method") ?? "apple_events_js"
     let err = bgcua.types.jstr(parsed, "error") ?? ""
-    (ok, method, err)
+    let bg_url: Option<str> = match bgcua.types.jstr(parsed, "openInBgTabUrl") {
+        .Some(u) => if u.is_empty() { .None } else { .Some(u) },
+        .None => .None,
+    }
+    (ok, method, err, bg_url)
 }
 
 priv fn viewport_coords(win: bgcua.types.WindowInfo, gx: f64, gy: f64) -> Option<(f64, f64)> needs { bgcua.macos.MacSys } {
@@ -454,11 +458,11 @@ priv fn run_resolved(
                     let text = req.text ?? ""
                     let exact = req.exact_text ?? ""
                     let nth = req.nth ?? 0i32
-                    let (probe_ok, _m, probe_err) = try_tab_js_act(win, tid, "find", role, text, exact, nth, "", 0.0, 0.0, 0i32, 0i32, "")
+                    let (probe_ok, _m, probe_err, _bu0) = try_tab_js_act(win, tid, "find", role, text, exact, nth, "", 0.0, 0.0, 0i32, 0i32, "")
                     let js_unavailable = !probe_ok && (probe_err.contains("turned off") || probe_err.contains("Apple Events") || probe_err.contains("Allow JavaScript"))
                     if !js_unavailable {
                         while true {
-                            let (found, _fm, _fe) = try_tab_js_act(win, tid, "find", role, text, exact, nth, "", 0.0, 0.0, 0i32, 0i32, "")
+                            let (found, _fm, _fe, _bu1) = try_tab_js_act(win, tid, "find", role, text, exact, nth, "", 0.0, 0.0, 0i32, 0i32, "")
                             if want_present && found {
                                 return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab_js_poll")
                             }
@@ -495,12 +499,30 @@ priv fn run_resolved(
                             fi = fi + 1u64
                         }
                     }
-                    let (ok, method, err) = try_tab_js_act(
+                    let (ok, method, err, bg_url) = try_tab_js_act(
                         win, tid, req.op,
                         req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
                         eff_val, vx, vy, req.delta_x ?? 0i32, req.delta_y ?? -240i32, req.key ?? "",
                     )
                     if ok {
+                        if bg_url is .Some(url) {
+                            let prof_opt: Option<str> = if win.profile.is_empty() { .None } else { .Some(win.profile.clone()) }
+                            let opened = try {
+                                bgcua.browser.open(url, .Some(win.app.clone()), prof_opt, .Some("tab"), .Some(win.wid), .None, .None, req.timeout_ms ?? 15000i64)?
+                            } catch {
+                                bgcua.browser.BrowserFailure { message } => {
+                                    return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "target=_blank bg open failed ($url): $message")
+                                }
+                            }
+                            return bgcua.types.ActionOutcome {
+                                op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                                method: .Some("tab:$method+${opened.method}"),
+                                message: .Some("opened in background tab: $url"),
+                                node_json: .None, tree_json: .None, capture_json: .None,
+                                window: .Some(opened.win), tab_id: opened.tab_id, text: .None, truncated: .None,
+                                foreground_leak: .None, error_code: .None, leak_json: .None,
+                            }
+                        }
                         return bgcua.types.ActionOutcome {
                             op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
                             method: .Some("tab:$method"), message: .None,
@@ -531,7 +553,7 @@ priv fn run_resolved(
                 fi = fi + 1u64
             }
         }
-        let (ok, method, err) = try_tab_js_act(
+        let (ok, method, err, _bu2) = try_tab_js_act(
             win, "", "upload",
             req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
             eff_val, 0.0, 0.0, 0i32, 0i32, "",
@@ -777,7 +799,7 @@ priv fn run_resolved(
                 let occluded_same_pid = bgcua.macos.MacSys.is_occluded_by_same_pid(win.wid, win.pid, cx, cy) != 0i32
                 if occluded_same_pid && bgcua.browser.is_browser(win) {
                     if viewport_coords(win, cx, cy) is .Some((vx, vy)) {
-                        let (js_ok, js_m, _js_e) = try_tab_js_act(win, "", "click_at", "", "", "", 0i32, "", vx, vy, 0i32, 0i32, "")
+                        let (js_ok, js_m, _js_e, _bu3) = try_tab_js_act(win, "", "click_at", "", "", "", 0i32, "", vx, vy, 0i32, 0i32, "")
                         if js_ok {
                             return bgcua.types.ActionOutcome {
                                 op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
@@ -911,7 +933,7 @@ priv fn run_resolved(
             // Fallback 1: Browser JS-AE fill (React-compatible native value setter + input/change events)
             let mode = req.delivery ?? "auto"
             if mode != "ax" && bgcua.browser.is_browser(win) {
-                let (js_ok, js_m, _js_e) = try_tab_js_act(
+                let (js_ok, js_m, _js_e, _bu4) = try_tab_js_act(
                     win, "", "fill",
                     req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
                     val, 0.0, 0.0, 0i32, 0i32, "",
@@ -967,7 +989,7 @@ priv fn run_resolved(
             let occluded_same_pid = bgcua.macos.MacSys.is_occluded_by_same_pid(win.wid, win.pid, gx, gy) != 0i32
             if occluded_same_pid && bgcua.browser.is_browser(win) {
                 if viewport_coords(win, gx, gy) is .Some((vx, vy)) {
-                    let (js_ok, js_m, _js_e) = try_tab_js_act(win, "", "click_at", "", "", "", 0i32, "", vx, vy, 0i32, 0i32, "")
+                    let (js_ok, js_m, _js_e, _bu5) = try_tab_js_act(win, "", "click_at", "", "", "", 0i32, "", vx, vy, 0i32, 0i32, "")
                     if js_ok {
                         return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab:$js_m")
                     }
@@ -1000,7 +1022,7 @@ priv fn run_resolved(
 
             if bgcua.browser.is_browser(win) && mode != "event" {
                 // Tier 1: Exact pixel JS scroll via Apple Events (0ms focus steal, works when occluded!)
-                let (js_ok, js_m, _js_e) = try_tab_js_act(win, "", "scroll", "", "", "", 0i32, "", 0.0, 0.0, dx, dy, "")
+                let (js_ok, js_m, _js_e, _bu6) = try_tab_js_act(win, "", "scroll", "", "", "", 0i32, "", 0.0, 0.0, dx, dy, "")
                 if js_ok {
                     return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab:$js_m")
                 }
@@ -1040,7 +1062,7 @@ priv fn run_resolved(
                 }
             }
             if res == -2i32 && bgcua.browser.is_browser(win) {
-                let (js_ok, js_m, _js_e) = try_tab_js_act(win, "", "key", "", "", "", 0i32, "", 0.0, 0.0, 0i32, 0i32, k)
+                let (js_ok, js_m, _js_e, _bu7) = try_tab_js_act(win, "", "key", "", "", "", 0i32, "", 0.0, 0.0, 0i32, 0i32, k)
                 if js_ok {
                     return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab:$js_m")
                 }
