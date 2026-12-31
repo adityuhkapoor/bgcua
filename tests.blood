@@ -637,3 +637,45 @@ test "vcard vault zero plaintext on disk, biometric gate, merchant lock, spend l
         assert bio_av >= 0i32 && bio_av <= 2i32
     }
 }
+
+test "upload mime type lookup covers video, audio, images, documents, and fallback" {
+    provide { bgcua.macos.MacSys } {
+        // Video
+        assert bgcua.macos.mime_type_for_path("/tmp/clip.mp4") == "video/mp4"
+        assert bgcua.macos.mime_type_for_path("/tmp/CLIP.MP4") == "video/mp4"
+        assert bgcua.macos.mime_type_for_path("/tmp/clip.m4v") == "video/x-m4v"
+        assert bgcua.macos.mime_type_for_path("/tmp/clip.mov") == "video/quicktime"
+        assert bgcua.macos.mime_type_for_path("/tmp/clip.webm") == "video/webm"
+        assert bgcua.macos.mime_type_for_path("/tmp/clip.mkv") == "video/x-matroska"
+
+        // Audio
+        assert bgcua.macos.mime_type_for_path("/tmp/track.mp3") == "audio/mpeg"
+        assert bgcua.macos.mime_type_for_path("/tmp/track.wav") == "audio/wav"
+        assert bgcua.macos.mime_type_for_path("/tmp/track.m4a") == "audio/mp4"
+        assert bgcua.macos.mime_type_for_path("/tmp/track.aac") == "audio/aac"
+        assert bgcua.macos.mime_type_for_path("/tmp/track.ogg") == "audio/ogg"
+        assert bgcua.macos.mime_type_for_path("/tmp/track.flac") == "audio/flac"
+
+        // Images and documents
+        assert bgcua.macos.mime_type_for_path("/tmp/shot.png") == "image/png"
+        assert bgcua.macos.mime_type_for_path("/tmp/photo.jpg") == "image/jpeg"
+        assert bgcua.macos.mime_type_for_path("/tmp/photo.jpeg") == "image/jpeg"
+        assert bgcua.macos.mime_type_for_path("/tmp/doc.pdf") == "application/pdf"
+        assert bgcua.macos.mime_type_for_path("/tmp/data.json") == "application/json"
+        assert bgcua.macos.mime_type_for_path("/tmp/archive.zip") == "application/zip"
+        assert bgcua.macos.mime_type_for_path("/tmp/notes.txt") == "text/plain"
+        assert bgcua.macos.mime_type_for_path("/tmp/rows.csv") == "text/csv"
+
+        // Fallback
+        assert bgcua.macos.mime_type_for_path("/tmp/blob.unknownext_bgcua") == "application/octet-stream"
+        assert bgcua.macos.mime_type_for_path("/tmp/noext") == "application/octet-stream"
+        assert bgcua.macos.mime_type_for_path("") == "application/octet-stream"
+    }
+
+    // Verify op=upload and files are exposed in MCP schema and parsed into ActionRequest
+    assert bgcua.mcp.TOOLS_SCHEMA_JSON.contains("\"upload\"")
+    assert bgcua.mcp.TOOLS_SCHEMA_JSON.contains("\"files\"")
+    let parsed = std.json.Value.parse("{\"op\":\"upload\",\"files\":[\"/tmp/a.mp4\",\"/tmp/b.mov\"]}")?
+    let req_opt = bgcua.types.parse_action_request(parsed, .None)
+    assert req_opt is .Some(r) && r.op == "upload" && r.files.len() == 2u64 && r.files[0u64] == "/tmp/a.mp4" && r.files[1u64] == "/tmp/b.mov"
+}

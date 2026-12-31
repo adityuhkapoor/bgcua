@@ -70,6 +70,7 @@ pub struct ActionRequest {
     pub delta_y: Option<i32>,
     pub key: Option<str>,
     pub modifiers: Vec<str>,
+    pub files: Vec<str>,
     pub path: Vec<str>,
     pub delivery: Option<str>,
     pub timeout_ms: Option<i64>,
@@ -114,6 +115,7 @@ pub fn ActionRequest.new(op: str) -> ActionRequest {
         delta_y: .None,
         key: .None,
         modifiers: [],
+        files: [],
         path: [],
         delivery: .None,
         timeout_ms: .None,
@@ -503,6 +505,7 @@ pub fn parse_action_request(v: std.json.Value, forced_op: Option<str>) -> Option
     req.delta_y = ji32(v, "deltaY")
     req.key = jstr(v, "key")
     req.modifiers = jstr_vec(v, "modifiers")
+    req.files = jstr_vec(v, "files")
     req.path = match v.get_view("path") {
         .Some(pv) => {
             if pv.is_array() {
