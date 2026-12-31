@@ -178,30 +178,58 @@ test "executor safety guards and read-only ops" {
 }
 
 test "deterministic foreground leak classifier and loud outcome encoding" {
-    // 1. Cross-app focus steal: user in PID 100 (wid 10), background op targets PID 200 (wid 20) -> PID 200 takes front
-    let cross = bgcua.executor.classify_foreground_leak(100i32, 10u32, 200i32, 20u32, 200i32, 20u32, true)
+    // 1. Cross-app focus steal: user in PID 100 (wid 10), background op targets PID 200 (wid 20) -> PID 200 wid 20 takes front
+    let cross = bgcua.executor.classify_foreground_leak(100i32, 10u32, 200i32, 20u32, 200i32, 20u32, true, false)
     assert cross is .Some(k) && k == "app_foregrounded"
 
+    // 1b. Cross-app focus steal via exact target_wid even when target_above_before is false
+    let cross_exact = bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 4845i32, 46739u32, 4845i32, 46739u32, false, false)
+    assert cross_exact is .Some(k) && k == "app_foregrounded"
+
+    // 1c. Genuine leak when a NEW popup window opens (after_wid not in beforeWids -> after_wid_is_new == true)
+    let popup_leak = bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 4845i32, 99999u32, 4845i32, 46739u32, false, true)
+    assert popup_leak is .Some(k) && k == "app_foregrounded"
+
+    // 1d. Genuine leak when after_wid == 0 or target_wid == 0 (cannot prove unrelated pre-existing window)
+    let unknown_after = bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 4845i32, 0u32, 4845i32, 46739u32, false, false)
+    assert unknown_after is .Some(k) && k == "app_foregrounded"
+    let unknown_target = bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 4845i32, 43468u32, 4845i32, 0u32, false, false)
+    assert unknown_target is .Some(k) && k == "app_foregrounded"
+
+    // 1e. ZERO false positive when user clicks a different pre-existing window of the same Chrome PID while target stays behind
+    assert bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 4845i32, 43468u32, 4845i32, 46739u32, false, false).is_none()
+
+    // 1f. Still a leak if user is on pre-existing Chrome window 43468 BUT target_wid 46739 rose above before_wid
+    let coexist_but_raised = bgcua.executor.classify_foreground_leak(63261i32, 34598u32, 4845i32, 43468u32, 4845i32, 46739u32, true, false)
+    assert coexist_but_raised is .Some(k) && k == "app_foregrounded"
+
     // 2. Same-PID browser window jump: user in Chrome wid 10, bg op targets Chrome wid 20 -> wid 20 raised
-    let same_pid_front = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 20u32, 100i32, 20u32, false)
+    let same_pid_front = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 20u32, 100i32, 20u32, false, false)
     assert same_pid_front is .Some(k) && k == "same_pid_window_raised"
 
-    let same_pid_z = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 20u32, true)
+    let same_pid_z = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 20u32, true, false)
     assert same_pid_z is .Some(k) && k == "same_pid_window_raised"
 
+    // 2b. Same-PID user switch to a third pre-existing Chrome window without target rising: zero false positive
+    assert bgcua.executor.classify_foreground_leak(4845i32, 43468u32, 4845i32, 55555u32, 4845i32, 46739u32, false, false).is_none()
+
+    // 2c. Genuine same_pid_window_raised when target_wid rises above the user's Chrome window
+    let chrome_raised = bgcua.executor.classify_foreground_leak(4845i32, 43468u32, 4845i32, 43468u32, 4845i32, 46739u32, true, false)
+    assert chrome_raised is .Some(k) && k == "same_pid_window_raised"
+
     // 3. Cross-PID window raised above user's front window even if app didn't become frontmost
-    let raised = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, true)
+    let raised = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, true, false)
     assert raised is .Some(k) && k == "window_raised_above_front"
 
     // 4. Clean background op: user stayed in PID 100 wid 10 and target wid 20 stayed behind
-    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, false).is_none()
-    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 20u32, false).is_none()
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, false, false).is_none()
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 20u32, false, false).is_none()
 
     // 5. Deliberate user switch to a third app (PID 300) without target rising: zero false positive
-    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 300i32, 30u32, 200i32, 20u32, false).is_none()
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 300i32, 30u32, 200i32, 20u32, false, false).is_none()
 
     // 6. Targeting the window the user is already in: not a leak
-    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 10u32, false).is_none()
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 10u32, false, false).is_none()
 
     // 7. Loud outcome JSON serialization carries foregroundLeak, errorCode, and leak object
     let o = bgcua.types.ActionOutcome {
