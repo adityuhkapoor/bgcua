@@ -136,11 +136,34 @@ priv fn enforce_zero_foreground(
 
 pub fn is_blocked_cmd_n(key: str, modifiers: Vec<str>) -> bool {
     if bgcua.types.to_ascii_lower(key) != "n" { return false }
-    for m in modifiers {
-        let low = bgcua.types.to_ascii_lower(m)
-        if low == "cmd" || low == "command" || low == "meta" { return true }
+    bgcua.macos.has_command_modifier(modifiers)
+}
+
+pub fn should_try_ax_menu_for_key(
+    is_chromium: bool,
+    delivery: Option<str>,
+    key: str,
+    modifiers: Vec<str>,
+) -> bool {
+    if is_chromium { return false }
+    if delivery == .Some("event") { return false }
+    if is_blocked_cmd_n(key, modifiers) { return false }
+    bgcua.macos.has_command_modifier(modifiers)
+}
+
+pub fn parse_ax_menu_result(raw_opt: Option<str>) -> (bool, bool, bool, str, str) {
+    let .Some(raw) = raw_opt else {
+        return (false, false, false, "", "No response from AX menu bar")
     }
-    false
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => {
+        return (false, false, false, "", "Invalid JSON from AX menu bar")
+    } }
+    let ok = bgcua.types.jbool(parsed, "ok") ?? false
+    let found = bgcua.types.jbool(parsed, "found") ?? false
+    let refused = bgcua.types.jbool(parsed, "refused") ?? false
+    let path = bgcua.types.jstr(parsed, "path") ?? ""
+    let err = bgcua.types.jstr(parsed, "error") ?? ""
+    (ok, found, refused, path, err)
 }
 
 priv fn resolve_target_element(
@@ -981,6 +1004,36 @@ priv fn run_resolved(
             }
         }
 
+        "menu" => {
+            if !req.path.is_empty() {
+                let (ok, _found, _refused, path, err) = parse_ax_menu_result(
+                    bgcua.macos.ax_menu_press_path(win.pid, win.wid, win.title, req.path),
+                )
+                if ok {
+                    return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "ax_menu($path)")
+                }
+                let msg = if !err.is_empty() { err } else { "Menu action failed" }
+                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), msg)
+            }
+            if req.key is .Some(k) {
+                if is_blocked_cmd_n(k, req.modifiers) {
+                    return bgcua.types.ActionOutcome.fail_msg(
+                        req.op, elapsed_ms(timer),
+                        "cmd+n puts a new window in front of the user and takes their keyboard. Use op=open for a browser window",
+                    )
+                }
+                let (ok, _found, _refused, path, err) = parse_ax_menu_result(
+                    bgcua.macos.ax_menu_shortcut_named(win.pid, win.wid, win.title, k, req.modifiers),
+                )
+                if ok {
+                    return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "ax_menu($path)")
+                }
+                let msg = if !err.is_empty() { err } else { "Menu shortcut not found for $k" }
+                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), msg)
+            }
+            bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "menu requires path (array or 'Menu > Item') or key")
+        }
+
         "key" => {
             let .Some(k) = req.key else {
                 return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "key required")
@@ -991,8 +1044,29 @@ priv fn run_resolved(
                     "cmd+n puts a new window in front of the user and takes their keyboard. Use op=open for a browser window",
                 )
             }
+            if should_try_ax_menu_for_key(bgcua.browser.is_chromium(win), req.delivery, k, req.modifiers) {
+                let (m_ok, _m_found, m_refused, m_path, m_err) = parse_ax_menu_result(
+                    bgcua.macos.ax_menu_shortcut_named(win.pid, win.wid, win.title, k, req.modifiers),
+                )
+                if m_ok {
+                    return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "ax_menu($m_path)")
+                }
+                if m_refused {
+                    return bgcua.types.ActionOutcome.fail_msg(
+                        req.op, elapsed_ms(timer),
+                        if !m_err.is_empty() { m_err } else { "Refused menu shortcut to background window while user is actively working in another window of the same app" },
+                    )
+                }
+                if req.delivery == .Some("ax") {
+                    return bgcua.types.ActionOutcome.fail_msg(
+                        req.op, elapsed_ms(timer),
+                        if !m_err.is_empty() { m_err } else { "No enabled AX menu item matched key $k" },
+                    )
+                }
+            }
             // Background-safe key delivery to wid (saves/restores AXMain when app is backgrounded;
-            // refuses disrupting the user if they are actively typing in another window of the same PID).
+            // keeps focus guard alive across async sheet/panel creation; refuses disrupting the user
+            // if they are actively typing in another window of the same PID).
             let res = bgcua.macos.press_key_bg_named(win.pid, win.wid, win.title, k, req.modifiers)
             if res == 1i32 {
                 return bgcua.types.ActionOutcome {

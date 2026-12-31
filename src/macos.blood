@@ -90,6 +90,15 @@ pub shareable extern service MacSys {
     fn ax_web_status(wid: u32, pid: i32, title: [u8]) -> u64 = "bgcua_sys_ax_web_status";
     fn ax_scroll(wid: u32, pid: i32, title: [u8], delta_y: i32, delta_x: i32) -> i32 = "bgcua_sys_ax_scroll";
     fn ax_click_at(wid: u32, pid: i32, title: [u8], gx: f64, gy: f64) -> u64 = "bgcua_sys_ax_click_at";
+    fn ax_menu_press(pid: i32, wid: u32, title: [u8], path_json: [u8]) -> u64 = "bgcua_sys_ax_menu_press";
+    fn ax_menu_shortcut(
+        pid: i32,
+        wid: u32,
+        title: [u8],
+        key: [u8],
+        keycode: i32,
+        flags_mask: u64,
+    ) -> u64 = "bgcua_sys_ax_menu_shortcut";
 
     // Background input (SkyLight SLEventPostToPid / CGEventField 51/58)
     fn click_at(
@@ -384,6 +393,80 @@ pub fn modifier_mask_for(modifiers: Vec<str>) -> u64 {
         }
     }
     flags
+}
+
+pub fn has_command_modifier(modifiers: Vec<str>) -> bool {
+    for m in modifiers {
+        let low = bgcua.types.to_ascii_lower(m)
+        if low == "cmd" || low == "command" || low == "meta" { return true }
+    }
+    false
+}
+
+// Apple HIToolbox / Accessibility AXMenuItemCmdModifiers bitmask.
+pub fn ax_menu_mods_for(modifiers: Vec<str>) -> i32 {
+    let m: i32 = 0i32
+    let has_cmd = false
+    for raw in modifiers {
+        let low = bgcua.types.to_ascii_lower(raw)
+        match low {
+            "shift" => { m = m | 1i32 }
+            "alt" | "option" => { m = m | 2i32 }
+            "ctrl" | "control" => { m = m | 4i32 }
+            "cmd" | "command" | "meta" => { has_cmd = true }
+            _ => {}
+        }
+    }
+    if !has_cmd { m = m | 8i32 }
+    m
+}
+
+pub fn normalize_menu_path(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end = i == n
+        let is_sep = !at_end && raw.byte(i) == 62u8 // '>'
+        if at_end || is_sep {
+            let seg = raw[start..i].trim()
+            if !seg.is_empty() {
+                out.push(seg.clone())
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn encode_menu_path_json(parts: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(91u8) // '['
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 { out.push_byte(44u8) } // ','
+        out.push_str(std.json.encode(parts[i]))
+        i = i + 1u64
+    }
+    out.push_byte(93u8) // ']'
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+pub fn ax_menu_press_path(pid: i32, wid: u32, title: str, parts: Vec<str>) -> Option<str> needs { MacSys } {
+    if parts.is_empty() { return .None }
+    let path_json = encode_menu_path_json(parts)
+    take_buf(MacSys.ax_menu_press(pid, wid, title, path_json))
+}
+
+pub fn ax_menu_shortcut_named(pid: i32, wid: u32, title: str, key: str, modifiers: Vec<str>) -> Option<str> needs { MacSys } {
+    let code_i32: i32 = match key_code_for(key) {
+        .Some(c) => c.to_i32(),
+        .None => -1i32,
+    }
+    let flags = modifier_mask_for(modifiers)
+    take_buf(MacSys.ax_menu_shortcut(pid, wid, title, key, code_i32, flags))
 }
 
 pub fn press_key_named(pid: i32, wid: u32, key: str, modifiers: Vec<str>) -> bool needs { MacSys } {
