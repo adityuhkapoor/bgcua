@@ -377,6 +377,9 @@ pub fn close(
     if !(bgcua.types.jbool(parsed, "ok") ?? false) {
         fail BrowserFailure { message: bgcua.types.jstr(parsed, "error") ?? "Failed to close window" }
     }
-    let _ = try { std.sys.Fs.remove(owned_file(win.wid))?; true } catch { std.sys.IoError { .. } => false }
+    let still_open = bgcua.types.jbool(parsed, "stillOpen") ?? false
+    if !still_open {
+        let _ = try { std.sys.Fs.remove(owned_file(win.wid))?; true } catch { std.sys.IoError { .. } => false }
+    }
     bgcua.types.jstr(parsed, "method") ?? "apple_events_close_window"
 }

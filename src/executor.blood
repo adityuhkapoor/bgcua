@@ -250,6 +250,42 @@ priv fn upload_value(files: Vec<str>, fallback: str) -> str {
     out
 }
 
+priv fn js_unavailable_err(err: str) -> bool {
+    err.contains("turned off") || err.contains("Apple Events") || err.contains("Allow JavaScript")
+}
+
+pub fn append_missing_portal_text(base_text: str, portals_json: str, max_chars: i32) -> (str, bool) {
+    let parsed = try { std.json.Value.parse(portals_json)? } catch { std.json.Bad { .. } => {
+        return (base_text.clone(), false)
+    } }
+    if !(bgcua.types.jbool(parsed, "ok") ?? false) {
+        return (base_text.clone(), false)
+    }
+    if !(bgcua.types.jbool(parsed, "hidden") ?? false) {
+        return (base_text.clone(), false)
+    }
+    let out = base_text.clone()
+    let added = false
+    let portals = bgcua.types.jstr_vec(parsed, "portals")
+    for ptxt in portals {
+        let trimmed = ptxt.trim()
+        if !trimmed.is_empty() && !out.contains(trimmed) {
+            if out.is_empty() {
+                out = trimmed.clone()
+            } else {
+                out = "$out\n$trimmed"
+            }
+            added = true
+        }
+    }
+    if !added { return (base_text.clone(), false) }
+    let limit = std.num.max(1i32, max_chars).to_u64()
+    if out.len() > limit {
+        return (out[0u64..limit].clone(), true)
+    }
+    (out, false)
+}
+
 priv fn try_tab_js_act(
     win: bgcua.types.WindowInfo,
     tab_id: str,
@@ -490,9 +526,19 @@ priv fn run_resolved(
                     let exact = req.exact_text ?? ""
                     let nth = req.nth ?? 0i32
                     let (probe_ok, _m, probe_err) = try_tab_js_act(win, tid, "find", role, text, exact, nth, "", 0.0, 0.0, 0i32, 0i32, "")
-                    let js_unavailable = !probe_ok && (probe_err.contains("turned off") || probe_err.contains("Apple Events") || probe_err.contains("Allow JavaScript"))
+                    let js_unavailable = !probe_ok && js_unavailable_err(probe_err)
                     if !js_unavailable {
+                        if want_present && probe_ok {
+                            return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab_js_poll")
+                        }
+                        if !want_present && !probe_ok {
+                            return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab_js_poll")
+                        }
                         while true {
+                            if timer.elapsed_ms().to_i64() >= timeout {
+                                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "timeout after ${timeout}ms")
+                            }
+                            std.time.sleep(std.time.millis(100i64))
                             let (found, _fm, _fe) = try_tab_js_act(win, tid, "find", role, text, exact, nth, "", 0.0, 0.0, 0i32, 0i32, "")
                             if want_present && found {
                                 return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab_js_poll")
@@ -500,10 +546,6 @@ priv fn run_resolved(
                             if !want_present && !found {
                                 return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab_js_poll")
                             }
-                            if timer.elapsed_ms().to_i64() >= timeout {
-                                return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "timeout after ${timeout}ms")
-                            }
-                            std.time.sleep(std.time.millis(100i64))
                         }
                     }
                 }
@@ -602,6 +644,35 @@ priv fn run_resolved(
                 win.wid, win.pid, win.title, scope, mc,
             ))
             let .Some(raw) = raw_opt else {
+                if bgcua.browser.is_browser(win) && scope != "window" {
+                    let as_win = bgcua.browser.as_window_id_for(win)
+                    if bgcua.macos.take_buf(bgcua.macos.MacSys.tab_read_text(
+                        win.wid, win.pid, win.bundle_id, win.title, as_win, "", mc,
+                    )) is .Some(traw) {
+                        let tparsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(traw)?) } catch { std.json.Bad { .. } => Option.None }
+                        if tparsed_opt is .Some(tp) {
+                            if bgcua.types.jbool(tp, "ok") ?? false {
+                                return bgcua.types.ActionOutcome {
+                                    op: req.op.clone(),
+                                    ok: true,
+                                    elapsed_ms: elapsed_ms(timer),
+                                    method: .Some("tab_js"),
+                                    message: .None,
+                                    node_json: .None,
+                                    tree_json: .None,
+                                    capture_json: .None,
+                                    window: .None,
+                                    tab_id: .None,
+                                    text: .Some(bgcua.redact.redact_sensitive_text(bgcua.types.jstr(tp, "text") ?? "")),
+                                    truncated: .Some(bgcua.types.jbool(tp, "truncated") ?? false),
+                                    foreground_leak: .None,
+                                    error_code: .None,
+                                    leak_json: .None,
+                                }
+                            }
+                        }
+                    }
+                }
                 return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Failed to read text for wid ${win.wid}")
             }
             let parsed = try {
@@ -609,6 +680,20 @@ priv fn run_resolved(
             } catch {
                 std.json.Bad { .. } => {
                     return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Failed to read text for wid ${win.wid}")
+                }
+            }
+            let ax_text = bgcua.types.jstr(parsed, "text") ?? ""
+            let ax_trunc = bgcua.types.jbool(parsed, "truncated") ?? false
+            let eff_text = ax_text
+            let eff_trunc = ax_trunc
+            if !ax_trunc && bgcua.browser.is_browser(win) && scope != "window" {
+                let as_win = bgcua.browser.as_window_id_for(win)
+                if bgcua.macos.take_buf(bgcua.macos.MacSys.tab_read_portals(
+                    win.wid, win.pid, win.bundle_id, win.title, as_win, "",
+                )) is .Some(pjson) {
+                    let (merged, ptrunc) = append_missing_portal_text(eff_text, pjson, mc)
+                    eff_text = merged
+                    eff_trunc = eff_trunc || ptrunc
                 }
             }
             bgcua.types.ActionOutcome {
@@ -622,8 +707,8 @@ priv fn run_resolved(
                 capture_json: .None,
                 window: .None,
                 tab_id: .None,
-                text: .Some(bgcua.redact.redact_sensitive_text(bgcua.types.jstr(parsed, "text") ?? "")),
-                truncated: .Some(bgcua.types.jbool(parsed, "truncated") ?? false),
+                text: .Some(bgcua.redact.redact_sensitive_text(eff_text)),
+                truncated: .Some(eff_trunc),
                 foreground_leak: .None,
                 error_code: .None,
                 leak_json: .None,
@@ -702,6 +787,8 @@ priv fn run_resolved(
             let text = req.text ?? ""
             let exact = req.exact_text ?? ""
             let nth = req.nth ?? 0i32
+            let allow_js_fallback = bgcua.browser.is_browser(win) && scope != "window" && req.delivery != .Some("ax")
+            let js_ok_to_poll = allow_js_fallback
             while true {
                 let hit_opt = bgcua.macos.parse_ax_hit(bgcua.macos.take_buf(bgcua.macos.MacSys.ax_find_live(
                     win.wid, win.pid, win.title, scope, role, text, exact, nth,
@@ -730,7 +817,21 @@ priv fn run_resolved(
                         }
                     }
                     .None => {
-                        if !want_present {
+                        // In occluded/hidden browser windows Blink pauses AX sync for newly mounted portals;
+                        // check the active tab's DOM before concluding the element is absent.
+                        let dom_found = false
+                        if js_ok_to_poll {
+                            let (f_ok, _fm, f_err) = try_tab_js_act(win, "", "find", role, text, exact, nth, "", 0.0, 0.0, 0i32, 0i32, "")
+                            if f_ok {
+                                dom_found = true
+                            } else if js_unavailable_err(f_err) {
+                                js_ok_to_poll = false
+                            }
+                        }
+                        if want_present && dom_found {
+                            return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab_js_poll")
+                        }
+                        if !want_present && !dom_found {
                             return bgcua.types.ActionOutcome {
                                 op: req.op.clone(),
                                 ok: true,
@@ -760,12 +861,22 @@ priv fn run_resolved(
         }
 
         "press" => {
+            let mode = req.delivery ?? "auto"
             let .Some(hit) = resolve_target_element(win, scope, req) else {
+                if mode != "ax" && req.id.is_none() && scope != "window" && bgcua.browser.is_browser(win) {
+                    let (js_ok, js_m, _js_e) = try_tab_js_act(
+                        win, "", "press",
+                        req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
+                        "", 0.0, 0.0, 0i32, 0i32, "",
+                    )
+                    if js_ok {
+                        return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab:$js_m")
+                    }
+                }
                 return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Element not found")
             }
             defer bgcua.macos.MacSys.ax_release(hit.handle)
 
-            let mode = req.delivery ?? "auto"
             let want_special_click = (req.right ?? false) || (req.double_click ?? false)
 
             // Direct AXPress first (trusted click, 0ms focus steal, immune to same-PID occlusion!)
@@ -846,13 +957,23 @@ priv fn run_resolved(
         }
 
         "select" => {
+            let mode = req.delivery ?? "auto"
             let .Some(hit) = resolve_target_element(win, scope, req) else {
+                if mode != "ax" && req.id.is_none() && scope != "window" && bgcua.browser.is_browser(win) {
+                    let (js_ok, js_m, _js_e) = try_tab_js_act(
+                        win, "", "select",
+                        req.role ?? "", req.text ?? "", req.exact_text ?? "", req.nth ?? 0i32,
+                        "", 0.0, 0.0, 0i32, 0i32, "",
+                    )
+                    if js_ok {
+                        return bgcua.types.ActionOutcome.ok_simple(req.op, elapsed_ms(timer), "tab:$js_m")
+                    }
+                }
                 return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Element not found for select")
             }
             defer bgcua.macos.MacSys.ax_release(hit.handle)
 
             let want_selected = req.selected ?? true
-            let mode = req.delivery ?? "auto"
             if mode == "auto" || mode == "ax" {
                 let (ok, method, err) = do_ax_select(hit.handle, want_selected)
                 if ok {
