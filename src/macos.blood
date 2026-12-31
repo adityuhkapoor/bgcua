@@ -9,6 +9,7 @@ pub shareable extern service MacSys {
     // Misc helpers
     fn is_executable(path: [u8]) -> i32 = "bgcua_sys_is_executable";
     fn mime_type_for_path(path: [u8]) -> u64 = "bgcua_sys_mime_type_for_path";
+    fn tab_act_js(op: [u8], val: [u8]) -> u64 = "bgcua_sys_tab_act_js";
     fn uuid8() -> u64 = "bgcua_sys_uuid8";
 
     // Window discovery & front process
@@ -277,6 +278,10 @@ pub fn is_executable_file(path: str) -> bool needs { MacSys } {
 
 pub fn mime_type_for_path(path: str) -> str needs { MacSys } {
     take_buf(MacSys.mime_type_for_path(path)) ?? "application/octet-stream"
+}
+
+pub fn tab_act_js(op: str, val: str) -> str needs { MacSys } {
+    take_buf(MacSys.tab_act_js(op, val)) ?? ""
 }
 
 pub fn random_token8() -> str needs { MacSys } {
