@@ -4240,67 +4240,21 @@ uint64_t bgcua_sys_mime_type_for_path(const uint8_t *path_ptr, size_t path_len) 
     }
 }
 
-// Perform DOM action in ANY tab (including non-active / alternative tabs!) via Apple Events JS (0ms focus steal!)
-uint64_t bgcua_sys_tab_act(
-    uint32_t wid, int32_t pid,
-    const uint8_t *bundle_ptr, size_t bundle_len,
-    const uint8_t *title_ptr, size_t title_len,
-    const uint8_t *as_win_ptr, size_t as_win_len,
-    const uint8_t *tab_id_ptr, size_t tab_id_len,
-    const uint8_t *op_ptr, size_t op_len,
-    const uint8_t *role_ptr, size_t role_len,
-    const uint8_t *text_ptr, size_t text_len,
-    const uint8_t *exact_ptr, size_t exact_len,
+static NSString *bg_build_tab_act_js(
+    NSString *op,
+    NSString *role,
+    NSString *text,
+    NSString *exact,
     int32_t nth,
-    const uint8_t *val_ptr, size_t val_len,
-    double vx, double vy,
-    int32_t delta_x, int32_t delta_y,
-    const uint8_t *key_ptr, size_t key_len
+    NSString *val,
+    double vx,
+    double vy,
+    int32_t delta_x,
+    int32_t delta_y,
+    NSString *keyName,
+    NSString *uploadJson
 ) {
-    @autoreleasepool {
-        NSString *bundleId = nsstr_from_slice(bundle_ptr, bundle_len);
-        NSString *title = nsstr_from_slice(title_ptr, title_len);
-        NSString *asWinId = nsstr_from_slice(as_win_ptr, as_win_len);
-        NSString *tabId = nsstr_from_slice(tab_id_ptr, tab_id_len);
-        const BgBrowserSpec *spec = bg_spec_for_bundle(bundleId);
-        if (!spec) return buf_store_json(@{ @"ok": @NO, @"error": @"Not a scriptable browser" });
-        if (asWinId.length == 0 && wid > 0 && pid > 0) {
-            asWinId = bg_resolve_as_win_id_for_cg_wid(spec, pid, wid, title) ?: @"";
-        }
-        NSString *op = nsstr_from_slice(op_ptr, op_len);
-        NSString *role = nsstr_from_slice(role_ptr, role_len);
-        NSString *text = nsstr_from_slice(text_ptr, text_len);
-        NSString *exact = nsstr_from_slice(exact_ptr, exact_len);
-        NSString *val = nsstr_from_slice(val_ptr, val_len);
-        NSString *keyName = nsstr_from_slice(key_ptr, key_len);
-
-        // For op=upload, read local file paths on the host and pass base64 payloads into DataTransfer.
-        NSString *uploadJson = @"[]";
-        if ([op isEqualToString:@"upload"]) {
-            NSArray<NSString *> *paths = [val componentsSeparatedByString:@"\n"];
-            NSMutableArray *items = [NSMutableArray array];
-            for (NSString *rawPath in paths) {
-                NSString *p = [rawPath stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                if (p.length == 0) continue;
-                NSData *data = [NSData dataWithContentsOfFile:p];
-                if (!data) {
-                    return buf_store_json(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Failed to read file: %@", p] });
-                }
-                NSString *mime = bg_mime_type_for_path(p);
-                [items addObject:@{
-                    @"name": p.lastPathComponent ?: @"upload.bin",
-                    @"mime": mime,
-                    @"b64": [data base64EncodedStringWithOptions:0],
-                }];
-            }
-            if (items.count == 0) {
-                return buf_store_json(@{ @"ok": @NO, @"error": @"No file paths provided for op=upload" });
-            }
-            NSData *jd = [NSJSONSerialization dataWithJSONObject:items options:0 error:nil];
-            if (jd) uploadJson = [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] ?: @"[]";
-        }
-
-        NSString *js = [NSString stringWithFormat:
+    return [NSString stringWithFormat:
             @"(() => { try {"
             @"  const op = %@, wantRole = %@.toLowerCase(), wantText = %@.toLowerCase(), wantExact = %@.toLowerCase(), nth = %d, val = %@, vx = %f, vy = %f, dx = %d, dy = %d, keyName = %@, uploadFiles = %@;"
             @"  const roleOf = (el) => {"
@@ -4313,6 +4267,22 @@ uint64_t bgcua_sys_tab_act(
             @"    if (tag === 'input') { const t = (el.type || 'text').toLowerCase(); if (t === 'checkbox') return 'axcheckbox'; if (t === 'radio') return 'axradiobutton'; if (t === 'submit' || t === 'button') return 'axbutton'; return 'axtextfield'; }"
             @"    if (tag === 'select') return 'axpopupbutton';"
             @"    return 'ax' + tag;"
+            @"  };"
+            @"  const resolveEditable = (rawEl) => {"
+            @"    if (!rawEl) return null;"
+            @"    if (rawEl.tagName === 'INPUT' || rawEl.tagName === 'TEXTAREA' || rawEl.tagName === 'SELECT') return rawEl;"
+            @"    if (rawEl.closest) {"
+            @"      const nearestCe = rawEl.closest('[contenteditable]');"
+            @"      if (nearestCe) {"
+            @"        const ceAttr = (nearestCe.getAttribute('contenteditable') || '').toLowerCase();"
+            @"        if (ceAttr === '' || ceAttr === 'true' || ceAttr === 'plaintext-only') return nearestCe;"
+            @"        if (ceAttr === 'false') return rawEl;"
+            @"      }"
+            @"      const ceHost = rawEl.closest('[contenteditable=\"true\"], [contenteditable=\"\"], [contenteditable=\"plaintext-only\"]');"
+            @"      if (ceHost) return ceHost;"
+            @"    }"
+            @"    if (rawEl.isContentEditable) return rawEl;"
+            @"    return rawEl;"
             @"  };"
             @"  const labelOf = (el) => ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.innerText || el.textContent || '') + ' ' + (el.value || '')).trim();"
             @"  const findTarget = () => {"
@@ -4373,21 +4343,147 @@ uint64_t bgcua_sys_tab_act(
             @"  if (op === 'find') return JSON.stringify({ok: true, found: true, role: roleOf(el), text: labelOf(el).slice(0, 120)});"
             @"  if (op === 'press' || op === 'select') { el.scrollIntoView({block: 'center'}); el.focus?.(); el.click(); return JSON.stringify({ok: true, method: 'js_click', role: roleOf(el)}); }"
             @"  if (op === 'fill') {"
-            @"    el.scrollIntoView({block: 'center'}); el.focus();"
-            @"    if (el.isContentEditable) { el.textContent = val; }"
-            @"    else {"
-            @"      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
-            @"      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;"
-            @"      if (setter) setter.call(el, val); else el.value = val;"
+            @"    const target = resolveEditable(el);"
+            @"    if (!target) return JSON.stringify({ok: false, found: false, error: 'Editable element not found in tab'});"
+            @"    target.scrollIntoView({block: 'center'}); target.focus?.();"
+            @"    if (target.isContentEditable) {"
+            @"      const sel = window.getSelection ? window.getSelection() : null;"
+            @"      const selectAll = () => {"
+            @"        if (!sel || !document.createRange) return;"
+            @"        const range = document.createRange();"
+            @"        range.selectNodeContents(target);"
+            @"        sel.removeAllRanges();"
+            @"        sel.addRange(range);"
+            @"      };"
+            @"      const norm = (s) => String(s || '').replace(/[\\u200b-\\u200d\\ufeff]/g, '').replace(/\\u00a0/g, ' ').replace(/\\s+/g, ' ').trim();"
+            @"      const wantNorm = norm(val);"
+            @"      const matchesVal = () => norm(target.innerText || target.textContent || '') === wantNorm;"
+            @"      selectAll();"
+            @"      let strategy = 'execCommand';"
+            @"      let applied = false;"
+            @"      try {"
+            @"        if (val === '') {"
+            @"          applied = !!(document.execCommand && document.execCommand('delete', false, null));"
+            @"        } else {"
+            @"          applied = !!(document.execCommand && document.execCommand('insertText', false, val));"
+            @"        }"
+            @"      } catch (_) { applied = false; }"
+            @"      const appliedOk = (applied && matchesVal()) || (val === '' && matchesVal());"
+            @"      if (!appliedOk) {"
+            @"        selectAll();"
+            @"        let pasteHandled = false;"
+            @"        try {"
+            @"          const dt = new DataTransfer();"
+            @"          dt.setData('text/plain', val);"
+            @"          const pasteEv = new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true});"
+            @"          const notCanceled = target.dispatchEvent(pasteEv);"
+            @"          pasteHandled = !notCanceled || matchesVal();"
+            @"        } catch (_) { pasteHandled = false; }"
+            @"        if (pasteHandled) {"
+            @"          strategy = 'paste';"
+            @"        } else {"
+            @"          target.textContent = val;"
+            @"          target.dispatchEvent(new InputEvent('input', {inputType: 'insertText', data: val, bubbles: true, composed: true}));"
+            @"          strategy = 'textContent';"
+            @"        }"
+            @"      }"
+            @"      target.dispatchEvent(new Event('change', {bubbles: true}));"
+            @"      return JSON.stringify({ok: true, method: 'js_fill', strategy: strategy, role: roleOf(target)});"
             @"    }"
-            @"    el.dispatchEvent(new Event('input', {bubbles: true}));"
-            @"    el.dispatchEvent(new Event('change', {bubbles: true}));"
-            @"    return JSON.stringify({ok: true, method: 'js_fill', role: roleOf(el)});"
+            @"    const tag = (target.tagName || '').toUpperCase();"
+            @"    if (tag === 'TEXTAREA' || tag === 'INPUT') {"
+            @"      const proto = tag === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
+            @"      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;"
+            @"      if (setter) setter.call(target, val); else target.value = val;"
+            @"    } else if ('value' in target) {"
+            @"      target.value = val;"
+            @"    } else {"
+            @"      return JSON.stringify({ok: false, error: 'Element is not editable: ' + tag});"
+            @"    }"
+            @"    target.dispatchEvent(new Event('input', {bubbles: true}));"
+            @"    target.dispatchEvent(new Event('change', {bubbles: true}));"
+            @"    return JSON.stringify({ok: true, method: 'js_fill', strategy: 'value_setter', role: roleOf(target)});"
             @"  }"
             @"  return JSON.stringify({ok: false, error: 'unsupported tab op: ' + op});"
             @"} catch (e) { return JSON.stringify({ok: false, error: String(e)}); } })()",
             bg_js_literal(op), bg_js_literal(role), bg_js_literal(text), bg_js_literal(exact),
-            nth, bg_js_literal(val), vx, vy, delta_x, delta_y, bg_js_literal(keyName), uploadJson];
+            nth, bg_js_literal(val), vx, vy, delta_x, delta_y, bg_js_literal(keyName), uploadJson ?: @"[]"];
+}
+
+uint64_t bgcua_sys_tab_act_js(
+    const uint8_t *op_ptr, size_t op_len,
+    const uint8_t *val_ptr, size_t val_len
+) {
+    @autoreleasepool {
+        NSString *op = nsstr_from_slice(op_ptr, op_len);
+        NSString *val = nsstr_from_slice(val_ptr, val_len);
+        NSString *js = bg_build_tab_act_js(op, @"", @"", @"", 0, val, 0.0, 0.0, 0, 0, @"", @"[]");
+        return buf_store_nsdata([js dataUsingEncoding:NSUTF8StringEncoding]);
+    }
+}
+
+// Perform DOM action in ANY tab (including non-active / alternative tabs!) via Apple Events JS (0ms focus steal!)
+uint64_t bgcua_sys_tab_act(
+    uint32_t wid, int32_t pid,
+    const uint8_t *bundle_ptr, size_t bundle_len,
+    const uint8_t *title_ptr, size_t title_len,
+    const uint8_t *as_win_ptr, size_t as_win_len,
+    const uint8_t *tab_id_ptr, size_t tab_id_len,
+    const uint8_t *op_ptr, size_t op_len,
+    const uint8_t *role_ptr, size_t role_len,
+    const uint8_t *text_ptr, size_t text_len,
+    const uint8_t *exact_ptr, size_t exact_len,
+    int32_t nth,
+    const uint8_t *val_ptr, size_t val_len,
+    double vx, double vy,
+    int32_t delta_x, int32_t delta_y,
+    const uint8_t *key_ptr, size_t key_len
+) {
+    @autoreleasepool {
+        NSString *bundleId = nsstr_from_slice(bundle_ptr, bundle_len);
+        NSString *title = nsstr_from_slice(title_ptr, title_len);
+        NSString *asWinId = nsstr_from_slice(as_win_ptr, as_win_len);
+        NSString *tabId = nsstr_from_slice(tab_id_ptr, tab_id_len);
+        const BgBrowserSpec *spec = bg_spec_for_bundle(bundleId);
+        if (!spec) return buf_store_json(@{ @"ok": @NO, @"error": @"Not a scriptable browser" });
+        if (asWinId.length == 0 && wid > 0 && pid > 0) {
+            asWinId = bg_resolve_as_win_id_for_cg_wid(spec, pid, wid, title) ?: @"";
+        }
+        NSString *op = nsstr_from_slice(op_ptr, op_len);
+        NSString *role = nsstr_from_slice(role_ptr, role_len);
+        NSString *text = nsstr_from_slice(text_ptr, text_len);
+        NSString *exact = nsstr_from_slice(exact_ptr, exact_len);
+        NSString *val = nsstr_from_slice(val_ptr, val_len);
+        NSString *keyName = nsstr_from_slice(key_ptr, key_len);
+
+        // For op=upload, read local file paths on the host and pass base64 payloads into DataTransfer.
+        NSString *uploadJson = @"[]";
+        if ([op isEqualToString:@"upload"]) {
+            NSArray<NSString *> *paths = [val componentsSeparatedByString:@"\n"];
+            NSMutableArray *items = [NSMutableArray array];
+            for (NSString *rawPath in paths) {
+                NSString *p = [rawPath stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (p.length == 0) continue;
+                NSData *data = [NSData dataWithContentsOfFile:p];
+                if (!data) {
+                    return buf_store_json(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Failed to read file: %@", p] });
+                }
+                NSString *mime = bg_mime_type_for_path(p);
+                [items addObject:@{
+                    @"name": p.lastPathComponent ?: @"upload.bin",
+                    @"mime": mime,
+                    @"b64": [data base64EncodedStringWithOptions:0],
+                }];
+            }
+            if (items.count == 0) {
+                return buf_store_json(@{ @"ok": @NO, @"error": @"No file paths provided for op=upload" });
+            }
+            NSData *jd = [NSJSONSerialization dataWithJSONObject:items options:0 error:nil];
+            if (jd) uploadJson = [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding] ?: @"[]";
+        }
+
+        NSString *js = bg_build_tab_act_js(
+            op, role, text, exact, nth, val, vx, vy, delta_x, delta_y, keyName, uploadJson);
 
         BOOL isMutatingTabOp = [op isEqualToString:@"press"] ||
             [op isEqualToString:@"select"] ||

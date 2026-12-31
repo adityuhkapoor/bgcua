@@ -679,3 +679,38 @@ test "upload mime type lookup covers video, audio, images, documents, and fallba
     let req_opt = bgcua.types.parse_action_request(parsed, .None)
     assert req_opt is .Some(r) && r.op == "upload" && r.files.len() == 2u64 && r.files[0u64] == "/tmp/a.mp4" && r.files[1u64] == "/tmp/b.mov"
 }
+
+test "tab_act fill JS resolves contenteditable ancestors and uses rich-editor insertion" {
+    provide { bgcua.macos.MacSys } {
+        let js = bgcua.macos.tab_act_js("fill", "hello caption")
+        assert js.len() > 200u64
+
+        // Escapes value literal and sets op
+        assert js.contains("const op = \"fill\"")
+        assert js.contains("val = \"hello caption\"")
+
+        // Walks up contenteditable ancestor before checking tag prototypes
+        assert js.contains("const resolveEditable = (rawEl) =>")
+        assert js.contains("rawEl.closest('[contenteditable]')")
+        assert js.contains("ceAttr === 'false'")
+        assert js.contains("[contenteditable=\"true\"]")
+        assert js.contains("const target = resolveEditable(el);")
+
+        // Uses Selection/Range + execCommand('insertText') for rich editors (Draft.js / Lexical / Slate / ProseMirror)
+        assert js.contains("range.selectNodeContents(target);")
+        assert js.contains("sel.removeAllRanges();")
+        assert js.contains("sel.addRange(range);")
+        assert js.contains("document.execCommand('insertText', false, val)")
+        assert js.contains("document.execCommand('delete', false, null)")
+
+        // Falls back to synthetic ClipboardEvent paste, then textContent + composed InputEvent
+        assert js.contains("new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true})")
+        assert js.contains("dt.setData('text/plain', val);")
+        assert js.contains("new InputEvent('input', {inputType: 'insertText', data: val, bubbles: true, composed: true})")
+
+        // Guards HTMLInputElement/HTMLTextAreaElement prototype setter against non-input elements
+        assert js.contains("if (tag === 'TEXTAREA' || tag === 'INPUT')")
+        assert js.contains("Element is not editable: ")
+        assert js.contains("strategy: 'value_setter'")
+    }
+}
