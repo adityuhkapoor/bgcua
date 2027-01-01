@@ -39,6 +39,22 @@ pub fn classify_foreground_leak(
     .None
 }
 
+pub fn classify_foreground_leak_guarded(
+    before_pid: i32,
+    before_wid: u32,
+    after_pid: i32,
+    after_wid: u32,
+    target_pid: i32,
+    target_wid: u32,
+    target_above_before: bool,
+    user_yielded: bool,
+) -> Option<str> {
+    if user_yielded { return .None }
+    classify_foreground_leak(
+        before_pid, before_wid, after_pid, after_wid, target_pid, target_wid, target_above_before,
+    )
+}
+
 pub struct PendingFgCheck {
     pub before: bgcua.types.FrontInfo,
     pub target_pid: i32,
@@ -85,9 +101,13 @@ priv fn enforce_zero_foreground_checked(
     )
     let target_above = target_above_i != 0i32
     let interventions = bgcua.macos.MacSys.fg_guard_interventions()
+    let user_yielded = bgcua.macos.MacSys.fg_guard_user_yielded() != 0i32
+    if user_yielded {
+        return outcome
+    }
 
-    let leak_kind: Option<str> = match classify_foreground_leak(
-        before.pid, before.wid, after_pid, after_wid, target_pid, target_wid, target_above,
+    let leak_kind: Option<str> = match classify_foreground_leak_guarded(
+        before.pid, before.wid, after_pid, after_wid, target_pid, target_wid, target_above, user_yielded,
     ) {
         .Some(k) => .Some(k),
         .None => if (mask & 2i32) != 0i32 { .Some("same_pid_window_raised") } else { .None },

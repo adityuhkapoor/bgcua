@@ -203,6 +203,19 @@ test "deterministic foreground leak classifier and loud outcome encoding" {
     // 6. Targeting the window the user is already in: not a leak
     assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 10u32, false).is_none()
 
+    // 6b. User-initiated switch into Chrome (or target window) yields cleanly instead of yanking focus back
+    assert bgcua.executor.classify_foreground_leak_guarded(100i32, 10u32, 200i32, 20u32, 200i32, 20u32, true, true).is_none()
+    assert bgcua.executor.classify_foreground_leak_guarded(100i32, 10u32, 100i32, 20u32, 100i32, 20u32, true, true).is_none()
+    let real_leak = bgcua.executor.classify_foreground_leak_guarded(100i32, 10u32, 200i32, 20u32, 200i32, 20u32, true, false)
+    assert real_leak is .Some(k) && k == "app_foregrounded"
+
+    // 6c. Owned tab matching allows bgcua tabId coexistence when user hops onto another tab in the same window
+    assert bgcua.browser.is_owned_tab_match(.Some("tab-123"), "tab-123", false)
+    assert bgcua.browser.is_owned_tab_match(.Some("tab-456"), "", true)
+    assert !bgcua.browser.is_owned_tab_match(.Some("tab-999"), "tab-123", false)
+    assert !bgcua.browser.is_owned_tab_match(.None, "tab-123", false)
+    assert !bgcua.browser.is_owned_tab_match(.Some(""), "tab-123", true)
+
     // 7. Loud outcome JSON serialization carries foregroundLeak, errorCode, and leak object
     let o = bgcua.types.ActionOutcome {
         op: "press",

@@ -142,17 +142,31 @@ pub fn as_window_id_for(win: bgcua.types.WindowInfo) -> str needs { std.sys.Env,
     }
 }
 
+pub fn is_owned_tab_match(tab_id: Option<str>, owned_win_tab_id: str, has_owned_tab_rec: bool) -> bool {
+    let .Some(tid) = tab_id else { return false }
+    if tid.is_empty() { return false }
+    has_owned_tab_rec || (!owned_win_tab_id.is_empty() && owned_win_tab_id == tid)
+}
+
 pub fn blocked(
     win: bgcua.types.WindowInfo,
     tab_id: Option<str>,
     allow_foreground: bool,
 ) -> Option<str> needs { std.sys.Env, std.sys.Fs, bgcua.macos.MacSys } {
     if allow_foreground { return .None }
-    // Actions targeting a specific non-active/owned tab do not steal focus or disturb the user's active tab
-    if tab_id is .Some(tid) {
-        if !tid.is_empty() && read_owned_tab(tid).is_some() { return .None }
+    let owned_win = read_owned(win)
+    let owned_win_tid = match owned_win {
+        .Some(o) => o.tab_id.clone(),
+        .None => "",
     }
-    if read_owned(win).is_none() { return .None }
+    let has_tab_rec = match tab_id {
+        .Some(tid) => !tid.is_empty() && read_owned_tab(tid).is_some(),
+        .None => false,
+    }
+    // Actions targeting a specific owned tab (from mode='tab' OR mode='window') do not steal focus
+    // or disturb the user if the user hops into that Chrome window to use a different tab.
+    if is_owned_tab_match(tab_id, owned_win_tid, has_tab_rec) { return .None }
+    if owned_win.is_none() { return .None }
     let .Some(front) = bgcua.front.now() else { return .None }
     if front.wid != win.wid { return .None }
     .Some("wid ${win.wid} is the window the user is working in now. Leave it and open another with op=open, or pass allowForeground=true")
