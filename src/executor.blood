@@ -557,6 +557,34 @@ priv fn run_resolved(
                         return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err)
                     }
                 }
+                "tree" => {
+                    let as_win = bgcua.browser.as_window_id_for(win)
+                    let io_flag: i32 = if (req.interactive_only ?? false) { 1i32 } else { 0i32 }
+                    let filter = req.filter ?? ""
+                    let max_nodes = 400i32
+                    if bgcua.macos.take_buf(bgcua.macos.MacSys.tab_act(
+                        win.wid, win.pid, win.bundle_id, win.title, as_win, tid,
+                        "tree", "", filter, "", io_flag, "", 0.0, 0.0, max_nodes, 0i32, "",
+                    )) is .Some(raw) {
+                        let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => {
+                            return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), "Invalid JSON from tab tree read")
+                        } }
+                        if bgcua.types.jbool(parsed, "ok") ?? false {
+                            return bgcua.types.ActionOutcome {
+                                op: req.op.clone(), ok: true, elapsed_ms: elapsed_ms(timer),
+                                method: .Some("tab_js"), message: .None,
+                                node_json: .None, tree_json: .Some(bgcua.redact.redact_tree_json(raw)), capture_json: .None,
+                                window: .None, tab_id: .Some(tid.clone()),
+                                text: .None, truncated: .None,
+                                foreground_leak: .None, error_code: .None, leak_json: .None,
+                            }
+                        }
+                        let err = bgcua.types.jstr(parsed, "error") ?? "Failed to read tab tree $tid"
+                        if !js_unavailable_err(err) {
+                            return bgcua.types.ActionOutcome.fail_msg(req.op, elapsed_ms(timer), err)
+                        }
+                    }
+                }
                 "assert" => {
                     return bgcua.ops.run_assert(win, eff_tab_id, scope, req, timer)
                 }
