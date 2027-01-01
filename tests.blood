@@ -774,6 +774,28 @@ test "tab_act findTarget pierces shadow DOM, prefers innermost clickable match, 
     }
 }
 
+test "tab_act supports WAI-ARIA textbox/date role aliases, label-to-control fill, dialog preference, and tab tree op" {
+    provide { bgcua.macos.MacSys } {
+        let fill_js = bgcua.macos.tab_act_js("fill", "2027-02-01")
+        assert fill_js.contains("const roleMatches = (el, want) =>")
+        assert fill_js.contains("w === 'textbox' || w === 'textfield' || w === 'input'")
+        assert fill_js.contains("if (rawEl.tagName === 'LABEL')")
+        assert fill_js.contains("if (rawEl.control) return rawEl.control;")
+        assert fill_js.contains("const found = anc.querySelectorAll ? anc.querySelectorAll(editSel) : [];")
+        assert fill_js.contains("const openDialogs = () =>")
+        assert fill_js.contains("const inDlg = pool.filter((el) => topDlg.contains(el));")
+        assert !fill_js.contains("// ")
+
+        let tree_js = bgcua.macos.tab_act_js("tree", "")
+        assert tree_js.contains("const op = \"tree\"")
+        assert tree_js.contains("if (op === 'tree')")
+        assert tree_js.contains("method: 'tab_js'")
+        assert tree_js.contains("dialogOpen: !!topDlg")
+        assert !tree_js.contains("// ")
+    }
+    assert bgcua.mcp.TOOLS_SCHEMA_JSON.contains("Optional tab ID to read a specific (including non-active) tab's DOM tree")
+}
+
 test "append_missing_portal_text appends hidden-tab portal text without duplicating visible AX text" {
     let base = "Row A\nRow B"
     let visible_json = "{\"ok\":true,\"hidden\":false,\"portals\":[\"Hidden Menu\"]}"

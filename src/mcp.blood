@@ -119,6 +119,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
         "app": {"type": "string"},
         "profile": {"type": "string"},
         "titleContains": {"type": "string"},
+        "tabId": {"type": "string", "description": "Optional tab ID to read a specific (including non-active) tab's DOM tree without switching active tab"},
         "scope": {"type": "string", "enum": ["content", "window"], "description": "content (default, skips Chrome bookmarks/toolbars) or window"},
         "interactiveOnly": {"type": "boolean"},
         "filter": {"type": "string", "description": "Pipe-separated case-insensitive filter (e.g. 'Sign|Enable|Close')"},
@@ -370,10 +371,25 @@ pub fn dispatch_tool(
                 return "{\"ok\":false,\"error\":\"Window not found\"}"
             }
             let scope = bgcua.types.jstr(args, "scope") ?? "content"
+            let tab_id = bgcua.types.jstr(args, "tabId") ?? ""
             let io_flag: i32 = if (bgcua.types.jbool(args, "interactiveOnly") ?? false) { 1i32 } else { 0i32 }
             let filter = bgcua.types.jstr(args, "filter") ?? ""
             let max_depth = bgcua.types.ji32(args, "maxDepth") ?? 28i32
             let max_nodes = bgcua.types.ji32(args, "maxNodes") ?? 400i32
+            if !tab_id.is_empty() && bgcua.browser.is_browser(win) {
+                let as_win = bgcua.browser.as_window_id_for(win)
+                match bgcua.macos.take_buf(bgcua.macos.MacSys.tab_act(
+                    win.wid, win.pid, win.bundle_id, win.title, as_win, tab_id,
+                    "tree", "", filter, "", io_flag, "", 0.0, 0.0, max_nodes, 0i32, "",
+                )) {
+                    .Some(tab_tree_json) => {
+                        return bgcua.redact.redact_tree_json(tab_tree_json)
+                    }
+                    .None => {
+                        return "{\"ok\":false,\"error\":\"Tab tree failed for tab ${tab_id}\"}"
+                    }
+                }
+            }
             match bgcua.macos.take_buf(bgcua.macos.MacSys.ax_tree(
                 win.wid, win.pid, win.title, scope, io_flag, filter, max_depth, max_nodes,
             )) {
