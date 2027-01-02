@@ -1005,3 +1005,28 @@ test "zero-flashbang formal invariants: intruder click never yields, no Chromium
     assert !bgcua.browser.should_close_owned_window_on_tab_close(false, "", "861971852")
     assert !bgcua.browser.should_close_owned_window_on_tab_close(true, "861971852", "861971999")
 }
+
+test "tab_act fill uses trusted execCommand on textarea/input with composed fallback, and key pierces shadow DOM activeElement" {
+    provide { bgcua.macos.MacSys } {
+        let fill_js = bgcua.macos.tab_act_js("fill", "hello shadow react")
+        assert fill_js.contains("window.__bgcuaLastTarget = target;")
+        assert fill_js.contains("target.focus?.({preventScroll: true});")
+        assert fill_js.contains("document.execCommand('insertText', false, val) && target.value === val")
+        assert fill_js.contains("strategy: 'execCommand'")
+        assert fill_js.contains("target._valueTracker.setValue")
+        assert fill_js.contains("new InputEvent('beforeinput'")
+        assert fill_js.contains("new InputEvent('input'")
+        assert fill_js.contains("composed: true")
+        assert !fill_js.contains("// ")
+
+        let key_js = bgcua.macos.tab_act_js("key", "")
+        assert key_js.contains("const deepActive = () =>")
+        assert key_js.contains("while (cur && cur.shadowRoot && cur.shadowRoot.activeElement) cur = cur.shadowRoot.activeElement;")
+        assert key_js.contains("window.__bgcuaLastTarget && window.__bgcuaLastTarget.isConnected")
+        assert key_js.contains("const notCanceled = el.dispatchEvent(kd);")
+        assert key_js.contains("if (k === 'Enter' && notCanceled && el.form)")
+        assert key_js.contains("composed: true")
+        assert !key_js.contains("// ")
+    }
+}
+
