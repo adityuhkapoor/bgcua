@@ -1073,3 +1073,12 @@ test "tab_act handles target=_blank anchors in background tabs and tab_read_text
     }
 }
 
+
+test "fanout detects Chromium network error pages without flagging ordinary content" {
+    assert bgcua.ops.is_chromium_network_error("This site can’t be reached\n\nexample.invalid unexpectedly closed the connection.\nERR_CONNECTION_CLOSED\nReload\nDetails")
+    assert bgcua.ops.is_chromium_network_error("This site can't be reached\nCheck the URL.\nDNS_PROBE_FINISHED_NXDOMAIN")
+    assert !bgcua.ops.is_chromium_network_error("Troubleshooting\nThis site can’t be reached\nERR_CONNECTION_CLOSED")
+    assert !bgcua.ops.is_chromium_network_error("This site can’t be reached\nTry reloading")
+    assert !bgcua.ops.is_chromium_network_error("This site can’t be reached: a guide\nERR_CONNECTION_CLOSED")
+    assert !bgcua.ops.is_chromium_network_error("")
+}

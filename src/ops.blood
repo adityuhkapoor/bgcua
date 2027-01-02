@@ -461,6 +461,16 @@ pub fn format_fanout_text_timeout_message(
     "timeout after ${total_timeout_ms}ms (open/navigate used ${open_spent_ms}ms, text read timed out after ${text_budget_ms}ms)"
 }
 
+// Chromium can finish loading an internal network error document and still
+// return a successful text read. Require the heading and a diagnostic line
+// together so articles merely mentioning an error code are unaffected.
+pub fn is_chromium_network_error(text: str) -> bool {
+    let page = text.trim()
+    let heading = page.starts_with("This site can’t be reached\n")
+        || page.starts_with("This site can't be reached\n")
+    heading && (page.contains("\nERR_") || page.contains("\nDNS_PROBE_"))
+}
+
 pub fn run_fanout(
     mut state: bgcua.types.BridgeState,
     args: std.json.Value,
@@ -633,16 +643,17 @@ pub fn run_fanout(
         }
 
         if text_out.ok {
+            let network_error = text_out.text is .Some(body) && is_chromium_network_error(body)
             items.push(FanoutItem {
                 url: url.clone(),
-                ok: true,
+                ok: !network_error,
                 elapsed_ms: item_timer.elapsed_ns().to_f64() / 1000000.0,
                 wid: if req.keep_open { .Some(open_wid) } else { .None },
                 tab_id: if req.keep_open { open_tid } else { .None },
                 text: text_out.text,
                 truncated: text_out.truncated,
-                error: .None,
-                message: .None,
+                error: if network_error { .Some("browser_network_error") } else { .None },
+                message: if network_error { .Some("Browser returned a network error page") } else { .None },
             })
         } else {
             let raw_err_msg = text_out.message ?? "Failed to read text"
