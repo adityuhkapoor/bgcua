@@ -1030,3 +1030,29 @@ test "tab_act fill uses trusted execCommand on textarea/input with composed fall
     }
 }
 
+test "tab_act resolves tree node ids via __bgcuaNodeMap, exposes anchor href, rejects empty selectors, and selects HTML <select> options" {
+    provide { bgcua.macos.MacSys } {
+        let tree_js = bgcua.macos.tab_act_js("tree", "")
+        assert tree_js.contains("window.__bgcuaNodeMap = nodeMap;")
+        assert tree_js.contains("nodeMap[id] = item.el;")
+        assert tree_js.contains("el.tagName === 'A' && typeof el.href === 'string'")
+        assert !tree_js.contains("// ")
+
+        let press_id_js = bgcua.macos.tab_act_js_for_id("press", "t331", "")
+        assert press_id_js.contains("wantId = \"t331\"")
+        assert press_id_js.contains("const map = window.__bgcuaNodeMap;")
+        assert press_id_js.contains("if (mapped && mapped.isConnected) return mapped;")
+        assert press_id_js.contains("Selector required (id, role, text, or exactText)")
+        assert !press_id_js.contains("// ")
+
+        let sel_js = bgcua.macos.tab_act_js_for_id("select", "t56", "Peninsula")
+        assert sel_js.contains("wantId = \"t56\"")
+        assert sel_js.contains("const selectOptionInEl = (sel, wantRaw) =>")
+        assert sel_js.contains("HTMLSelectElement.prototype")
+        assert sel_js.contains("method: 'js_select'")
+        assert sel_js.contains("value required to select an option in <select>")
+        assert sel_js.contains("if (tag === 'SELECT')")
+        assert !sel_js.contains("// ")
+    }
+}
+

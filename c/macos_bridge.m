@@ -5255,6 +5255,7 @@ uint64_t bgcua_sys_mime_type_for_path(const uint8_t *path_ptr, size_t path_len) 
 
 static NSString *bg_build_tab_act_js(
     NSString *op,
+    NSString *nodeId,
     NSString *role,
     NSString *text,
     NSString *exact,
@@ -5269,7 +5270,7 @@ static NSString *bg_build_tab_act_js(
 ) {
     return [NSString stringWithFormat:
             @"(() => { try {"
-            @"  const op = %@, wantRole = %@.toLowerCase(), wantText = %@.toLowerCase(), wantExact = %@.toLowerCase(), nth = %d, val = %@, vx = %f, vy = %f, dx = %d, dy = %d, keyName = %@, uploadFiles = %@;"
+            @"  const op = %@, wantId = %@, wantRole = %@.toLowerCase(), wantText = %@.toLowerCase(), wantExact = %@.toLowerCase(), nth = %d, val = %@, vx = %f, vy = %f, dx = %d, dy = %d, keyName = %@, uploadFiles = %@;"
             @"  const roleOf = (el) => {"
             @"    const r = (el.getAttribute('role') || '').toLowerCase();"
             @"    if (r) return 'ax' + r;"
@@ -5399,7 +5400,27 @@ static NSString *bg_build_tab_act_js(
             @"  const openDialogs = () => queryAllDeep('[role=\"dialog\"], [aria-modal=\"true\"], dialog[open]').filter((d) => {"
             @"    try { const st = getComputedStyle(d); if (st.display === 'none' || st.visibility === 'hidden') return false; const r = d.getBoundingClientRect(); return r.width > 0 && r.height > 0; } catch (_) { return false; }"
             @"  });"
+            @"  let targetErr = '';"
             @"  const findTarget = () => {"
+            @"    if (wantId) {"
+            @"      const map = window.__bgcuaNodeMap;"
+            @"      if (map && Object.prototype.hasOwnProperty.call(map, wantId)) {"
+            @"        const mapped = map[wantId];"
+            @"        if (mapped && mapped.isConnected) return mapped;"
+            @"        targetErr = 'Element id \"' + wantId + '\" is detached from DOM (re-run tree)';"
+            @"        return null;"
+            @"      }"
+            @"      if (!/^t\\d+$/.test(wantId)) {"
+            @"        const byDomId = document.getElementById(wantId);"
+            @"        if (byDomId) return byDomId;"
+            @"      }"
+            @"      targetErr = 'Element id \"' + wantId + '\" not found in tab (re-run tree)';"
+            @"      return null;"
+            @"    }"
+            @"    if (!wantRole && !wantText && !wantExact) {"
+            @"      targetErr = 'Selector required (id, role, text, or exactText)';"
+            @"      return null;"
+            @"    }"
             @"    const parts = wantText.includes('|') ? wantText.split('|').filter(Boolean) : [];"
             @"    const all = queryAllDeep('a,button,input,textarea,select,[role],[tabindex],h1,h2,h3,div,span,p,li,td,th,label');"
             @"    const rawMatches = [];"
@@ -5444,11 +5465,17 @@ static NSString *bg_build_tab_act_js(
             @"        const lbl = labelOf(el).slice(0, 140);"
             @"        if (wantText) { const ll = lbl.toLowerCase(); const hit = ll.includes(wantText) || (parts.length > 1 && parts.some(p => ll.includes(p))); if (!hit) continue; }"
             @"        const inD = !!(topDlg && topDlg.contains(el));"
-            @"        const node = {role: roleOf(el), tag: el.tagName.toLowerCase(), type: (el.type || '').toLowerCase(), name: lbl, value: (typeof el.value === 'string' ? el.value.slice(0, 80) : ''), placeholder: (el.getAttribute && el.getAttribute('placeholder') || ''), disabled: !!(el.disabled || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')), checked: (typeof el.checked === 'boolean' ? el.checked : undefined), expanded: (el.getAttribute && el.getAttribute('aria-expanded')) || undefined, inDialog: inD, x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height)};"
-            @"        if (inD) inList.push(node); else outList.push(node);"
+            @"        const node = {role: roleOf(el), tag: el.tagName.toLowerCase(), type: (el.type || '').toLowerCase(), name: lbl, value: (typeof el.value === 'string' ? el.value.slice(0, 80) : ''), href: (el.tagName === 'A' && typeof el.href === 'string' && el.href) ? el.href.slice(0, 300) : undefined, placeholder: (el.getAttribute && el.getAttribute('placeholder') || ''), disabled: !!(el.disabled || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')), checked: (typeof el.checked === 'boolean' ? el.checked : undefined), expanded: (el.getAttribute && el.getAttribute('aria-expanded')) || undefined, inDialog: inD, x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height)};"
+            @"        if (inD) inList.push({el, node}); else outList.push({el, node});"
             @"      } catch (_) {}"
             @"    }"
-            @"    const merged = inList.concat(outList).slice(0, limit).map((n, i) => Object.assign({id: 't' + i}, n));"
+            @"    const nodeMap = Object.create(null);"
+            @"    const merged = inList.concat(outList).slice(0, limit).map((item, i) => {"
+            @"      const id = 't' + i;"
+            @"      nodeMap[id] = item.el;"
+            @"      return Object.assign({id}, item.node);"
+            @"    });"
+            @"    window.__bgcuaNodeMap = nodeMap;"
             @"    return JSON.stringify({ok: true, method: 'tab_js', title: document.title || '', url: location.href || '', dialogOpen: !!topDlg, count: merged.length, nodes: merged});"
             @"  }"
             @"  const deepActive = () => {"
@@ -5530,10 +5557,41 @@ static NSString *bg_build_tab_act_js(
             @"    target.dispatchEvent(new Event('change', {bubbles: true, composed: true}));"
             @"    return JSON.stringify({ok: true, method: 'js_upload', files: dt.files.length, targetId: target.id || ''});"
             @"  }"
+            @"  const selectOptionInEl = (sel, wantRaw) => {"
+            @"    const opts = Array.from(sel.options || []);"
+            @"    const wantTrim = String(wantRaw || '').trim();"
+            @"    const wantLow = wantTrim.toLowerCase();"
+            @"    const optText = (o) => String(o.textContent || o.label || '').trim();"
+            @"    let match = opts.find((o) => o.value === wantRaw)"
+            @"      || opts.find((o) => optText(o) === wantTrim)"
+            @"      || opts.find((o) => o.value.toLowerCase() === wantLow || optText(o).toLowerCase() === wantLow)"
+            @"      || (wantLow ? opts.find((o) => optText(o).toLowerCase().includes(wantLow) || o.value.toLowerCase().includes(wantLow)) : null);"
+            @"    if (!match) return {ok: false, error: 'Option not found in <select>: ' + wantRaw};"
+            @"    if (typeof sel.scrollIntoView === 'function') sel.scrollIntoView({block: 'center'});"
+            @"    sel.focus?.({preventScroll: true});"
+            @"    const idx = opts.indexOf(match);"
+            @"    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;"
+            @"    if (setter) setter.call(sel, match.value); else sel.value = match.value;"
+            @"    if (idx >= 0) sel.selectedIndex = idx;"
+            @"    match.selected = true;"
+            @"    sel.dispatchEvent(new Event('input', {bubbles: true, composed: true}));"
+            @"    sel.dispatchEvent(new Event('change', {bubbles: true, composed: true}));"
+            @"    return {ok: true, value: sel.value, label: optText(match)};"
+            @"  };"
             @"  const el = findTarget();"
-            @"  if (!el) return JSON.stringify({ok: false, found: false, error: 'Element not found in tab'});"
+            @"  if (!el) return JSON.stringify({ok: false, found: false, error: targetErr || 'Element not found in tab'});"
             @"  if (op === 'find') return JSON.stringify({ok: true, found: true, role: roleOf(el), text: labelOf(el).slice(0, 120)});"
             @"  if (op === 'press' || op === 'select') {"
+            @"    if (el.tagName === 'SELECT') {"
+            @"      if (val !== '') {"
+            @"        const sr = selectOptionInEl(el, val);"
+            @"        if (!sr.ok) return JSON.stringify(sr);"
+            @"        return JSON.stringify({ok: true, method: 'js_select', role: roleOf(el), value: sr.value, label: sr.label});"
+            @"      }"
+            @"      if (op === 'select') {"
+            @"        return JSON.stringify({ok: false, error: 'value required to select an option in <select>'});"
+            @"      }"
+            @"    }"
             @"    if (typeof el.scrollIntoView === 'function') el.scrollIntoView({block: 'center'});"
             @"    dispatchPress(el);"
             @"    return JSON.stringify({ok: true, method: 'js_click', role: roleOf(el)});"
@@ -5588,6 +5646,11 @@ static NSString *bg_build_tab_act_js(
             @"      return JSON.stringify({ok: true, method: 'js_fill', strategy: strategy, role: roleOf(target)});"
             @"    }"
             @"    const tag = (target.tagName || '').toUpperCase();"
+            @"    if (tag === 'SELECT') {"
+            @"      const sr = selectOptionInEl(target, val);"
+            @"      if (!sr.ok) return JSON.stringify(sr);"
+            @"      return JSON.stringify({ok: true, method: 'js_select', role: roleOf(target), value: sr.value, label: sr.label});"
+            @"    }"
             @"    if (tag === 'TEXTAREA' || tag === 'INPUT') {"
             @"      const inpType = tag === 'INPUT' ? (target.type || 'text').toLowerCase() : 'textarea';"
             @"      const canExec = tag === 'TEXTAREA' || inpType === '' || inpType === 'text' || inpType === 'search' || inpType === 'url' || inpType === 'tel' || inpType === 'password' || inpType === 'email';"
@@ -5634,7 +5697,7 @@ static NSString *bg_build_tab_act_js(
             @"  }"
             @"  return JSON.stringify({ok: false, error: 'unsupported tab op: ' + op});"
             @"} catch (e) { return JSON.stringify({ok: false, error: String(e)}); } })()",
-            bg_js_literal(op), bg_js_literal(role), bg_js_literal(text), bg_js_literal(exact),
+            bg_js_literal(op), bg_js_literal(nodeId ?: @""), bg_js_literal(role), bg_js_literal(text), bg_js_literal(exact),
             nth, bg_js_literal(val), vx, vy, delta_x, delta_y, bg_js_literal(keyName), uploadJson ?: @"[]"];
 }
 
@@ -5645,7 +5708,21 @@ uint64_t bgcua_sys_tab_act_js(
     @autoreleasepool {
         NSString *op = nsstr_from_slice(op_ptr, op_len);
         NSString *val = nsstr_from_slice(val_ptr, val_len);
-        NSString *js = bg_build_tab_act_js(op, @"", @"", @"", 0, val, 0.0, 0.0, 0, 0, @"", @"[]");
+        NSString *js = bg_build_tab_act_js(op, @"", @"", @"", @"", 0, val, 0.0, 0.0, 0, 0, @"", @"[]");
+        return buf_store_nsdata([js dataUsingEncoding:NSUTF8StringEncoding]);
+    }
+}
+
+uint64_t bgcua_sys_tab_act_js_for_id(
+    const uint8_t *op_ptr, size_t op_len,
+    const uint8_t *node_id_ptr, size_t node_id_len,
+    const uint8_t *val_ptr, size_t val_len
+) {
+    @autoreleasepool {
+        NSString *op = nsstr_from_slice(op_ptr, op_len);
+        NSString *nodeId = nsstr_from_slice(node_id_ptr, node_id_len);
+        NSString *val = nsstr_from_slice(val_ptr, val_len);
+        NSString *js = bg_build_tab_act_js(op, nodeId, @"", @"", @"", 0, val, 0.0, 0.0, 0, 0, @"", @"[]");
         return buf_store_nsdata([js dataUsingEncoding:NSUTF8StringEncoding]);
     }
 }
@@ -5665,7 +5742,8 @@ uint64_t bgcua_sys_tab_act(
     const uint8_t *val_ptr, size_t val_len,
     double vx, double vy,
     int32_t delta_x, int32_t delta_y,
-    const uint8_t *key_ptr, size_t key_len
+    const uint8_t *key_ptr, size_t key_len,
+    const uint8_t *node_id_ptr, size_t node_id_len
 ) {
     @autoreleasepool {
         NSString *bundleId = nsstr_from_slice(bundle_ptr, bundle_len);
@@ -5683,6 +5761,7 @@ uint64_t bgcua_sys_tab_act(
         NSString *exact = nsstr_from_slice(exact_ptr, exact_len);
         NSString *val = nsstr_from_slice(val_ptr, val_len);
         NSString *keyName = nsstr_from_slice(key_ptr, key_len);
+        NSString *nodeId = nsstr_from_slice(node_id_ptr, node_id_len);
 
         // For op=upload, read local file paths on the host and pass base64 payloads into DataTransfer.
         NSString *uploadJson = @"[]";
@@ -5711,7 +5790,7 @@ uint64_t bgcua_sys_tab_act(
         }
 
         NSString *js = bg_build_tab_act_js(
-            op, role, text, exact, nth, val, vx, vy, delta_x, delta_y, keyName, uploadJson);
+            op, nodeId, role, text, exact, nth, val, vx, vy, delta_x, delta_y, keyName, uploadJson);
 
         BOOL isMutatingTabOp = [op isEqualToString:@"press"] ||
             [op isEqualToString:@"select"] ||
