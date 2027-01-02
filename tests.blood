@@ -949,6 +949,8 @@ test "fanout parses requests, routes CLI/MCP, and encodes summary JSON" {
         }
         .None => { assert false }
     }
+    let msg = bgcua.ops.format_fanout_text_timeout_message(15000i64, 14151i64, 849i64)
+    assert msg == "timeout after 15000ms (open/navigate used 14151ms, text read timed out after 849ms)"
 }
 
 test "macos focus snapshot and key-window fg_check FFI smoke" {

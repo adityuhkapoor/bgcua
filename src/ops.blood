@@ -453,6 +453,14 @@ pub fn should_reuse_fanout_session(keep_open: bool, url_count: u64) -> bool {
     !keep_open && url_count > 1u64
 }
 
+pub fn format_fanout_text_timeout_message(
+    total_timeout_ms: i64,
+    open_spent_ms: i64,
+    text_budget_ms: i64,
+) -> str {
+    "timeout after ${total_timeout_ms}ms (open/navigate used ${open_spent_ms}ms, text read timed out after ${text_budget_ms}ms)"
+}
+
 pub fn run_fanout(
     mut state: bgcua.types.BridgeState,
     args: std.json.Value,
@@ -612,11 +620,12 @@ pub fn run_fanout(
             continue
         }
 
+        let text_budget_ms = std.num.clamp(rem_ms, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
         let text_req = bgcua.types.ActionRequest.new("text")
         text_req.wid = .Some(open_wid)
         text_req.tab_id = open_tid.clone()
         text_req.max_chars = .Some(req.max_chars)
-        text_req.timeout_ms = .Some(std.num.clamp(rem_ms, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS))
+        text_req.timeout_ms = .Some(text_budget_ms)
         let text_out = bgcua.executor.run_single(mut state, text_req, .None, .None)
 
         if !req.keep_open && !reuse_session {
@@ -636,11 +645,17 @@ pub fn run_fanout(
                 message: .None,
             })
         } else {
-            let err_msg = text_out.message ?? "Failed to read text"
-            let err_code: Option<str> = if text_out.error_code == .Some("timeout") || is_timeout_text(err_msg) {
+            let raw_err_msg = text_out.message ?? "Failed to read text"
+            let is_timeout = text_out.error_code == .Some("timeout") || is_timeout_text(raw_err_msg)
+            let err_code: Option<str> = if is_timeout {
                 .Some("timeout")
             } else {
                 .Some("read_failed")
+            }
+            let err_msg = if is_timeout {
+                format_fanout_text_timeout_message(req.timeout_ms, spent_ms, text_budget_ms)
+            } else {
+                raw_err_msg
             }
             items.push(FanoutItem {
                 url: url.clone(),
