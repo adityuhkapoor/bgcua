@@ -2100,12 +2100,197 @@ int32_t bgcua_sys_press_key(int32_t pid, uint32_t wid, uint16_t keycode, uint64_
 // 6. Window Capture (ScreenCaptureKit + ImageIO)
 // ============================================================================
 
+// Forward declaration for Chrome Native Bridge extension capture (defined in Section 7)
+static NSDictionary *bg_ext_bridge_call(NSDictionary *payload, int timeoutMs);
+
+static long long bg_resolve_chrome_ext_win_id(uint32_t wid, int32_t *outPid, NSString **outBundleId) {
+    if (outPid) *outPid = 0;
+    if (outBundleId) *outBundleId = nil;
+    CFArrayRef arr = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid);
+    if (!arr || CFArrayGetCount(arr) == 0) {
+        if (arr) CFRelease(arr);
+        return 0;
+    }
+    NSDictionary *wdict = (__bridge NSDictionary *)CFArrayGetValueAtIndex(arr, 0);
+    pid_t pid = (pid_t)[wdict[(id)kCGWindowOwnerPID] intValue];
+    NSString *wTitle = [wdict[(id)kCGWindowName] isKindOfClass:[NSString class]] ? wdict[(id)kCGWindowName] : @"";
+    NSDictionary *bounds = [wdict[(id)kCGWindowBounds] isKindOfClass:[NSDictionary class]] ? wdict[(id)kCGWindowBounds] : nil;
+    CFRelease(arr);
+    if (outPid) *outPid = pid;
+    if (pid <= 0) return 0;
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    NSString *bid = app.bundleIdentifier ?: @"";
+    if (outBundleId) *outBundleId = bid;
+    if (![bid isEqualToString:@"com.google.Chrome"]) return 0;
+
+    // Fast path: bgcua-owned window cache already records the exact Chrome windowId (asWindowId).
+    NSString *cachePath = [NSString stringWithFormat:@"%@/Library/Caches/bgcua/windows/%u.json", NSHomeDirectory(), wid];
+    NSData *cacheData = [NSData dataWithContentsOfFile:cachePath];
+    if (cacheData) {
+        id parsed = [NSJSONSerialization JSONObjectWithData:cacheData options:0 error:nil];
+        if ([parsed isKindOfClass:[NSDictionary class]]) {
+            id asWin = parsed[@"asWindowId"];
+            if ([asWin isKindOfClass:[NSString class]] && [asWin longLongValue] > 0) {
+                return [asWin longLongValue];
+            }
+            if ([asWin isKindOfClass:[NSNumber class]] && [asWin longLongValue] > 0) {
+                return [asWin longLongValue];
+            }
+        }
+    }
+
+    // Fallback for non-owned Chrome windows: match by CGWindow bounds + title via extension find_window.
+    if (bounds) {
+        NSDictionary *res = bg_ext_bridge_call(@{
+            @"cmd": @"find_window",
+            @"bx": bounds[@"X"] ?: @(0),
+            @"by": bounds[@"Y"] ?: @(0),
+            @"bw": bounds[@"Width"] ?: @(0),
+            @"bh": bounds[@"Height"] ?: @(0),
+            @"title": wTitle ?: @"",
+        }, 1200);
+        if (res && [res[@"ok"] boolValue] && [res[@"value"] isKindOfClass:[NSNumber class]]) {
+            long long cwid = [res[@"value"] longLongValue];
+            if (cwid > 0) return cwid;
+        }
+    }
+    return 0;
+}
+
+static CGImageRef bg_resize_cgimage_if_needed(CGImageRef full, int32_t max_width) {
+    if (!full) return NULL;
+    size_t fw = CGImageGetWidth(full);
+    size_t fh = CGImageGetHeight(full);
+    if (max_width <= 0 || (int)fw <= max_width) return full;
+    double scale = (double)max_width / (double)fw;
+    size_t tw = (size_t)max_width;
+    size_t th = (size_t)MAX(1, (int)llround((double)fh * scale));
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, tw, th, 8, 0, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return full;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, tw, th), full);
+    CGImageRef resized = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (resized) {
+        CGImageRelease(full);
+        return resized;
+    }
+    return full;
+}
+
+static CGImageRef bg_try_ext_capture_tab(uint32_t wid, int32_t max_width) {
+    int32_t pid = 0;
+    NSString *bid = nil;
+    long long chromeWinId = bg_resolve_chrome_ext_win_id(wid, &pid, &bid);
+    if (chromeWinId <= 0) return NULL;
+    NSDictionary *res = bg_ext_bridge_call(@{
+        @"cmd": @"capture_tab",
+        @"windowId": @(chromeWinId),
+    }, 3000);
+    if (!res || ![res[@"ok"] boolValue] || ![res[@"value"] isKindOfClass:[NSDictionary class]]) {
+        return NULL;
+    }
+    NSDictionary *val = res[@"value"];
+    NSString *b64 = [val[@"data"] isKindOfClass:[NSString class]] ? val[@"data"] : @"";
+    if (b64.length < 64) return NULL;
+    NSData *pngData = [[NSData alloc] initWithBase64EncodedString:b64 options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    if (!pngData || pngData.length < 64) return NULL;
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)pngData, NULL);
+    if (!src) return NULL;
+    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    CFRelease(src);
+    if (!img) return NULL;
+
+    // Redact any sensitive rects reported by capture_tab (payment/password fields) before saving.
+    NSArray *rects = [val[@"rects"] isKindOfClass:[NSArray class]] ? val[@"rects"] : nil;
+    double vw = [val[@"vw"] respondsToSelector:@selector(doubleValue)] ? [val[@"vw"] doubleValue] : 0.0;
+    double vh = [val[@"vh"] respondsToSelector:@selector(doubleValue)] ? [val[@"vh"] doubleValue] : 0.0;
+    if (rects && rects.count > 0 && vw > 1.0 && vh > 1.0) {
+        size_t iw = CGImageGetWidth(img);
+        size_t ih = CGImageGetHeight(img);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(NULL, iw, ih, 8, 0, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        CGColorSpaceRelease(cs);
+        if (ctx) {
+            CGContextDrawImage(ctx, CGRectMake(0, 0, iw, ih), img);
+            CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 1.0);
+            double sx = (double)iw / vw;
+            double sy = (double)ih / vh;
+            for (id item in rects) {
+                if (![item isKindOfClass:[NSDictionary class]]) continue;
+                double rx = [item[@"x"] doubleValue] * sx;
+                double ry = [item[@"y"] doubleValue] * sy;
+                double rw = [item[@"w"] doubleValue] * sx;
+                double rh = [item[@"h"] doubleValue] * sy;
+                // CoreGraphics origin is bottom-left; DOM rect origin is top-left.
+                double cgY = (double)ih - (ry + rh);
+                CGContextFillRect(ctx, CGRectMake(rx, cgY, rw, rh));
+            }
+            CGImageRef redacted = CGBitmapContextCreateImage(ctx);
+            CGContextRelease(ctx);
+            if (redacted) {
+                CGImageRelease(img);
+                img = redacted;
+            }
+        }
+    }
+    return bg_resize_cgimage_if_needed(img, max_width);
+}
+
 uint64_t bgcua_sys_capture(uint32_t wid, const uint8_t *out_ptr, size_t out_len, int32_t max_width) {
     @autoreleasepool {
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
         NSString *outPath = nsstr_from_slice(out_ptr, out_len);
         BgFocusSnap prevFocus = bg_focus_snapshot();
         BgHidSnap capHidBase = bg_hid_snapshot();
+
+        // Fast & live-composited path for Chrome windows (including occluded ext_show_inactive windows,
+        // where ScreenCaptureKit sees a frozen/black compositor buffer): use chrome.tabs.captureVisibleTab
+        // via the first-party bgcua Native Bridge extension when connected.
+        CGImageRef extImg = bg_try_ext_capture_tab(wid, max_width);
+        if (extImg) {
+            NSURL *url = [NSURL fileURLWithPath:outPath];
+            NSError *dirErr = nil;
+            [[NSFileManager defaultManager] createDirectoryAtURL:[url URLByDeletingLastPathComponent]
+                                     withIntermediateDirectories:YES
+                                                      attributes:nil
+                                                           error:&dirErr];
+            if (!dirErr) {
+                NSString *lower = [outPath lowercaseString];
+                BOOL isJpg = [lower hasSuffix:@".jpg"] || [lower hasSuffix:@".jpeg"];
+                CFStringRef uti = (__bridge CFStringRef)(isJpg ? UTTypeJPEG.identifier : UTTypePNG.identifier);
+                CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, uti, 1, NULL);
+                if (dest) {
+                    if (isJpg) {
+                        NSDictionary *props = @{ (id)kCGImageDestinationLossyCompressionQuality: @(0.85) };
+                        CGImageDestinationAddImage(dest, extImg, (__bridge CFDictionaryRef)props);
+                    } else {
+                        CGImageDestinationAddImage(dest, extImg, NULL);
+                    }
+                    BOOL ok = CGImageDestinationFinalize(dest);
+                    size_t imgW = CGImageGetWidth(extImg);
+                    size_t imgH = CGImageGetHeight(extImg);
+                    CFRelease(dest);
+                    CGImageRelease(extImg);
+                    if (ok) {
+                        double elapsed = round((CFAbsoluteTimeGetCurrent() - t0) * 10000.0) / 10.0;
+                        return buf_store_json(@{
+                            @"ok": @YES,
+                            @"path": outPath,
+                            @"wid": @(wid),
+                            @"width": @(imgW),
+                            @"height": @(imgH),
+                            @"elapsedMs": @(elapsed),
+                            @"method": @"ext_capture_tab",
+                        });
+                    }
+                    extImg = NULL;
+                }
+            }
+            if (extImg) CGImageRelease(extImg);
+        }
 
         // ScreenCaptureKit's SCScreenshotManager requires CGS initialization via NSApplication;
         // use Prohibited activation policy so bgcua never appears in the Dock or steals focus.
@@ -3891,11 +4076,26 @@ static NSDictionary *bg_resolve_profile_entry(const BgBrowserSpec *spec, NSStrin
     return nil;
 }
 
-static BOOL bg_wait_for_load(const BgBrowserSpec *spec, pid_t pid, uint32_t wid, NSString *asWinId, NSString *tabId, int64_t timeoutMs) {
-    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + ((double)MAX(500, timeoutMs) / 1000.0);
+static BOOL bg_wait_for_load_after_nav(
+    const BgBrowserSpec *spec,
+    pid_t pid,
+    uint32_t wid,
+    NSString *asWinId,
+    NSString *tabId,
+    NSString *prevUrl,
+    int64_t timeoutMs
+) {
+    CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+    CFAbsoluteTime deadline = start + ((double)MAX(500, timeoutMs) / 1000.0);
     if (t_op_deadline > 0.0 && t_op_deadline < deadline) deadline = t_op_deadline;
     NSString *appName = [NSString stringWithUTF8String:spec->name];
     int consecutiveAsFails = 0;
+    BOOL sawTransition = (prevUrl.length == 0);
+    // Allow up to 1.5s for async window.location.assign() to flip loading=true or change URL;
+    // after that grace window, accept !loading (handles same-URL / hash-only navigations).
+    CFAbsoluteTime transitionGraceEnd = start + 1.5;
+    BOOL settledOnce = NO;
+    NSString *settledUrl = nil;
     while (CFAbsoluteTimeGetCurrent() < deadline) {
         usleep(50000);
         BOOL checkedViaAs = NO;
@@ -3912,7 +4112,26 @@ static BOOL bg_wait_for_load(const BgBrowserSpec *spec, pid_t pid, uint32_t wid,
                 consecutiveAsFails = 0;
                 BOOL loading = [[d descriptorAtIndex:1] booleanValue];
                 NSString *curUrl = [[d descriptorAtIndex:2] stringValue] ?: @"";
-                if (!loading && curUrl.length > 0 && ![curUrl isEqualToString:@"about:blank"]) {
+                if (loading || (prevUrl.length > 0 && curUrl.length > 0 && ![curUrl isEqualToString:prevUrl])) {
+                    sawTransition = YES;
+                }
+                if (loading) {
+                    settledOnce = NO;
+                    settledUrl = nil;
+                    continue;
+                }
+                if (!sawTransition && CFAbsoluteTimeGetCurrent() < transitionGraceEnd) {
+                    continue;
+                }
+                if (curUrl.length > 0 && ![curUrl isEqualToString:@"about:blank"]) {
+                    // Brief 150ms settle re-check catches immediate client-side/SPA redirects
+                    // that fire right after initial DOMContentLoaded.
+                    if (!settledOnce || (settledUrl && ![settledUrl isEqualToString:curUrl])) {
+                        settledOnce = YES;
+                        settledUrl = curUrl;
+                        usleep(150000);
+                        continue;
+                    }
                     return YES;
                 }
             } else {
@@ -3933,6 +4152,10 @@ static BOOL bg_wait_for_load(const BgBrowserSpec *spec, pid_t pid, uint32_t wid,
         }
     }
     return NO;
+}
+
+static BOOL bg_wait_for_load(const BgBrowserSpec *spec, pid_t pid, uint32_t wid, NSString *asWinId, NSString *tabId, int64_t timeoutMs) {
+    return bg_wait_for_load_after_nav(spec, pid, wid, asWinId, tabId, nil, timeoutMs);
 }
 
 // Shared post-operation z-order & focus verification before stopping BgFocusGuard.
@@ -4789,10 +5012,21 @@ uint64_t bgcua_sys_browser_navigate(
                     });
                 }
             }
+            // Snapshot current URL before triggering async window.location.assign so bg_wait_for_load_after_nav
+            // does not return YES on the stale previous page before Chrome flips loading=true.
+            NSString *prevUrl = nil;
+            if (spec->is_chromium) {
+                NSString *tabTarget = (tabId.length > 0)
+                    ? [NSString stringWithFormat:@"tab id %@ of window id %@", tabId, asWinId]
+                    : [NSString stringWithFormat:@"active tab of window id %@", asWinId];
+                NSString *getPrev = [NSString stringWithFormat:@"tell application \"%@\" to get URL of %@", bg_as_escape(appName), tabTarget];
+                NSAppleEventDescriptor *pd = bg_run_applescript_for_pid(getPrev, pid, nil);
+                if (pd && pd.stringValue.length > 0) prevUrl = pd.stringValue;
+            }
             NSString *js = [NSString stringWithFormat:@"window.location.assign(%@); 'ok'", bg_js_literal(url)];
             NSDictionary *r = bg_exec_tab_js(spec, pid, asWinId, tabId, js);
             if ([r[@"ok"] boolValue]) {
-                BOOL loaded = bg_wait_for_load(spec, pid, wid, asWinId, tabId, timeout_ms);
+                BOOL loaded = bg_wait_for_load_after_nav(spec, pid, wid, asWinId, tabId, prevUrl, timeout_ms);
                 if (guarding) {
                     bg_finalize_guarded_browser_op(prev, pid, appName, wid, asWinId, prevAsWinId, &guard);
                     bg_focus_guard_stop(&guard);

@@ -904,12 +904,13 @@ priv fn run_resolved(
             let cap_w = bgcua.types.ji64(parsed, "width") ?? 0i64
             let cap_h = bgcua.types.ji64(parsed, "height") ?? 0i64
             let cap_el = bgcua.types.jf64(parsed, "elapsedMs") ?? 0.0
+            let cap_method = bgcua.types.jstr(parsed, "method") ?? "screencapturekit"
             let cap_json = "{\"path\":${std.json.encode(cap_path)},\"wid\":${win.wid},\"width\":$cap_w,\"height\":$cap_h,\"elapsedMs\":${std.json.encode(cap_el)}}"
             bgcua.types.ActionOutcome {
                 op: req.op.clone(),
                 ok: true,
                 elapsed_ms: elapsed_ms(timer),
-                method: .Some("screencapturekit"),
+                method: .Some(cap_method),
                 message: .None,
                 node_json: .None,
                 tree_json: .None,
