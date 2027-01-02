@@ -263,11 +263,8 @@ pub fn open(
     let method = bgcua.types.jstr(parsed, "method") ?? "native_window"
 
     let is_tab_mode = bgcua.types.to_ascii_lower(m_str) == "tab"
-    if is_tab_mode {
-        if !tab_id_str.is_empty() {
-            write_owned_tab(OwnedTabRecord { tab_id: tab_id_str.clone(), wid, pid, as_window_id: as_win_id.clone() })?
-        }
-    } else {
+    let created_owned_window = !is_tab_mode || method == "ext_show_inactive"
+    if created_owned_window {
         write_owned(OwnedRecord {
             wid,
             pid,
@@ -276,6 +273,9 @@ pub fn open(
             browser: br_name.clone(),
             profile: prof_name.clone(),
         })?
+    }
+    if (is_tab_mode || method == "ext_show_inactive") && !tab_id_str.is_empty() {
+        write_owned_tab(OwnedTabRecord { tab_id: tab_id_str.clone(), wid, pid, as_window_id: as_win_id.clone() })?
     }
 
     let sel = bgcua.types.WindowSelector { wid: .Some(wid), ..bgcua.types.WindowSelector.empty() }
@@ -339,6 +339,14 @@ pub fn navigate(
     }
 }
 
+pub fn should_close_owned_window_on_tab_close(
+    has_owned_win: bool,
+    owned_win_tab_id: str,
+    req_tab_id: str,
+) -> bool {
+    has_owned_win && !req_tab_id.is_empty() && !owned_win_tab_id.is_empty() && owned_win_tab_id == req_tab_id
+}
+
 pub fn close(
     win: bgcua.types.WindowInfo,
     tab_id: Option<str>,
@@ -347,7 +355,13 @@ pub fn close(
     let tid_str = tab_id ?? ""
     let owned_tab: Option<OwnedTabRecord> = if !tid_str.is_empty() { read_owned_tab(tid_str) } else { .None }
 
-    if !tid_str.is_empty() {
+    let owned_win_tid = match owned_win {
+        .Some(o) => o.tab_id.clone(),
+        .None => "",
+    }
+    let close_whole_owned_window = should_close_owned_window_on_tab_close(owned_win.is_some(), owned_win_tid, tid_str)
+
+    if !tid_str.is_empty() && !close_whole_owned_window {
         if owned_win.is_none() && owned_tab.is_none() {
             fail BrowserFailure {
                 message: "tab $tid_str in wid ${win.wid} was not opened by bgcua, so it may be the user's"
@@ -394,6 +408,11 @@ pub fn close(
     let still_open = bgcua.types.jbool(parsed, "stillOpen") ?? false
     if !still_open {
         let _ = try { std.sys.Fs.remove(owned_file(win.wid))?; true } catch { std.sys.IoError { .. } => false }
+        if !tid_str.is_empty() {
+            let _ = try { std.sys.Fs.remove(owned_tab_file(tid_str))?; true } catch { std.sys.IoError { .. } => false }
+        } else if !rec.tab_id.is_empty() {
+            let _ = try { std.sys.Fs.remove(owned_tab_file(rec.tab_id))?; true } catch { std.sys.IoError { .. } => false }
+        }
     }
     bgcua.types.jstr(parsed, "method") ?? "apple_events_close_window"
 }

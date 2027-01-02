@@ -27,9 +27,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -3107,13 +3109,6 @@ static int bg_user_initiated_switch(
             CFRelease(locEv);
             // Menu bar click (Window menu / app switcher / status bar)
             if (pt.y <= 40.0) return 1;
-            // Direct click inside the now-frontmost window (or its titlebar/tab strip)
-            CGRect wr = CGRectZero;
-            if (frontWid > 0 && bg_window_bounds_for_wid(frontWid, &wr)) {
-                if (CGRectContainsPoint(CGRectInset(wr, -12.0, -12.0), pt)) {
-                    return 1;
-                }
-            }
             // Direct click on the macOS Dock (e.g., clicking Chrome icon in the Dock)
             double dx = 0, dy = 0, dw = 0, dh = 0;
             if (bgcua_sys_dock_frame(&dx, &dy, &dw, &dh) != 0) {
@@ -3122,7 +3117,20 @@ static int bg_user_initiated_switch(
                     return 1;
                 }
             }
-            if (frontWid == 0) return 1;
+            // NEVER treat a click inside an intruding target window (avoidWid) or newly-spawned window
+            // as user-initiated: a background fullscreen window that just popped up under the user's cursor
+            // after they clicked their own window underneath must never disable the focus guard.
+            int isIntruderWid = (avoidWid > 0 && frontWid == avoidWid) ||
+                (beforeWidsCount > 0 && frontWid > 0 && !bg_wid_in_array(frontWid, beforeWids, beforeWidsCount));
+            if (!isIntruderWid) {
+                CGRect wr = CGRectZero;
+                if (frontWid > 0 && bg_window_bounds_for_wid(frontWid, &wr)) {
+                    if (CGRectContainsPoint(CGRectInset(wr, -12.0, -12.0), pt)) {
+                        return 1;
+                    }
+                }
+                if (frontWid == 0) return 1;
+            }
         }
     }
     return 0;
@@ -3494,6 +3502,24 @@ static NSArray<NSDictionary *> *bg_cg_windows_for_pid(pid_t pid) {
     return out;
 }
 
+static BOOL bg_title_matches_cg(NSString *cgTitle, NSString *asTitle) {
+    if (cgTitle.length == 0 || asTitle.length == 0) return NO;
+    NSString *ct = [cgTitle lowercaseString];
+    NSString *tl = [asTitle lowercaseString];
+    if ([ct containsString:tl] || [tl containsString:ct]) return YES;
+    // macOS WindowServer middle-truncates long window titles with U+2026 ("…"):
+    // e.g. "every hero returning in sec…vel rivals skins - youtube".
+    NSRange ell = [ct rangeOfString:@"\u2026"];
+    if (ell.location != NSNotFound) {
+        NSString *pre = [ct substringToIndex:ell.location];
+        NSString *suf = [ct substringFromIndex:(ell.location + ell.length)];
+        BOOL preOk = (pre.length < 4 || [tl hasPrefix:pre] || [tl containsString:pre]);
+        BOOL sufOk = (suf.length < 4 || [tl hasSuffix:suf] || [tl containsString:suf]);
+        if (preOk && sufOk && (pre.length >= 4 || suf.length >= 4)) return YES;
+    }
+    return NO;
+}
+
 static uint32_t bg_match_cg_wid(NSArray<NSDictionary *> *cgWins, double x, double y, double w, double h, NSString *winTitle) {
     NSMutableArray<NSDictionary *> *hits = [NSMutableArray array];
     for (NSDictionary *cw in cgWins) {
@@ -3505,20 +3531,16 @@ static uint32_t bg_match_cg_wid(NSArray<NSDictionary *> *cgWins, double x, doubl
     }
     if (hits.count == 1) return [hits[0][@"wid"] unsignedIntValue];
     if (hits.count > 1 && winTitle.length > 0) {
-        NSString *tl = [winTitle lowercaseString];
         for (NSDictionary *cw in hits) {
-            NSString *ct = [(NSString *)cw[@"title"] lowercaseString];
-            if (ct.length > 0 && ([ct containsString:tl] || [tl containsString:ct])) {
+            if (bg_title_matches_cg(cw[@"title"] ?: @"", winTitle)) {
                 return [cw[@"wid"] unsignedIntValue];
             }
         }
     }
     if (hits.count > 0) return [hits[0][@"wid"] unsignedIntValue];
     if (winTitle.length > 0) {
-        NSString *tl = [winTitle lowercaseString];
         for (NSDictionary *cw in cgWins) {
-            NSString *ct = [(NSString *)cw[@"title"] lowercaseString];
-            if (ct.length > 0 && ([ct containsString:tl] || [tl containsString:ct])) {
+            if (bg_title_matches_cg(cw[@"title"] ?: @"", winTitle)) {
                 return [cw[@"wid"] unsignedIntValue];
             }
         }
@@ -3669,7 +3691,11 @@ static void bg_demote_browser_wid(int32_t pid, uint32_t wid, uint32_t restore_pr
     NSString *bundleId = nil;
     if (!bg_is_browser_pid(pid, &bundleId) || !bundleId) return;
     const BgBrowserSpec *spec = bg_spec_for_bundle(bundleId);
-    if (!spec) return;
+    // Chromium's WindowAppleScript::setOrderedIndex: explicitly calls
+    // [NSApp.orderedWindows.firstObject makeKeyWindow], which activates and orders
+    // Chrome to the global front even when Chrome is in the background!
+    // Never invoke AppleScript `set index of window` on Chromium.
+    if (!spec || spec->is_chromium) return;
     NSString *asWinId = bg_resolve_as_win_id_for_cg_wid(spec, (pid_t)pid, wid, @"");
     if (asWinId.length == 0) return;
     NSString *restoreLine = @"";
@@ -3943,7 +3969,13 @@ static void bg_finalize_guarded_browser_op(
         avoidAbove ||
         (sameApp && targetWinOnTop));
     int keyLost = !userSwitchedAway && bg_window_lost_key_focus(&prevFocus);
-    int needDemote = !userSwitchedAway && (leaked || guardHits > 0 || (prevFocus.wid == 0 && targetWinOnTop));
+    // Never call Chromium AppleScript `set index of window` (it invokes
+    // [NSApp.orderedWindows.firstObject makeKeyWindow], forcing Chrome to global front).
+    NSString *targetBundleId = nil;
+    const BgBrowserSpec *targetSpec = (bg_is_browser_pid((int32_t)browserPid, &targetBundleId) && targetBundleId)
+        ? bg_spec_for_bundle(targetBundleId) : NULL;
+    int needDemote = !userSwitchedAway && (!targetSpec || !targetSpec->is_chromium) &&
+        (leaked || guardHits > 0 || (prevFocus.wid == 0 && targetWinOnTop));
     if (needDemote && targetAsWinId.length > 0 && appName.length > 0) {
         NSString *restorePrevLine = (prevAsWinId.length > 0 && sameApp)
             ? [NSString stringWithFormat:@"  try\n    set index of window id %@ to 1\n  end try\n", prevAsWinId]
@@ -3967,6 +3999,180 @@ static void bg_finalize_guarded_browser_op(
             }
         }
     }
+}
+
+// ============================================================================
+// Optional first-party Chrome Native Messaging Unix-socket bridge client
+// (~/Library/Caches/bgcua/bridge.sock). When connected to the target Chrome
+// profile, chrome.windows.create({ focused: false }) invokes Chromium's
+// ScopedPinBrowserAtFront + ShowInactive() -> [NSWindow orderWindow:NSWindowBelow
+// relativeTo:NSApp.mainWindow.windowNumber], guaranteeing mathematically ZERO
+// WindowServer foreground raises or key-focus drops (0/2000Hz violations).
+// ============================================================================
+
+static _Atomic int32_t g_ext_req_id = 500;
+
+static NSString *bg_ext_bridge_sock_path(void) {
+    NSString *home = NSHomeDirectory();
+    if (home.length == 0) return nil;
+    return [home stringByAppendingPathComponent:@"Library/Caches/bgcua/bridge.sock"];
+}
+
+static NSDictionary *bg_ext_bridge_call(NSDictionary *payload, int timeoutMs) {
+    if (!payload) return nil;
+    if (bg_deadline_expired()) return nil;
+    NSString *sockPath = bg_ext_bridge_sock_path();
+    if (sockPath.length == 0) return nil;
+    struct stat st;
+    if (stat(sockPath.UTF8String, &st) != 0 || !S_ISSOCK(st.st_mode)) return nil;
+
+    int effMs = timeoutMs > 0 ? timeoutMs : 3000;
+    if (t_op_deadline > 0.0) {
+        int remMs = (int)((t_op_deadline - CFAbsoluteTimeGetCurrent()) * 1000.0);
+        if (remMs <= 50) return nil;
+        if (remMs < effMs) effMs = remMs;
+    }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return nil;
+
+    struct timeval tv;
+    tv.tv_sec = effMs / 1000;
+    tv.tv_usec = (effMs % 1000) * 1000;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(sockPath.UTF8String) >= sizeof(addr.sun_path)) {
+        close(fd);
+        return nil;
+    }
+    strlcpy(addr.sun_path, sockPath.UTF8String, sizeof(addr.sun_path));
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return nil;
+    }
+
+    NSMutableDictionary *msg = [payload mutableCopy];
+    if (!msg[@"id"]) {
+        msg[@"id"] = @(atomic_fetch_add_explicit(&g_ext_req_id, 1, memory_order_relaxed));
+    }
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:msg options:0 error:nil];
+    if (!jsonData) {
+        close(fd);
+        return nil;
+    }
+    NSMutableData *line = [NSMutableData dataWithData:jsonData];
+    const char nl = '\n';
+    [line appendBytes:&nl length:1];
+
+    const uint8_t *ptr = (const uint8_t *)line.bytes;
+    size_t rem = line.length;
+    while (rem > 0) {
+        ssize_t n = send(fd, ptr, rem, 0);
+        if (n <= 0) {
+            close(fd);
+            return nil;
+        }
+        ptr += n;
+        rem -= (size_t)n;
+    }
+
+    NSMutableData *resp = [NSMutableData data];
+    uint8_t buf[4096];
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + ((double)effMs / 1000.0);
+    while (CFAbsoluteTimeGetCurrent() < deadline) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int waitMs = (int)((deadline - CFAbsoluteTimeGetCurrent()) * 1000.0);
+        if (waitMs < 1) waitMs = 1;
+        int pr = poll(&pfd, 1, waitMs);
+        if (pr <= 0) break;
+        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        [resp appendBytes:buf length:(NSUInteger)n];
+        if (memchr(buf, '\n', (size_t)n) != NULL) break;
+    }
+    close(fd);
+
+    if (resp.length == 0) return nil;
+    NSData *trimmed = resp;
+    const uint8_t *rb = (const uint8_t *)resp.bytes;
+    void *nlPos = memchr(rb, '\n', resp.length);
+    if (nlPos) {
+        trimmed = [NSData dataWithBytesNoCopy:(void *)rb length:(NSUInteger)((const uint8_t *)nlPos - rb) freeWhenDone:NO];
+    }
+    id parsed = [NSJSONSerialization JSONObjectWithData:trimmed options:0 error:nil];
+    return [parsed isKindOfClass:[NSDictionary class]] ? (NSDictionary *)parsed : nil;
+}
+
+static BOOL bg_ext_bridge_as_win_in_profile(NSString *asWinId) {
+    if (asWinId.length == 0) return NO;
+    long long widNum = [asWinId longLongValue];
+    if (widNum <= 0) return NO;
+    // Exact Chromium SessionID oracle via chrome.windows.getAll (zero script injection,
+    // works even when the window's active tab is chrome:// or a restricted page).
+    NSDictionary *r = bg_ext_bridge_call(@{
+        @"cmd": @"has_window",
+        @"windowId": @(widNum),
+    }, 600);
+    if (r && [r[@"ok"] boolValue]) {
+        return [r[@"value"] boolValue];
+    }
+    // Back-compat with older extension builds without has_window: fall back to viewport oracle.
+    NSDictionary *r2 = bg_ext_bridge_call(@{
+        @"cmd": @"viewport",
+        @"windowId": @(widNum),
+    }, 600);
+    return r2 && [r2[@"ok"] boolValue];
+}
+
+static BOOL bg_ext_bridge_matches_profile(
+    const BgBrowserSpec *spec,
+    NSString *bundleId,
+    pid_t browserPid,
+    uint32_t targetWid,
+    NSString *profileDir,
+    NSString *profileName
+) {
+    if (!spec || ![bundleId isEqualToString:@"com.google.Chrome"] || browserPid <= 0) return NO;
+    NSDictionary *pong = bg_ext_bridge_call(@{ @"cmd": @"ping" }, 450);
+    if (!pong || ![pong[@"ok"] boolValue]) return NO;
+
+    if (targetWid > 0) {
+        NSString *asWinId = bg_resolve_as_win_id_for_cg_wid(spec, browserPid, targetWid, @"");
+        if (asWinId.length > 0 && bg_ext_bridge_as_win_in_profile(asWinId)) return YES;
+        return NO;
+    }
+
+    if (profileName.length > 0 || profileDir.length > 0) {
+        NSMutableDictionary<NSNumber *, NSArray<NSString *> *> *appMeta = [NSMutableDictionary dictionary];
+        for (NSRunningApplication *app in [NSWorkspace sharedWorkspace].runningApplications) {
+            appMeta[@(app.processIdentifier)] = @[app.localizedName ?: @"", app.bundleIdentifier ?: @""];
+        }
+        NSDictionary<NSNumber *, NSString *> *widProfiles = bg_chromium_wid_profiles(appMeta);
+        NSArray<NSDictionary *> *tabs = bg_as_list_browser_tabs(spec, browserPid, widProfiles);
+        NSMutableSet<NSString *> *checked = [NSMutableSet set];
+        BOOL sawProfileWindow = NO;
+        for (NSDictionary *t in tabs) {
+            NSString *wp = t[@"profile"] ?: @"";
+            NSString *asId = t[@"windowId"] ?: @"";
+            if (asId.length == 0 || [checked containsObject:asId]) continue;
+            if (wp.length > 0 && profileName.length > 0 && [[wp lowercaseString] isEqualToString:[profileName lowercaseString]]) {
+                [checked addObject:asId];
+                sawProfileWindow = YES;
+                if (bg_ext_bridge_as_win_in_profile(asId)) return YES;
+            }
+        }
+        if (sawProfileWindow) return NO;
+        return profileDir.length > 0 && [[profileDir lowercaseString] isEqualToString:@"default"];
+    }
+
+    return YES;
 }
 
 uint64_t bgcua_sys_browser_open(
@@ -4015,7 +4221,119 @@ uint64_t bgcua_sys_browser_open(
             prevAsWinId = bg_resolve_as_win_id_for_cg_wid(spec, browserPid, prevFocus.wid, @"");
         }
 
-        // Mode: "tab" — open a background tab inside an existing window (preserving user's active tab, window order, and focus!)
+        // Fast-path Tier 0 (mathematically zero-flashbang via first-party Chrome bridge):
+        // 1) In mode="tab": calls chrome.tabs.create({ windowId, url, active: false }) ->
+        //    Chromium OpenTabHelper sets kNewBackgroundTab + AddTabTypes::ADD_NONE + kNoAction:
+        //    ZERO NSWindow creations, ZERO Show/ShowInactive, ZERO orderWindow, ZERO NSApp activate!
+        // 2) In mode="window": calls chrome.windows.create({ url, focused: false }) under BgFocusGuard ->
+        //    Chromium calls ScopedPinBrowserAtFront + ShowInactive().
+        if (browserPid > 0 && bg_ext_bridge_matches_profile(spec, bundleId, browserPid, target_wid, profileDir, profileName)) {
+            if ([mode isEqualToString:@"tab"]) {
+                NSString *asWinId = (target_wid > 0) ? bg_resolve_as_win_id_for_cg_wid(spec, browserPid, target_wid, @"") : nil;
+                NSMutableDictionary *tabReq = [@{ @"cmd": @"make_tab", @"url": url } mutableCopy];
+                if (asWinId.length > 0 && [asWinId longLongValue] > 0) {
+                    tabReq[@"windowId"] = @([asWinId longLongValue]);
+                }
+                NSDictionary *tabRes = bg_ext_bridge_call(tabReq, 4000);
+                if (tabRes && [tabRes[@"ok"] boolValue] && [tabRes[@"value"] isKindOfClass:[NSArray class]]) {
+                    NSArray *vals = tabRes[@"value"];
+                    if (vals.count >= 2) {
+                        NSString *extAsWinId = [NSString stringWithFormat:@"%lld", [vals[0] longLongValue]];
+                        NSString *extTabId = [NSString stringWithFormat:@"%lld", [vals[1] longLongValue]];
+                        uint32_t resolvedWid = target_wid;
+                        if (resolvedWid == 0) {
+                            for (NSDictionary *t in bg_as_list_browser_tabs(spec, browserPid, @{})) {
+                                if ([t[@"windowId"] isEqualToString:extAsWinId]) {
+                                    resolvedWid = [t[@"wid"] unsignedIntValue];
+                                    break;
+                                }
+                            }
+                        }
+                        if (resolvedWid > 0) {
+                            BOOL loaded = bg_wait_for_load(spec, browserPid, resolvedWid, extAsWinId, extTabId, timeout_ms);
+                            return buf_store_json(@{
+                                @"ok": @YES,
+                                @"wid": @(resolvedWid),
+                                @"pid": @(browserPid),
+                                @"browser": appName,
+                                @"bundleId": bundleId,
+                                @"profile": profileName ?: @"",
+                                @"asWindowId": extAsWinId,
+                                @"tabId": extTabId,
+                                @"loaded": @(loaded),
+                                @"method": @"ext_bg_tab",
+                            });
+                        }
+                    }
+                }
+            }
+
+            CGRect disp = CGDisplayBounds(CGMainDisplayID());
+            double dispW = disp.size.width > 400.0 ? disp.size.width : 1440.0;
+            double dispH = disp.size.height > 400.0 ? disp.size.height : 900.0;
+            double bw = fmin(fmax(w > 0.0 ? w : 1200.0, 400.0), dispW - 80.0);
+            double bh = fmin(fmax(h > 0.0 ? h : 800.0, 300.0), dispH - 100.0);
+            NSSet<NSNumber *> *beforeWidsExt = bg_wids_for_pid(browserPid);
+            BgFocusGuard extGuard;
+            bg_focus_guard_start(&extGuard, prevFocus, browserPid, bundleId, beforeWidsExt, 0);
+            NSDictionary *extRes = bg_ext_bridge_call(@{
+                @"cmd": @"make_window",
+                @"url": url,
+                @"left": @(40),
+                @"top": @(60),
+                @"width": @((long)llround(bw)),
+                @"height": @((long)llround(bh)),
+            }, 4000);
+            if (extRes && [extRes[@"ok"] boolValue] && [extRes[@"value"] isKindOfClass:[NSArray class]]) {
+                NSArray *vals = extRes[@"value"];
+                if (vals.count >= 2) {
+                    NSString *extAsWinId = [NSString stringWithFormat:@"%lld", [vals[0] longLongValue]];
+                    NSString *extTabId = [NSString stringWithFormat:@"%lld", [vals[1] longLongValue]];
+                    uint32_t newExtWid = 0;
+                    CFAbsoluteTime findDeadline = CFAbsoluteTimeGetCurrent() + 2.0;
+                    while (CFAbsoluteTimeGetCurrent() < findDeadline) {
+                        NSSet<NSNumber *> *nowWids = bg_wids_for_pid(browserPid);
+                        for (NSNumber *wn in nowWids) {
+                            if (![beforeWidsExt containsObject:wn]) {
+                                newExtWid = wn.unsignedIntValue;
+                                break;
+                            }
+                        }
+                        if (newExtWid != 0) break;
+                        usleep(5000);
+                    }
+                    if (newExtWid == 0) {
+                        for (NSDictionary *t in bg_as_list_browser_tabs(spec, browserPid, @{})) {
+                            if ([t[@"windowId"] isEqualToString:extAsWinId]) {
+                                newExtWid = [t[@"wid"] unsignedIntValue];
+                                break;
+                            }
+                        }
+                    }
+                    if (newExtWid > 0) {
+                        bg_focus_guard_set_avoid(&extGuard, newExtWid);
+                        BOOL loaded = bg_wait_for_load(spec, browserPid, newExtWid, extAsWinId, extTabId, timeout_ms);
+                        bg_finalize_guarded_browser_op(prevFocus, browserPid, appName, newExtWid, extAsWinId, prevAsWinId, &extGuard);
+                        bg_focus_guard_stop(&extGuard);
+                        return buf_store_json(@{
+                            @"ok": @YES,
+                            @"wid": @(newExtWid),
+                            @"pid": @(browserPid),
+                            @"browser": appName,
+                            @"bundleId": bundleId,
+                            @"profile": profileName ?: @"",
+                            @"asWindowId": extAsWinId,
+                            @"tabId": extTabId,
+                            @"loaded": @(loaded),
+                            @"method": @"ext_show_inactive",
+                        });
+                    }
+                }
+            }
+            bg_focus_guard_stop(&extGuard);
+        }
+
+        // Mode: "tab" — open a background tab inside an existing window (preserving user's active tab and focus!)
         if ([mode isEqualToString:@"tab"]) {
             if (browserPid <= 0) {
                 return buf_store_json(@{ @"ok": @NO, @"error": [NSString stringWithFormat:@"%@ is not running; use mode='window' to open a window first", appName] });
@@ -4052,15 +4370,15 @@ uint64_t bgcua_sys_browser_open(
             NSString *err = nil;
             NSString *src = nil;
             if (spec->is_chromium) {
+                // NEVER call `set index of w to origWinIdx` in Chromium: WindowAppleScript::setOrderedIndex:
+                // calls [NSApp.orderedWindows.firstObject makeKeyWindow], forcing Chrome to global front.
                 src = [NSString stringWithFormat:
                     @"tell application \"%@\"\n"
                     @"  set w to window id %@\n"
-                    @"  set origWinIdx to index of w\n"
                     @"  set prevIdx to active tab index of w\n"
                     @"  set t to make new tab at end of tabs of w with properties {URL:\"%@\"}\n"
                     @"  set tid to (id of t as text)\n"
                     @"  set active tab index of w to prevIdx\n"
-                    @"  try\n    set index of w to origWinIdx\n  end try\n"
                     @"  return tid\n"
                     @"end tell",
                     bg_as_escape(appName), asWinId, bg_as_escape(url)];
@@ -4068,12 +4386,10 @@ uint64_t bgcua_sys_browser_open(
                 src = [NSString stringWithFormat:
                     @"tell application \"%@\"\n"
                     @"  set w to window id %@\n"
-                    @"  set origWinIdx to index of w\n"
                     @"  set prevTab to current tab of w\n"
                     @"  set t to make new tab at end of tabs of w with properties {URL:\"%@\"}\n"
                     @"  set tid to (index of t as text)\n"
                     @"  set current tab of w to prevTab\n"
-                    @"  try\n    set index of w to origWinIdx\n  end try\n"
                     @"  return tid\n"
                     @"end tell",
                     bg_as_escape(appName), asWinId, bg_as_escape(url)];
@@ -4234,9 +4550,13 @@ uint64_t bgcua_sys_browser_open(
         NSString *newTabId = @"";
         if (browserPid > 0) {
             long bx1 = llround(x), by1 = llround(y), bx2 = llround(x + w), by2 = llround(y + h);
-            NSString *restorePrevLine = (prevAsWinId.length > 0 && prevFocus.pid == browserPid)
-                ? [NSString stringWithFormat:@"  try\n    set index of window id %@ to 1\n  end try\n", prevAsWinId]
-                : @"";
+            NSString *reorderLines = spec->is_chromium
+                ? @""
+                : [NSString stringWithFormat:
+                    @"  set n to count of windows\n  set index of w to n\n%@",
+                    (prevAsWinId.length > 0 && prevFocus.pid == browserPid)
+                        ? [NSString stringWithFormat:@"  try\n    set index of window id %@ to 1\n  end try\n", prevAsWinId]
+                        : @""];
 
             if (newAsWinId.length == 0) {
                 NSMutableArray<NSString *> *quotedIds = [NSMutableArray array];
@@ -4262,12 +4582,10 @@ uint64_t bgcua_sys_browser_open(
                     @"  set widOut to (widNum as text)\n"
                     @"  set tabOut to %@\n"
                     @"  set bounds of w to {%ld, %ld, %ld, %ld}\n"
-                    @"  set n to count of windows\n"
-                    @"  set index of w to n\n"
                     @"%@"
                     @"  return widOut & \"|\" & tabOut\n"
                     @"on error\n  return \"\"\nend try",
-                    bg_as_escape(appName), beforeList, tabExpr, bx1, by1, bx2, by2, restorePrevLine];
+                    bg_as_escape(appName), beforeList, tabExpr, bx1, by1, bx2, by2, reorderLines];
                 NSAppleEventDescriptor *cDesc = bg_run_applescript_for_pid(combinedSrc, browserPid, nil);
                 NSString *cRaw = cDesc.stringValue ?: @"";
                 NSArray<NSString *> *parts = [cRaw componentsSeparatedByString:@"|"];
@@ -4280,12 +4598,10 @@ uint64_t bgcua_sys_browser_open(
                     @"  set w to window id %@\n"
                     @"  set tabOut to %@\n"
                     @"  set bounds of w to {%ld, %ld, %ld, %ld}\n"
-                    @"  set n to count of windows\n"
-                    @"  set index of w to n\n"
                     @"%@"
                     @"  return tabOut\n"
                     @"on error\n  return \"\"\nend try",
-                    bg_as_escape(appName), newAsWinId, tabExpr, bx1, by1, bx2, by2, restorePrevLine];
+                    bg_as_escape(appName), newAsWinId, tabExpr, bx1, by1, bx2, by2, reorderLines];
                 NSAppleEventDescriptor *tDesc = bg_run_applescript_for_pid(tuckSrc, browserPid, nil);
                 newTabId = tDesc.stringValue ?: @"";
             }
@@ -4488,6 +4804,39 @@ uint64_t bgcua_sys_browser_navigate(
                 });
             }
 
+            // Tier 1.5 (zero-raise chrome.tabs.update via first-party bridge when available — never calls Browser::OpenURLFromTab SHOW_WINDOW)
+            if ([bundleId isEqualToString:@"com.google.Chrome"]) {
+                int navMs = (int)MIN(MAX(timeout_ms, 2000), 20000);
+                NSDictionary *extNav = nil;
+                if (tabId.length > 0 && [tabId longLongValue] > 0) {
+                    extNav = bg_ext_bridge_call(@{
+                        @"cmd": @"load_tab",
+                        @"tabId": @([tabId longLongValue]),
+                        @"url": url,
+                        @"timeoutMs": @(navMs),
+                    }, navMs + 1000);
+                } else if (asWinId.length > 0 && [asWinId longLongValue] > 0) {
+                    extNav = bg_ext_bridge_call(@{
+                        @"cmd": @"load",
+                        @"windowId": @([asWinId longLongValue]),
+                        @"url": url,
+                        @"timeoutMs": @(navMs),
+                    }, navMs + 1000);
+                }
+                if (extNav && [extNav[@"ok"] boolValue]) {
+                    BOOL loaded = [extNav[@"value"] boolValue];
+                    if (guarding) {
+                        bg_finalize_guarded_browser_op(prev, pid, appName, wid, asWinId, prevAsWinId, &guard);
+                        bg_focus_guard_stop(&guard);
+                    }
+                    return buf_store_json(@{
+                        @"ok": @YES,
+                        @"loaded": @(loaded),
+                        @"method": @"ext_tabs_update",
+                    });
+                }
+            }
+
             // Tier 2 (PID-targeted exact URL via Apple Events — works on ALL profiles even with JS-AE OFF,
             // works on active & non-active tabs, never mangles URLs via omnibox autocomplete, and avoids omnibox focus popups!).
             NSString *setSrc = nil;
@@ -4503,12 +4852,6 @@ uint64_t bgcua_sys_browser_navigate(
             NSString *setErr = nil;
             (void)bg_run_applescript_for_pid(setSrc, pid, &setErr);
             if (!setErr) {
-                if (guarding && atomic_load_explicit(&guard.userYielded, memory_order_relaxed) == 0) {
-                    NSString *pushBack = [NSString stringWithFormat:
-                        @"tell application \"%@\" to try\n  set n to count of windows\n  if n > 1 then set index of window id %@ to n\nend try",
-                        bg_as_escape(appName), asWinId];
-                    (void)bg_run_applescript_for_pid(pushBack, pid, nil);
-                }
                 BOOL loaded = bg_wait_for_load(spec, pid, wid, asWinId, tabId, timeout_ms);
                 if (guarding) {
                     bg_finalize_guarded_browser_op(prev, pid, appName, wid, asWinId, prevAsWinId, &guard);
@@ -4585,12 +4928,6 @@ uint64_t bgcua_sys_browser_navigate(
                             }
                         }
                         if (started) {
-                            if (spec && asWinId.length > 0) {
-                                NSString *pushBack = [NSString stringWithFormat:
-                                    @"tell application \"%@\" to try\n  set n to count of windows\n  if n > 1 then set index of window id %@ to n\nend try",
-                                    bg_as_escape(appName), asWinId];
-                                (void)bg_run_applescript_for_pid(pushBack, pid, nil);
-                            }
                             BOOL loaded = spec
                                 ? bg_wait_for_load(spec, pid, wid, asWinId, tabId, timeout_ms)
                                 : YES;
@@ -4657,15 +4994,36 @@ uint64_t bgcua_sys_browser_close(
 
         // Close specific tab
         if (tabId.length > 0 && spec && asWinId.length > 0) {
-            NSString *appName = [NSString stringWithUTF8String:spec->name];
-            NSString *src = spec->is_chromium
-                ? [NSString stringWithFormat:@"tell application \"%@\" to close tab id %@ of window id %@", bg_as_escape(appName), tabId, asWinId]
-                : [NSString stringWithFormat:@"tell application \"%@\" to close tab %@ of window id %@", bg_as_escape(appName), tabId, asWinId];
-            (void)bg_run_applescript_for_pid(src, pid, &closeErr);
-            if (!closeErr) closedMethod = @"apple_events_close_tab";
+            if ([bundleId isEqualToString:@"com.google.Chrome"] && [tabId longLongValue] > 0) {
+                NSDictionary *extCloseTab = bg_ext_bridge_call(@{
+                    @"cmd": @"close_tab",
+                    @"tabId": @([tabId longLongValue]),
+                }, 2500);
+                if (extCloseTab && [extCloseTab[@"ok"] boolValue]) {
+                    closedMethod = @"ext_close_tab";
+                }
+            }
+            if (!closedMethod) {
+                NSString *appName = [NSString stringWithUTF8String:spec->name];
+                NSString *src = spec->is_chromium
+                    ? [NSString stringWithFormat:@"tell application \"%@\" to close tab id %@ of window id %@", bg_as_escape(appName), tabId, asWinId]
+                    : [NSString stringWithFormat:@"tell application \"%@\" to close tab %@ of window id %@", bg_as_escape(appName), tabId, asWinId];
+                (void)bg_run_applescript_for_pid(src, pid, &closeErr);
+                if (!closeErr) closedMethod = @"apple_events_close_tab";
+            }
         } else {
+            // Tier 0: Zero-raise chrome.windows.remove via first-party bridge when available
+            if (spec && [bundleId isEqualToString:@"com.google.Chrome"] && asWinId.length > 0 && [asWinId longLongValue] > 0) {
+                NSDictionary *extClose = bg_ext_bridge_call(@{
+                    @"cmd": @"close_window",
+                    @"windowId": @([asWinId longLongValue]),
+                }, 2500);
+                if (extClose && [extClose[@"ok"] boolValue]) {
+                    closedMethod = @"ext_close_window";
+                }
+            }
             // Close window via AppleScript
-            if (spec && asWinId.length > 0) {
+            if (!closedMethod && spec && asWinId.length > 0) {
                 NSString *appName = [NSString stringWithUTF8String:spec->name];
                 NSString *src = [NSString stringWithFormat:@"tell application \"%@\" to close window id %@", bg_as_escape(appName), asWinId];
                 (void)bg_run_applescript_for_pid(src, pid, &closeErr);

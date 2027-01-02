@@ -88,6 +88,34 @@ pub fn should_check_pending_leak(op: str, has_pending: bool) -> bool {
     has_pending && (op == "sleep" || is_read_only_op(op))
 }
 
+// Formal zero-flashbang safety predicates (mirrored in c/macos_bridge.m and tests/zero_flashbang_proof.swift).
+pub fn is_zero_flash_invariant_satisfied(
+    pid_flips: i32,
+    z_flips: i32,
+    new_win_above: i32,
+    key_drops: i32,
+    guard_interventions: i32,
+) -> bool {
+    pid_flips == 0i32 && z_flips == 0i32 && new_win_above == 0i32 && key_drops == 0i32 && guard_interventions == 0i32
+}
+
+pub fn should_yield_to_user_click(
+    front_wid: u32,
+    avoid_wid: u32,
+    is_new_window: bool,
+    click_in_menubar_or_dock: bool,
+    click_in_front_bounds: bool,
+) -> bool {
+    if click_in_menubar_or_dock { return true }
+    let is_intruder = (avoid_wid > 0u32 && front_wid == avoid_wid) || is_new_window
+    if is_intruder { return false }
+    click_in_front_bounds || front_wid == 0u32
+}
+
+pub fn should_use_applescript_set_index(is_chromium: bool) -> bool {
+    !is_chromium
+}
+
 priv fn snapshot_front() -> Option<bgcua.types.FrontInfo> needs { bgcua.macos.MacSys } {
     let pid: i32 = 0i32
     let wid: u32 = 0u32
