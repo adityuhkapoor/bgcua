@@ -470,8 +470,21 @@ pub fn is_chromium_network_error(text: str) -> bool {
         || page.starts_with("This site can't be reached\n")
     let http_heading = page.starts_with("This page isn’t working\n")
         || page.starts_with("This page isn't working\n")
-    (heading && (page.contains("\nERR_") || page.contains("\nDNS_PROBE_")))
+    let privacy_warning = page.starts_with("Your connection is not private\n")
+        && page.contains("Attackers might be trying to steal your information")
+    privacy_warning || (heading && (page.contains("\nERR_") || page.contains("\nDNS_PROBE_")))
         || (http_heading && (page.contains("\nHTTP ERROR 4") || page.contains("\nHTTP ERROR 5")))
+}
+
+pub fn fanout_page_error(text: str) -> Option<str> {
+    if is_chromium_network_error(text) { return .Some("browser_network_error") }
+    let page = text.trim()
+    if page.starts_with("Verifying your connection\n")
+        && page.contains("This is a brief security check to confirm you're a real visitor.")
+        && page.contains("\nRay ID:") {
+        return .Some("verification_required")
+    }
+    .None
 }
 
 pub fn run_fanout(
@@ -646,17 +659,26 @@ pub fn run_fanout(
         }
 
         if text_out.ok {
-            let network_error = text_out.text is .Some(body) && is_chromium_network_error(body)
+            let page_error: Option<str> = match text_out.text {
+                .Some(body) => fanout_page_error(body),
+                .None => .None,
+            }
+            let verification = page_error == .Some("verification_required")
             items.push(FanoutItem {
                 url: url.clone(),
-                ok: !network_error,
+                ok: page_error.is_none(),
                 elapsed_ms: item_timer.elapsed_ns().to_f64() / 1000000.0,
                 wid: if req.keep_open { .Some(open_wid) } else { .None },
                 tab_id: if req.keep_open { open_tid } else { .None },
-                text: text_out.text,
+                // Verification interstitials can echo the local IP address.
+                text: if verification { .None } else { text_out.text },
                 truncated: text_out.truncated,
-                error: if network_error { .Some("browser_network_error") } else { .None },
-                message: if network_error { .Some("Browser returned a network error page") } else { .None },
+                message: if verification {
+                    .Some("Page requires visitor verification")
+                } else if page_error.is_some() {
+                    .Some("Browser returned a network error page")
+                } else { .None },
+                error: page_error,
             })
         } else {
             let raw_err_msg = text_out.message ?? "Failed to read text"

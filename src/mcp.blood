@@ -231,7 +231,7 @@ pub const TOOLS_SCHEMA_JSON: str = r#"[
   },
   {
     "name": "bgcua_fanout",
-    "description": "Open, extract (text, title, or none), and cleanly close multiple URLs in one call with per-URL bounded timeoutMs. Recognized Chromium network error pages return browser_network_error with diagnostic text. Returns structured {ok, total, succeeded, failed, elapsedMs, results:[{url, ok, elapsedMs, text, truncated, error, message}]}.",
+    "description": "Open, extract (text, title, or none), and cleanly close multiple URLs in one call with per-URL bounded timeoutMs. Recognized Chromium network error pages return browser_network_error with diagnostic text. Recognized visitor checks return verification_required without page text. Returns structured {ok, total, succeeded, failed, elapsedMs, results:[{url, ok, elapsedMs, text, truncated, error, message}]}.",
     "inputSchema": {
       "type": "object",
       "required": ["urls"],

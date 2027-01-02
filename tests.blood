@@ -1084,3 +1084,10 @@ test "fanout detects Chromium network error pages without flagging ordinary cont
     assert !bgcua.ops.is_chromium_network_error("Status code guide\nHTTP ERROR 503")
     assert !bgcua.ops.is_chromium_network_error("")
 }
+
+test "fanout distinguishes connection warnings and verification screens from site content" {
+    assert bgcua.ops.fanout_page_error("Your connection is not private\nAttackers might be trying to steal your information from example.invalid") == .Some("browser_network_error")
+    assert bgcua.ops.fanout_page_error("Verifying your connection\nThis is a brief security check to confirm you're a real visitor.\nRay ID: example") == .Some("verification_required")
+    assert bgcua.ops.fanout_page_error("Verifying your connection\nPlease wait for sync") is .None
+    assert bgcua.ops.fanout_page_error("Your connection is not private\nA guide to security") is .None
+}
