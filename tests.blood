@@ -1073,3 +1073,13 @@ test "tab_act handles target=_blank anchors in background tabs and tab_read_text
     }
 }
 
+
+test "CLI help resolves schemas for each tool without dispatch" {
+    let cmds: Vec<str> = ["profiles", "tabs", "open", "navigate", "text", "close", "windows", "tree", "capture", "act", "wait", "batch", "fanout", "vcard_seal", "vcard_fill"]
+    for cmd in cmds {
+        assert bgcua.command_help(cmd) is .Some(h) && h.contains("properties") && h.contains("bgcua $cmd ")
+    }
+    assert bgcua.command_help("fanout") is .Some(f) && f.contains("maxChars") && f.contains("urls")
+    assert bgcua.command_help("mcp") is .Some(m) && m.contains("stdio")
+    assert bgcua.command_help("unknown") is .None
+}

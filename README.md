@@ -66,10 +66,12 @@ If your MCP host does not inherit `~/.local/bin` in `PATH`, pass the absolute pa
 
 ## CLI & MCP Tool Reference
 
+Run `bgcua --help` for usage. Run `bgcua fanout --help` or `bgcua help fanout` to print the command description and its JSON input schema without opening a browser. The final line for each tool is its MCP input schema.
+
 Every MCP tool maps 1:1 to a CLI subcommand accepting a single JSON argument:
 
 ```sh
-bgcua <mcp | profiles | tabs | open | navigate | text | close | windows | tree | capture | act | wait | batch | vcard_seal | vcard_fill> [json]
+bgcua <mcp | profiles | tabs | open | navigate | text | close | windows | tree | capture | act | wait | batch | fanout | vcard_seal | vcard_fill> [json]
 ```
 
 ### Window & Tab Selector Parameters

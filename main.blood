@@ -28,6 +28,28 @@ pub fn cli_tool_name(cmd: str) -> Option<str> {
     }
 }
 
+priv const USAGE: str = "usage: bgcua <mcp | profiles | tabs | open | navigate | text | close | windows | tree | capture | act | wait | batch | fanout | vcard_seal | vcard_fill> [json]\nUse bgcua <command> --help to see its JSON parameters."
+
+pub fn command_help(cmd: str) -> Option<str> {
+    if cmd == "mcp" { return .Some("bgcua mcp: run the MCP server over stdio") }
+    let .Some(tool_name) = cli_tool_name(cmd) else { return .None }
+    let tools = try { std.json.Value.parse(bgcua.mcp.TOOLS_SCHEMA_JSON)? } catch { std.json.Bad { .. } => { return .None } }
+    let i: u64 = 0u64
+    while i < tools.len() {
+        if tools.at_view(i) is .Some(tool) && bgcua.types.jstr(tool, "name") == .Some(tool_name.clone()) {
+            let description = bgcua.types.jstr(tool, "description") ?? ""
+            let .Some(schema) = tool.get_view("inputSchema") else { return .None }
+            return .Some("usage: bgcua $cmd [json]\n$description\n${schema.encode()}")
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn is_help(s: str) -> bool {
+    s == "--help" || s == "-h" || s == "help"
+}
+
 priv fn run_cli(args: Vec<str>, mut state: bgcua.types.BridgeState) -> u8
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bgcua.macos.MacSys }
 {
@@ -57,10 +79,22 @@ pub fn main() -> u8 {
     provide { std.sys.Host, bgcua.macos.MacSys } {
         let args = std.os.args()
         if args.is_empty() {
-            std.sys.Stdio.eprintln("bgcua: usage: bgcua <mcp | profiles | tabs | open | navigate | text | close | windows | tree | capture | act | wait | batch | fanout | vcard_seal | vcard_fill> [json]")
+            std.sys.Stdio.eprintln(USAGE)
             return 1u8
         }
 
+        // Resolve help before parsing action arguments or starting the MCP server.
+        if is_help(args[0u64]) && args.len() == 1u64 {
+            return if write_stdout_line(USAGE) { 0u8 } else { 1u8 }
+        }
+        if args.len() > 1u64 && (is_help(args[0u64]) || is_help(args[1u64])) {
+            let cmd = if is_help(args[0u64]) { args[1u64] } else { args[0u64] }
+            let .Some(help) = command_help(cmd) else {
+                std.sys.Stdio.eprintln("Unknown command: $cmd")
+                return 1u8
+            }
+            return if write_stdout_line(help) { 0u8 } else { 1u8 }
+        }
         let state = bgcua.types.BridgeState.new()
         run_cli(args, mut state)
     }
