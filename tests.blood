@@ -1063,6 +1063,8 @@ test "tab_act handles target=_blank anchors in background tabs and tab_read_text
         let press_js = bgcua.macos.tab_act_js("press", "")
         assert press_js.contains("blankAnchor.removeAttribute('target')")
         assert press_js.contains("blankAnchor.setAttribute('target', prevTarget)")
+        assert press_js.contains("const runWithPopupCapture = (fn) =>")
+        assert press_js.contains("popupUrl: popupUrl || undefined")
         assert !press_js.contains("// ")
 
         let text_js = bgcua.macos.tab_read_text_js(20000i32)

@@ -386,6 +386,22 @@ priv fn try_tab_js_act(
     let ok = bgcua.types.jbool(parsed, "ok") ?? false
     let method = bgcua.types.jstr(parsed, "method") ?? "apple_events_js"
     let err = bgcua.types.jstr(parsed, "error") ?? ""
+    if ok {
+        if bgcua.types.jstr(parsed, "popupUrl") is .Some(purl) {
+            if purl.starts_with("http://") || purl.starts_with("https://") {
+                let opened = try {
+                    let prof_opt: Option<str> = if win.profile.is_empty() { .None } else { .Some(win.profile.clone()) }
+                    let _ = bgcua.browser.open(
+                        purl, .Some(win.app.clone()), prof_opt, .Some("tab"), .Some(win.wid), .None, .None, 8000i64,
+                    )?
+                    true
+                } catch { bgcua.browser.BrowserFailure { .. } => false }
+                if opened {
+                    return (true, "${method}+bg_popup", err)
+                }
+            }
+        }
+    }
     (ok, method, err)
 }
 
