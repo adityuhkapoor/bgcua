@@ -1,0 +1,24 @@
+Package {
+    name: "bgcua"
+    version: "2.0.0"
+    entry: "bgcua.main"
+    ffi: Ffi {
+        symbols: ["bgcua_sys_*"]
+        macos: Link {
+            lib_dirs: [".build/lib"]
+            libs: ["bgcua_macos"]
+            frameworks: [
+                "AppKit",
+                "CoreGraphics",
+                "ApplicationServices",
+                "Carbon",
+                "ScreenCaptureKit",
+                "ImageIO",
+                "UniformTypeIdentifiers",
+                "LocalAuthentication",
+                "Security",
+                "Foundation"
+            ]
+        }
+    }
+}

@@ -1,0 +1,514 @@
+namespace bgcua.macos
+
+pub shareable extern service MacSys {
+    // Dynamic result buffer helpers
+    fn buf_len(handle: u64) -> u64 = "bgcua_sys_buf_len";
+    fn buf_copy(handle: u64, mut dst: [u8]) = "bgcua_sys_buf_copy";
+    fn buf_free(handle: u64) = "bgcua_sys_buf_free";
+
+    // Misc helpers
+    fn set_deadline(timeout_ms: i64) = "bgcua_sys_set_deadline";
+    fn deadline_expired() -> i32 = "bgcua_sys_deadline_expired";
+    fn is_executable(path: [u8]) -> i32 = "bgcua_sys_is_executable";
+    fn mime_type_for_path(path: [u8]) -> u64 = "bgcua_sys_mime_type_for_path";
+    fn tab_act_js(op: [u8], val: [u8]) -> u64 = "bgcua_sys_tab_act_js";
+    fn tab_act_js_for_id(op: [u8], node_id: [u8], val: [u8]) -> u64 = "bgcua_sys_tab_act_js_for_id";
+    fn tab_read_text_js(max_chars: i32) -> u64 = "bgcua_sys_tab_read_text_js";
+    fn uuid8() -> u64 = "bgcua_sys_uuid8";
+
+    // Window discovery & front process
+    fn list_windows() -> u64 = "bgcua_sys_list_windows";
+    fn is_occluded_by_same_pid(wid: u32, pid: i32, gx: f64, gy: f64) -> i32 = "bgcua_sys_is_occluded_by_same_pid";
+    fn front_window(mut out_pid: i32, mut out_wid: u32) -> i32 = "bgcua_sys_front_window";
+    fn dock_frame(mut out_x: f64, mut out_y: f64, mut out_w: f64, mut out_h: f64) -> i32 = "bgcua_sys_dock_frame";
+    fn fg_guard_reset() = "bgcua_sys_fg_guard_reset";
+    fn fg_guard_interventions() -> i32 = "bgcua_sys_fg_guard_interventions";
+    fn fg_guard_user_yielded() -> i32 = "bgcua_sys_fg_guard_user_yielded";
+    fn fg_check(
+        before_pid: i32,
+        before_wid: u32,
+        target_pid: i32,
+        target_wid: u32,
+        mut out_after_pid: i32,
+        mut out_after_wid: u32,
+        mut out_target_above: i32,
+    ) -> i32 = "bgcua_sys_fg_check";
+    fn fg_restore(before_pid: i32, before_wid: u32, target_pid: i32) -> i32 = "bgcua_sys_fg_restore";
+
+    // Accessibility engine
+    fn ax_web_area_rect(
+        wid: u32,
+        pid: i32,
+        title: [u8],
+        mut out_x: f64,
+        mut out_y: f64,
+        mut out_w: f64,
+        mut out_h: f64,
+    ) -> i32 = "bgcua_sys_ax_web_area_rect";
+
+    fn ax_tree(
+        wid: u32,
+        pid: i32,
+        title: [u8],
+        scope: [u8],
+        interactive_only: i32,
+        filter: [u8],
+        max_depth: i32,
+        max_nodes: i32,
+    ) -> u64 = "bgcua_sys_ax_tree";
+
+    fn ax_read_text(
+        wid: u32,
+        pid: i32,
+        title: [u8],
+        scope: [u8],
+        max_chars: i32,
+    ) -> u64 = "bgcua_sys_ax_read_text";
+
+    fn ax_lookup(snapshot_id: [u8], node_id: [u8]) -> u64 = "bgcua_sys_ax_lookup";
+
+    fn ax_find_live(
+        wid: u32,
+        pid: i32,
+        title: [u8],
+        scope: [u8],
+        role: [u8],
+        text: [u8],
+        exact_text: [u8],
+        nth: i32,
+    ) -> u64 = "bgcua_sys_ax_find_live";
+
+    fn ax_release(el_handle: u64) = "bgcua_sys_ax_release";
+    fn ax_press(el_handle: u64) -> u64 = "bgcua_sys_ax_press";
+    fn ax_select(el_handle: u64, selected: i32) -> u64 = "bgcua_sys_ax_select";
+    fn ax_set_value(el_handle: u64, val: [u8]) -> i32 = "bgcua_sys_ax_set_value";
+    fn ax_focus(el_handle: u64) -> i32 = "bgcua_sys_ax_focus";
+    fn ax_focus_in_web(wid: u32, pid: i32, title: [u8], el_handle: u64) -> i32 = "bgcua_sys_ax_focus_in_web";
+    fn ax_element_pid(el_handle: u64) -> i32 = "bgcua_sys_ax_element_pid";
+    fn ax_element_rect(
+        el_handle: u64,
+        mut out_x: f64,
+        mut out_y: f64,
+        mut out_w: f64,
+        mut out_h: f64,
+    ) -> i32 = "bgcua_sys_ax_element_rect";
+    fn ax_pid_at_point(win_pid: i32, x: f64, y: f64) -> i32 = "bgcua_sys_ax_pid_at_point";
+    fn ax_close_window(wid: u32, pid: i32, title: [u8]) -> i32 = "bgcua_sys_ax_close_window";
+    fn ax_web_status(wid: u32, pid: i32, title: [u8]) -> u64 = "bgcua_sys_ax_web_status";
+    fn ax_scroll(wid: u32, pid: i32, title: [u8], delta_y: i32, delta_x: i32) -> i32 = "bgcua_sys_ax_scroll";
+    fn ax_click_at(wid: u32, pid: i32, title: [u8], gx: f64, gy: f64) -> u64 = "bgcua_sys_ax_click_at";
+    fn ax_menu_press(pid: i32, wid: u32, title: [u8], path_json: [u8]) -> u64 = "bgcua_sys_ax_menu_press";
+    fn ax_menu_shortcut(
+        pid: i32,
+        wid: u32,
+        title: [u8],
+        key: [u8],
+        keycode: i32,
+        flags_mask: u64,
+    ) -> u64 = "bgcua_sys_ax_menu_shortcut";
+
+    // Background input (SkyLight SLEventPostToPid / CGEventField 51/58)
+    fn click_at(
+        pid: i32,
+        wid: u32,
+        x: f64,
+        y: f64,
+        right: i32,
+        double_click: i32,
+        primer: i32,
+    ) -> i32 = "bgcua_sys_click_at";
+    fn scroll_at(pid: i32, wid: u32, x: f64, y: f64, delta_y: i32, delta_x: i32) -> i32 = "bgcua_sys_scroll_at";
+    fn type_text(pid: i32, wid: u32, text: [u8]) -> i32 = "bgcua_sys_type_text";
+    fn press_key(pid: i32, wid: u32, keycode: u16, flags_mask: u64) -> i32 = "bgcua_sys_press_key";
+    fn press_key_bg(pid: i32, wid: u32, title: [u8], keycode: u16, flags_mask: u64) -> i32 = "bgcua_sys_press_key_bg";
+
+    // ScreenCaptureKit capture
+    fn capture(wid: u32, out_path: [u8], max_width: i32) -> u64 = "bgcua_sys_capture";
+
+    // Native multi-browser, multi-profile & alternative-tab engine (zero extensions / zero BrowserMCP)
+    fn list_profiles(browser: [u8]) -> u64 = "bgcua_sys_list_profiles";
+    fn list_tabs(
+        browser: [u8],
+        profile: [u8],
+        wid_filter: u32,
+        title_filter: [u8],
+        url_filter: [u8],
+    ) -> u64 = "bgcua_sys_list_tabs";
+    fn browser_open(
+        url: [u8],
+        browser: [u8],
+        profile: [u8],
+        mode: [u8],
+        target_wid: u32,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        timeout_ms: i64,
+    ) -> u64 = "bgcua_sys_browser_open";
+    fn browser_navigate(
+        wid: u32,
+        pid: i32,
+        bundle: [u8],
+        title: [u8],
+        as_win: [u8],
+        tab_id: [u8],
+        url: [u8],
+        timeout_ms: i64,
+    ) -> u64 = "bgcua_sys_browser_navigate";
+    fn browser_close(
+        wid: u32,
+        pid: i32,
+        bundle: [u8],
+        title: [u8],
+        as_win: [u8],
+        tab_id: [u8],
+    ) -> u64 = "bgcua_sys_browser_close";
+    fn tab_read_text(
+        wid: u32,
+        pid: i32,
+        bundle: [u8],
+        title: [u8],
+        as_win: [u8],
+        tab_id: [u8],
+        max_chars: i32,
+    ) -> u64 = "bgcua_sys_tab_read_text";
+    fn tab_read_portals(
+        wid: u32,
+        pid: i32,
+        bundle: [u8],
+        title: [u8],
+        as_win: [u8],
+        tab_id: [u8],
+    ) -> u64 = "bgcua_sys_tab_read_portals";
+    fn tab_act(
+        wid: u32,
+        pid: i32,
+        bundle: [u8],
+        title: [u8],
+        as_win: [u8],
+        tab_id: [u8],
+        op: [u8],
+        role: [u8],
+        text: [u8],
+        exact: [u8],
+        nth: i32,
+        val: [u8],
+        vx: f64,
+        vy: f64,
+        delta_x: i32,
+        delta_y: i32,
+        key: [u8],
+        node_id: [u8],
+    ) -> u64 = "bgcua_sys_tab_act";
+
+    // Native macOS Touch ID (LocalAuthentication) & Keychain (Security.framework)
+    fn biometric_available() -> i32 = "bgcua_sys_biometric_available";
+    fn biometric_prompt(reason: [u8]) -> i32 = "bgcua_sys_biometric_prompt";
+    fn keychain_set(service: [u8], account: [u8], secret: [u8]) -> i32 = "bgcua_sys_keychain_set";
+    fn keychain_get(service: [u8], account: [u8]) -> u64 = "bgcua_sys_keychain_get";
+    fn keychain_delete(service: [u8], account: [u8]) -> i32 = "bgcua_sys_keychain_delete";
+
+    // Zero-leak native tab payment field read/fill
+    fn tab_vcard_read(
+        wid: u32,
+        pid: i32,
+        bundle: [u8],
+        title: [u8],
+        as_win: [u8],
+        tab_id: [u8],
+        pan_sel: [u8],
+        cvv_sel: [u8],
+        exp_sel: [u8],
+        name_sel: [u8],
+    ) -> u64 = "bgcua_sys_tab_vcard_read";
+    fn tab_vcard_fill(
+        wid: u32,
+        pid: i32,
+        bundle: [u8],
+        title: [u8],
+        as_win: [u8],
+        tab_id: [u8],
+        pan: [u8],
+        exp_mm: [u8],
+        exp_yyyy: [u8],
+        cvv: [u8],
+        name: [u8],
+    ) -> u64 = "bgcua_sys_tab_vcard_fill";
+}
+
+pub const BIO_UNAVAILABLE: i32 = 0i32
+pub const BIO_PASSCODE: i32 = 1i32
+pub const BIO_BIOMETRICS: i32 = 2i32
+
+pub const BIO_APPROVED: i32 = 1i32
+pub const BIO_DENIED: i32 = 0i32
+pub const BIO_ERROR: i32 = -1i32
+
+pub fn take_buf_bytes(handle: u64) -> Option<Vec<u8>> needs { MacSys } {
+    if handle == 0u64 { return .None }
+    defer MacSys.buf_free(handle)
+    let len = MacSys.buf_len(handle)
+    let b = std.bytes.Bytes.zeroed(len)
+    if len > 0u64 {
+        MacSys.buf_copy(handle, mut b.slice_mut(0u64, len))
+    }
+    .Some(b.into_vec())
+}
+
+pub fn biometric_available() -> i32 needs { MacSys } {
+    MacSys.biometric_available()
+}
+
+pub fn biometric_prompt(reason: str) -> i32 needs { MacSys } {
+    MacSys.biometric_prompt(reason)
+}
+
+pub fn keychain_set(service: str, account: str, secret: [u8]) -> bool needs { MacSys } {
+    MacSys.keychain_set(service, account, secret) == 1i32
+}
+
+pub fn keychain_get(service: str, account: str) -> Option<Vec<u8>> needs { MacSys } {
+    take_buf_bytes(MacSys.keychain_get(service, account))
+}
+
+pub fn keychain_delete(service: str, account: str) -> bool needs { MacSys } {
+    MacSys.keychain_delete(service, account) == 1i32
+}
+
+pub fn take_buf(handle: u64) -> Option<str> needs { MacSys } {
+    if handle == 0u64 { return .None }
+    defer MacSys.buf_free(handle)
+    let len = MacSys.buf_len(handle)
+    if len == 0u64 { return .Some("") }
+    let b = std.bytes.Bytes.zeroed(len)
+    MacSys.buf_copy(handle, mut b.slice_mut(0u64, len))
+    try { .Some(b.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn is_executable_file(path: str) -> bool needs { MacSys } {
+    MacSys.is_executable(path) != 0i32
+}
+
+pub fn mime_type_for_path(path: str) -> str needs { MacSys } {
+    take_buf(MacSys.mime_type_for_path(path)) ?? "application/octet-stream"
+}
+
+pub fn tab_act_js(op: str, val: str) -> str needs { MacSys } {
+    take_buf(MacSys.tab_act_js(op, val)) ?? ""
+}
+
+pub fn tab_act_js_for_id(op: str, node_id: str, val: str) -> str needs { MacSys } {
+    take_buf(MacSys.tab_act_js_for_id(op, node_id, val)) ?? ""
+}
+
+pub fn tab_read_text_js(max_chars: i32) -> str needs { MacSys } {
+    take_buf(MacSys.tab_read_text_js(max_chars)) ?? ""
+}
+
+pub fn random_token8() -> str needs { MacSys } {
+    take_buf(MacSys.uuid8()) ?? "00000000"
+}
+
+pub fn dock_frame() -> Option<bgcua.types.RectInfo> needs { MacSys } {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    if MacSys.dock_frame(mut x, mut y, mut w, mut h) != 0i32 {
+        .Some(bgcua.types.RectInfo { x, y, w, h })
+    } else {
+        .None
+    }
+}
+
+pub fn web_area_rect(win: bgcua.types.WindowInfo) -> Option<bgcua.types.RectInfo> needs { MacSys } {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    if MacSys.ax_web_area_rect(win.wid, win.pid, win.title, mut x, mut y, mut w, mut h) != 0i32 {
+        .Some(bgcua.types.RectInfo { x, y, w, h })
+    } else {
+        .None
+    }
+}
+
+pub fn element_rect(el_handle: u64) -> Option<bgcua.types.RectInfo> needs { MacSys } {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let w: f64 = 0.0
+    let h: f64 = 0.0
+    if MacSys.ax_element_rect(el_handle, mut x, mut y, mut w, mut h) != 0i32 {
+        .Some(bgcua.types.RectInfo { x, y, w, h })
+    } else {
+        .None
+    }
+}
+
+pub struct AxLookupHit {
+    pub handle: u64,
+    pub info_json: str,
+}
+
+pub fn parse_ax_hit(raw_opt: Option<str>) -> Option<AxLookupHit> {
+    let .Some(raw) = raw_opt else { return .None }
+    let v = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => { return .None } }
+    if !(bgcua.types.jbool(v, "found") ?? false) { return .None }
+    let .Some(h_i64) = bgcua.types.ji64(v, "handle") else { return .None }
+    if h_i64 <= 0i64 { return .None }
+    let info_json = match v.get_view("info") {
+        .Some(iv) => iv.encode(),
+        .None => "{}",
+    }
+    .Some(AxLookupHit { handle: h_i64.to_u64(), info_json })
+}
+
+// macOS virtual keycodes (Carbon/CoreGraphics HIToolbox Events.h)
+pub fn key_code_for(name: str) -> Option<u16> {
+    let low = bgcua.types.to_ascii_lower(name)
+    match low {
+        "enter" | "return" => .Some(36u16),
+        "tab" => .Some(48u16),
+        "space" | " " => .Some(49u16),
+        "delete" | "backspace" => .Some(51u16),
+        "escape" | "esc" => .Some(53u16),
+        "left" | "arrowleft" => .Some(123u16),
+        "right" | "arrowright" => .Some(124u16),
+        "down" | "arrowdown" => .Some(125u16),
+        "up" | "arrowup" => .Some(126u16),
+        "home" => .Some(115u16),
+        "end" => .Some(119u16),
+        "pageup" => .Some(116u16),
+        "pagedown" => .Some(121u16),
+        "a" => .Some(0u16),
+        "b" => .Some(11u16),
+        "c" => .Some(8u16),
+        "d" => .Some(2u16),
+        "e" => .Some(14u16),
+        "f" => .Some(3u16),
+        "g" => .Some(5u16),
+        "h" => .Some(4u16),
+        "i" => .Some(34u16),
+        "j" => .Some(38u16),
+        "k" => .Some(40u16),
+        "l" => .Some(37u16),
+        "m" => .Some(46u16),
+        "n" => .Some(45u16),
+        "o" => .Some(31u16),
+        "p" => .Some(35u16),
+        "q" => .Some(12u16),
+        "r" => .Some(15u16),
+        "s" => .Some(1u16),
+        "t" => .Some(17u16),
+        "u" => .Some(32u16),
+        "v" => .Some(9u16),
+        "w" => .Some(13u16),
+        "x" => .Some(7u16),
+        "y" => .Some(16u16),
+        "z" => .Some(6u16),
+        _ => .None,
+    }
+}
+
+// CoreGraphics CGEventFlags bitmasks
+pub fn modifier_mask_for(modifiers: Vec<str>) -> u64 {
+    let flags: u64 = 0u64
+    for m in modifiers {
+        let low = bgcua.types.to_ascii_lower(m)
+        match low {
+            "shift" => { flags = flags | 0x20000u64 }         // kCGEventFlagMaskShift
+            "ctrl" | "control" => { flags = flags | 0x40000u64 } // kCGEventFlagMaskControl
+            "alt" | "option" => { flags = flags | 0x80000u64 }   // kCGEventFlagMaskAlternate
+            "cmd" | "command" | "meta" => { flags = flags | 0x100000u64 } // kCGEventFlagMaskCommand
+            _ => {}
+        }
+    }
+    flags
+}
+
+pub fn has_command_modifier(modifiers: Vec<str>) -> bool {
+    for m in modifiers {
+        let low = bgcua.types.to_ascii_lower(m)
+        if low == "cmd" || low == "command" || low == "meta" { return true }
+    }
+    false
+}
+
+// Apple HIToolbox / Accessibility AXMenuItemCmdModifiers bitmask.
+pub fn ax_menu_mods_for(modifiers: Vec<str>) -> i32 {
+    let m: i32 = 0i32
+    let has_cmd = false
+    for raw in modifiers {
+        let low = bgcua.types.to_ascii_lower(raw)
+        match low {
+            "shift" => { m = m | 1i32 }
+            "alt" | "option" => { m = m | 2i32 }
+            "ctrl" | "control" => { m = m | 4i32 }
+            "cmd" | "command" | "meta" => { has_cmd = true }
+            _ => {}
+        }
+    }
+    if !has_cmd { m = m | 8i32 }
+    m
+}
+
+pub fn normalize_menu_path(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let at_end = i == n
+        let is_sep = !at_end && raw.byte(i) == 62u8 // '>'
+        if at_end || is_sep {
+            let seg = raw[start..i].trim()
+            if !seg.is_empty() {
+                out.push(seg.clone())
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn encode_menu_path_json(parts: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(91u8) // '['
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 { out.push_byte(44u8) } // ','
+        out.push_str(std.json.encode(parts[i]))
+        i = i + 1u64
+    }
+    out.push_byte(93u8) // ']'
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+pub fn ax_menu_press_path(pid: i32, wid: u32, title: str, parts: Vec<str>) -> Option<str> needs { MacSys } {
+    if parts.is_empty() { return .None }
+    let path_json = encode_menu_path_json(parts)
+    take_buf(MacSys.ax_menu_press(pid, wid, title, path_json))
+}
+
+pub fn ax_menu_shortcut_named(pid: i32, wid: u32, title: str, key: str, modifiers: Vec<str>) -> Option<str> needs { MacSys } {
+    let code_i32: i32 = match key_code_for(key) {
+        .Some(c) => c.to_i32(),
+        .None => -1i32,
+    }
+    let flags = modifier_mask_for(modifiers)
+    take_buf(MacSys.ax_menu_shortcut(pid, wid, title, key, code_i32, flags))
+}
+
+pub fn press_key_named(pid: i32, wid: u32, key: str, modifiers: Vec<str>) -> bool needs { MacSys } {
+    let .Some(code) = key_code_for(key) else { return false }
+    let flags = modifier_mask_for(modifiers)
+    MacSys.press_key(pid, wid, code, flags) != 0i32
+}
+
+pub fn press_key_bg_named(pid: i32, wid: u32, title: str, key: str, modifiers: Vec<str>) -> i32 needs { MacSys } {
+    let .Some(code) = key_code_for(key) else { return 0i32 }
+    let flags = modifier_mask_for(modifiers)
+    MacSys.press_key_bg(pid, wid, title, code, flags)
+}

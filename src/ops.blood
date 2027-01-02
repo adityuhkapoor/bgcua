@@ -1,0 +1,681 @@
+namespace bgcua.ops
+
+pub const DEFAULT_OP_TIMEOUT_MS: i64 = 15000i64
+pub const DEFAULT_ASSERT_TIMEOUT_MS: i64 = 6000i64
+pub const DEFAULT_FANOUT_MAX_CHARS: i32 = 4000i32
+pub const CLOSE_CLEANUP_TIMEOUT_MS: i64 = 5000i64
+pub const MIN_TIMEOUT_MS: i64 = 100i64
+pub const MAX_TIMEOUT_MS: i64 = 120000i64
+
+pub fn effective_timeout_ms(opt: Option<i64>, fallback: i64) -> i64 {
+    let raw = opt ?? fallback
+    std.num.clamp(raw, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+}
+
+pub fn timeout_json(elapsed_ms: f64, msg: str) -> str {
+    "{\"ok\":false,\"error\":\"timeout\",\"errorCode\":\"timeout\",\"message\":${std.json.encode(msg)},\"elapsedMs\":${std.json.encode(bgcua.types.round_tenths(elapsed_ms))}}"
+}
+
+pub fn timeout_outcome(op: str, elapsed_ms: f64, timeout_ms: i64) -> bgcua.types.ActionOutcome {
+    bgcua.types.ActionOutcome {
+        op: op.clone(),
+        ok: false,
+        elapsed_ms: bgcua.types.round_tenths(elapsed_ms),
+        method: .None,
+        message: .Some("timeout after ${timeout_ms}ms"),
+        node_json: .None,
+        tree_json: .None,
+        capture_json: .None,
+        window: .None,
+        tab_id: .None,
+        text: .None,
+        truncated: .None,
+        foreground_leak: .None,
+        error_code: .Some("timeout"),
+        leak_json: .None,
+    }
+}
+
+pub fn is_timeout_text(s: str) -> bool {
+    let low = bgcua.types.to_ascii_lower(s.trim())
+    low == "timeout" || low.contains("timed out") || low.contains("err_ae_timeout") || low.contains("-1712") || low.starts_with("timeout after ")
+}
+
+pub fn is_timeout_json_obj(raw: str) -> bool {
+    let parsed = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => { return false } }
+    if !parsed.is_object() { return false }
+    if bgcua.types.jbool(parsed, "timeout") ?? false { return true }
+    if bgcua.types.jstr(parsed, "error") is .Some(err) {
+        if is_timeout_text(err) { return true }
+    }
+    if bgcua.types.jstr(parsed, "errorCode") is .Some(ec) {
+        if bgcua.types.to_ascii_lower(ec) == "timeout" { return true }
+    }
+    false
+}
+
+pub fn normalize_assert_kind(raw: str) -> str {
+    let low = bgcua.types.to_ascii_lower(raw.trim())
+    let out = std.bytes.Bytes.with_capacity(low.len())
+    let i: u64 = 0u64
+    while i < low.len() {
+        let b = low.byte(i)
+        if b == 45u8 { // '-' -> '_'
+            out.push_byte(95u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => low }
+}
+
+pub fn assert_text_contains(actual: str, expected: str) -> bool {
+    if expected.is_empty() { return false }
+    let a = bgcua.types.to_ascii_lower(actual)
+    let e = bgcua.types.to_ascii_lower(expected)
+    a.contains(e)
+}
+
+pub fn extract_tab_url(tabs_json: str, wid: u32, tab_id: Option<str>) -> Option<str> {
+    let parsed = try { std.json.Value.parse(tabs_json)? } catch { std.json.Bad { .. } => { return .None } }
+    if !parsed.is_array() { return .None }
+    let want_tid: Option<str> = match tab_id {
+        .Some(t) if !t.is_empty() => .Some(t.clone()),
+        _ => .None,
+    }
+    let fallback_url: Option<str> = .None
+    let active_url: Option<str> = .None
+    let n = parsed.len()
+    let i: u64 = 0u64
+    while i < n {
+        if parsed.at_view(i) is .Some(item) {
+            let item_wid = bgcua.types.ju32(item, "wid") ?? 0u32
+            if wid == 0u32 || item_wid == wid {
+                let item_url = bgcua.types.jstr(item, "url")
+                if want_tid is .Some(wt) {
+                    let item_tid = bgcua.types.jstr(item, "tabId") ?? ""
+                    if item_tid == wt {
+                        return item_url
+                    }
+                } else {
+                    let is_active = bgcua.types.jbool(item, "active") ?? false
+                    if is_active && active_url.is_none() {
+                        active_url = item_url.clone()
+                    }
+                    if fallback_url.is_none() {
+                        fallback_url = item_url.clone()
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if want_tid.is_some() { return .None }
+    if active_url.is_some() { active_url } else { fallback_url }
+}
+
+pub fn assert_url_contains(tabs_json: str, wid: u32, tab_id: Option<str>, expected: str) -> (bool, str) {
+    if expected.is_empty() { return (false, "") }
+    let .Some(actual_url) = extract_tab_url(tabs_json, wid, tab_id) else {
+        return (false, "")
+    }
+    let matched = assert_text_contains(actual_url, expected)
+    (matched, actual_url)
+}
+
+pub fn run_assert(
+    win: bgcua.types.WindowInfo,
+    eff_tab_id: Option<str>,
+    scope: str,
+    req: bgcua.types.ActionRequest,
+    timer: std.time.Timer,
+) -> bgcua.types.ActionOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+    let raw_kind = req.assert_kind ?? ""
+    let kind = normalize_assert_kind(raw_kind)
+    let timeout_ms = effective_timeout_ms(req.timeout_ms, DEFAULT_ASSERT_TIMEOUT_MS)
+
+    if kind != "text_contains" && kind != "url_contains" && kind != "element_exists" && kind != "element_gone" {
+        return bgcua.types.ActionOutcome.fail_msg(
+            req.op,
+            bgcua.types.round_tenths(timer.elapsed_ns().to_f64() / 1000000.0),
+            "Unknown assert kind '$raw_kind' (expected text_contains, url_contains, element_exists, or element_gone)",
+        )
+    }
+
+    let expected = match req.expected {
+        .Some(e) if !e.is_empty() => e.clone(),
+        _ => match req.value {
+            .Some(v) if !v.is_empty() => v.clone(),
+            _ => match req.text {
+                .Some(t) if !t.is_empty() => t.clone(),
+                _ => match req.url_contains {
+                    .Some(u) if !u.is_empty() => u.clone(),
+                    _ => "",
+                }
+            }
+        }
+    }
+
+    if (kind == "text_contains" || kind == "url_contains") && expected.is_empty() {
+        return bgcua.types.ActionOutcome.fail_msg(
+            req.op,
+            bgcua.types.round_tenths(timer.elapsed_ns().to_f64() / 1000000.0),
+            "assert $kind requires 'expected' (or 'value'/'text')",
+        )
+    }
+
+    let last_actual = ""
+    let role = req.role ?? ""
+    let el_text = req.text ?? ""
+    let el_exact = req.exact_text ?? ""
+    let nth = req.nth ?? 0i32
+    let tid_str = eff_tab_id ?? ""
+
+    while true {
+        if bgcua.macos.MacSys.deadline_expired() != 0i32 {
+            return timeout_outcome(req.op, timer.elapsed_ns().to_f64() / 1000000.0, timeout_ms)
+        }
+
+        if kind == "text_contains" {
+            let mc = std.num.max(1i32, req.max_chars ?? 20000i32)
+            let cur_text = ""
+            if !tid_str.is_empty() && bgcua.browser.is_browser(win) {
+                let as_win = bgcua.browser.as_window_id_for(win)
+                if bgcua.macos.take_buf(bgcua.macos.MacSys.tab_read_text(
+                    win.wid, win.pid, win.bundle_id, win.title, as_win, tid_str, mc,
+                )) is .Some(raw) {
+                    let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => Option.None }
+                    if parsed_opt is .Some(p) {
+                        if bgcua.types.jbool(p, "ok") ?? false {
+                            cur_text = bgcua.types.jstr(p, "text") ?? ""
+                        }
+                    }
+                }
+            } else if bgcua.macos.take_buf(bgcua.macos.MacSys.ax_read_text(
+                win.wid, win.pid, win.title, scope, mc,
+            )) is .Some(raw) {
+                let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => Option.None }
+                if parsed_opt is .Some(p) {
+                    if bgcua.types.jbool(p, "ok") ?? false {
+                        cur_text = bgcua.types.jstr(p, "text") ?? ""
+                    }
+                }
+            } else if bgcua.browser.is_browser(win) && scope != "window" {
+                let as_win = bgcua.browser.as_window_id_for(win)
+                if bgcua.macos.take_buf(bgcua.macos.MacSys.tab_read_text(
+                    win.wid, win.pid, win.bundle_id, win.title, as_win, "", mc,
+                )) is .Some(raw) {
+                    let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => Option.None }
+                    if parsed_opt is .Some(p) {
+                        if bgcua.types.jbool(p, "ok") ?? false {
+                            cur_text = bgcua.types.jstr(p, "text") ?? ""
+                        }
+                    }
+                }
+            }
+            last_actual = if cur_text.len() > 200u64 { cur_text[0u64..200u64].clone() } else { cur_text.clone() }
+            if assert_text_contains(cur_text, expected) {
+                return bgcua.types.ActionOutcome.ok_simple(
+                    req.op,
+                    bgcua.types.round_tenths(timer.elapsed_ns().to_f64() / 1000000.0),
+                    "assert:text_contains",
+                )
+            }
+        } else if kind == "url_contains" {
+            let tabs_json = bgcua.browser.list_tabs(.None, .None, .Some(win.wid), .None, .None)
+            let (matched, actual_url) = assert_url_contains(tabs_json, win.wid, eff_tab_id, expected)
+            last_actual = actual_url
+            if matched {
+                return bgcua.types.ActionOutcome.ok_simple(
+                    req.op,
+                    bgcua.types.round_tenths(timer.elapsed_ns().to_f64() / 1000000.0),
+                    "assert:url_contains",
+                )
+            }
+        } else {
+            let want_present = kind == "element_exists"
+            let found = false
+            if !tid_str.is_empty() && bgcua.browser.is_browser(win) {
+                let as_win = bgcua.browser.as_window_id_for(win)
+                if bgcua.macos.take_buf(bgcua.macos.MacSys.tab_act(
+                    win.wid, win.pid, win.bundle_id, win.title, as_win, tid_str,
+                    "find", role, el_text, el_exact, nth, "", 0.0, 0.0, 0i32, 0i32, "", req.id ?? "",
+                )) is .Some(raw) {
+                    let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => Option.None }
+                    if parsed_opt is .Some(p) {
+                        found = bgcua.types.jbool(p, "ok") ?? false
+                    }
+                }
+            } else {
+                let hit_opt = bgcua.macos.parse_ax_hit(bgcua.macos.take_buf(bgcua.macos.MacSys.ax_find_live(
+                    win.wid, win.pid, win.title, scope, role, el_text, el_exact, nth,
+                )))
+                if hit_opt is .Some(hit) {
+                    bgcua.macos.MacSys.ax_release(hit.handle)
+                    found = true
+                } else if bgcua.browser.is_browser(win) && scope != "window" && req.delivery != .Some("ax") {
+                    let as_win = bgcua.browser.as_window_id_for(win)
+                    if bgcua.macos.take_buf(bgcua.macos.MacSys.tab_act(
+                        win.wid, win.pid, win.bundle_id, win.title, as_win, "",
+                        "find", role, el_text, el_exact, nth, "", 0.0, 0.0, 0i32, 0i32, "", req.id ?? "",
+                    )) is .Some(raw) {
+                        let parsed_opt: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(raw)?) } catch { std.json.Bad { .. } => Option.None }
+                        if parsed_opt is .Some(p) {
+                            found = bgcua.types.jbool(p, "ok") ?? false
+                        }
+                    }
+                }
+            }
+            if want_present && found {
+                return bgcua.types.ActionOutcome.ok_simple(
+                    req.op,
+                    bgcua.types.round_tenths(timer.elapsed_ns().to_f64() / 1000000.0),
+                    "assert:element_exists",
+                )
+            }
+            if !want_present && !found {
+                return bgcua.types.ActionOutcome.ok_simple(
+                    req.op,
+                    bgcua.types.round_tenths(timer.elapsed_ns().to_f64() / 1000000.0),
+                    "assert:element_gone",
+                )
+            }
+        }
+
+        if timer.elapsed_ms().to_i64() >= timeout_ms {
+            let detail = if kind == "text_contains" || kind == "url_contains" {
+                "assert $kind failed after ${timeout_ms}ms (expected=${std.json.encode(expected)}, actual=${std.json.encode(last_actual)})"
+            } else {
+                "assert $kind failed after ${timeout_ms}ms"
+            }
+            return bgcua.types.ActionOutcome {
+                op: req.op.clone(),
+                ok: false,
+                elapsed_ms: bgcua.types.round_tenths(timer.elapsed_ns().to_f64() / 1000000.0),
+                method: .Some("assert:$kind"),
+                message: .Some(detail),
+                node_json: .None,
+                tree_json: .None,
+                capture_json: .None,
+                window: .None,
+                tab_id: eff_tab_id.clone(),
+                text: .None,
+                truncated: .None,
+                foreground_leak: .None,
+                error_code: .Some("timeout"),
+                leak_json: .None,
+            }
+        }
+        std.time.sleep(std.time.millis(100i64))
+    }
+    timeout_outcome(req.op, timer.elapsed_ns().to_f64() / 1000000.0, timeout_ms)
+}
+
+// ============================================================================
+// Native multi-URL fanout
+// ============================================================================
+
+pub struct FanoutRequest {
+    pub urls: Vec<str>,
+    pub extract: str,
+    pub max_chars: i32,
+    pub timeout_ms: i64,
+    pub browser: Option<str>,
+    pub profile: Option<str>,
+    pub mode: Option<str>,
+    pub wid: Option<u32>,
+    pub keep_open: bool,
+}
+
+pub struct FanoutItem {
+    pub url: str,
+    pub ok: bool,
+    pub elapsed_ms: f64,
+    pub wid: Option<u32>,
+    pub tab_id: Option<str>,
+    pub text: Option<str>,
+    pub truncated: Option<bool>,
+    pub error: Option<str>,
+    pub message: Option<str>,
+}
+
+pub fn parse_fanout_request(v: std.json.Value) -> Option<FanoutRequest> {
+    if !v.is_object() { return .None }
+    let urls = bgcua.types.jstr_vec(v, "urls")
+    let raw_extract = bgcua.types.to_ascii_lower((bgcua.types.jstr(v, "extract") ?? "text").trim())
+    let extract = match raw_extract {
+        "title" => "title",
+        "none" => "none",
+        _ => "text",
+    }
+    let max_chars = std.num.max(1i32, bgcua.types.ji32(v, "maxChars") ?? DEFAULT_FANOUT_MAX_CHARS)
+    let timeout_ms = effective_timeout_ms(bgcua.types.ji64(v, "timeoutMs"), DEFAULT_OP_TIMEOUT_MS)
+    let wid = bgcua.types.ju32(v, "wid")
+    let mode_opt = bgcua.types.jstr(v, "mode")
+    let eff_mode: Option<str> = match mode_opt {
+        .Some(m) if !m.is_empty() => .Some(m.clone()),
+        _ => if wid.is_some() { .Some("tab") } else { .Some("window") },
+    }
+    .Some(FanoutRequest {
+        urls,
+        extract,
+        max_chars,
+        timeout_ms,
+        browser: bgcua.types.jstr(v, "browser"),
+        profile: bgcua.types.jstr(v, "profile"),
+        mode: eff_mode,
+        wid,
+        keep_open: bgcua.types.jbool(v, "keepOpen") ?? false,
+    })
+}
+
+pub fn encode_fanout_response_json(total_elapsed_ms: f64, items: Vec<FanoutItem>) -> str {
+    let total = items.len()
+    let succeeded: u64 = 0u64
+    let failed: u64 = 0u64
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let res_buf = std.bytes.Bytes.with_capacity(512u64)
+    res_buf.push_byte('[')
+    let i: u64 = 0u64
+    while i < total {
+        let it = items[i]
+        if it.ok {
+            succeeded = succeeded + 1u64
+        } else {
+            failed = failed + 1u64
+        }
+        if i > 0u64 { res_buf.push_byte(',') }
+        res_buf.push_str("{\"url\":")
+        bgcua.types.push_json_str(mut res_buf, it.url)
+        res_buf.push_str(",\"ok\":")
+        bgcua.types.push_json_bool(mut res_buf, it.ok)
+        res_buf.push_str(",\"elapsedMs\":")
+        bgcua.types.push_json_f64(mut res_buf, bgcua.types.round_tenths(it.elapsed_ms))
+        if it.wid is .Some(w) {
+            res_buf.push_str(",\"wid\":")
+            res_buf.push_u64(w.to_u64())
+        }
+        if it.tab_id is .Some(tid) {
+            res_buf.push_str(",\"tabId\":")
+            bgcua.types.push_json_str(mut res_buf, tid)
+        }
+        if it.text is .Some(t) {
+            res_buf.push_str(",\"text\":")
+            bgcua.types.push_json_str(mut res_buf, t)
+        }
+        if it.truncated is .Some(tr) {
+            res_buf.push_str(",\"truncated\":")
+            bgcua.types.push_json_bool(mut res_buf, tr)
+        }
+        if it.error is .Some(e) {
+            res_buf.push_str(",\"error\":")
+            bgcua.types.push_json_str(mut res_buf, e)
+        }
+        if it.message is .Some(m) {
+            res_buf.push_str(",\"message\":")
+            bgcua.types.push_json_str(mut res_buf, m)
+        }
+        res_buf.push_byte('}')
+        i = i + 1u64
+    }
+    res_buf.push_byte(']')
+
+    out.push_str("{\"ok\":")
+    bgcua.types.push_json_bool(mut out, failed == 0u64)
+    out.push_str(",\"total\":")
+    out.push_u64(total)
+    out.push_str(",\"succeeded\":")
+    out.push_u64(succeeded)
+    out.push_str(",\"failed\":")
+    out.push_u64(failed)
+    out.push_str(",\"elapsedMs\":")
+    bgcua.types.push_json_f64(mut out, bgcua.types.round_tenths(total_elapsed_ms))
+    out.push_str(",\"results\":")
+    out.push_bytes(res_buf.view_of())
+    out.push_byte('}')
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"encode_failed\"}" }
+}
+
+priv fn close_fanout_target(
+    mut state: bgcua.types.BridgeState,
+    wid: u32,
+    tab_id: Option<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+    let close_req = bgcua.types.ActionRequest.new("close")
+    close_req.wid = .Some(wid)
+    close_req.tab_id = tab_id.clone()
+    close_req.timeout_ms = .Some(CLOSE_CLEANUP_TIMEOUT_MS)
+    let _ = bgcua.executor.run_single(mut state, close_req, .None, .None)
+}
+
+pub fn should_reuse_fanout_session(keep_open: bool, url_count: u64) -> bool {
+    !keep_open && url_count > 1u64
+}
+
+pub fn format_fanout_text_timeout_message(
+    total_timeout_ms: i64,
+    open_spent_ms: i64,
+    text_budget_ms: i64,
+) -> str {
+    "timeout after ${total_timeout_ms}ms (open/navigate used ${open_spent_ms}ms, text read timed out after ${text_budget_ms}ms)"
+}
+
+pub fn run_fanout(
+    mut state: bgcua.types.BridgeState,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, bgcua.macos.MacSys } {
+    let .Some(req) = parse_fanout_request(args) else {
+        return "{\"ok\":false,\"error\":\"Invalid fanout arguments\"}"
+    }
+    if req.urls.is_empty() {
+        return "{\"ok\":false,\"error\":\"urls array must be non-empty\"}"
+    }
+
+    let total_timer = std.time.Timer.start()
+    let items: Vec<FanoutItem> = []
+    let reuse_session = should_reuse_fanout_session(req.keep_open, req.urls.len())
+    let shared_wid: Option<u32> = .None
+    let shared_tid: Option<str> = .None
+
+    for url in req.urls {
+        let item_timer = std.time.Timer.start()
+        let cur_wid: Option<u32> = .None
+        let cur_tid: Option<str> = .None
+
+        if reuse_session && shared_wid is .Some(swid) {
+            let nav_req = bgcua.types.ActionRequest.new("navigate")
+            nav_req.wid = .Some(swid)
+            nav_req.tab_id = shared_tid.clone()
+            nav_req.url = .Some(url.clone())
+            nav_req.timeout_ms = .Some(req.timeout_ms)
+            let nav_out = bgcua.executor.run_single(mut state, nav_req, .None, .None)
+            if nav_out.ok {
+                cur_wid = .Some(swid)
+                cur_tid = shared_tid.clone()
+            } else {
+                // Session may have been closed; clean up and re-open cleanly for this URL.
+                close_fanout_target(mut state, swid, shared_tid.clone())
+                shared_wid = .None
+                shared_tid = .None
+            }
+        }
+
+        if cur_wid.is_none() {
+            let open_req = bgcua.types.ActionRequest.new("open")
+            open_req.url = .Some(url.clone())
+            open_req.browser = req.browser.clone()
+            open_req.profile = req.profile.clone()
+            open_req.mode = req.mode.clone()
+            open_req.wid = req.wid
+            open_req.timeout_ms = .Some(req.timeout_ms)
+
+            let open_out = bgcua.executor.run_single(mut state, open_req, .None, .None)
+            if !open_out.ok {
+                let err_msg = open_out.message ?? "Failed to open URL"
+                let err_code: Option<str> = if open_out.error_code == .Some("timeout") || is_timeout_text(err_msg) {
+                    .Some("timeout")
+                } else {
+                    .Some("open_failed")
+                }
+                items.push(FanoutItem {
+                    url: url.clone(),
+                    ok: false,
+                    elapsed_ms: item_timer.elapsed_ns().to_f64() / 1000000.0,
+                    wid: .None,
+                    tab_id: .None,
+                    text: .None,
+                    truncated: .None,
+                    error: err_code,
+                    message: .Some(err_msg),
+                })
+                continue
+            }
+
+            let .Some(win) = open_out.window else {
+                items.push(FanoutItem {
+                    url: url.clone(),
+                    ok: false,
+                    elapsed_ms: item_timer.elapsed_ns().to_f64() / 1000000.0,
+                    wid: .None,
+                    tab_id: open_out.tab_id.clone(),
+                    text: .None,
+                    truncated: .None,
+                    error: .Some("open_failed"),
+                    message: .Some("open succeeded without window"),
+                })
+                continue
+            }
+            cur_wid = .Some(win.wid)
+            cur_tid = open_out.tab_id.clone()
+            if reuse_session {
+                shared_wid = cur_wid
+                shared_tid = cur_tid.clone()
+            }
+        }
+
+        let .Some(open_wid) = cur_wid else { continue }
+        let open_tid = cur_tid.clone()
+        let spent_ms = item_timer.elapsed_ms().to_i64()
+        let rem_ms = req.timeout_ms - spent_ms
+
+        if req.extract == "none" {
+            if !req.keep_open && !reuse_session {
+                close_fanout_target(mut state, open_wid, open_tid)
+            }
+            items.push(FanoutItem {
+                url: url.clone(),
+                ok: true,
+                elapsed_ms: item_timer.elapsed_ns().to_f64() / 1000000.0,
+                wid: if req.keep_open { .Some(open_wid) } else { .None },
+                tab_id: if req.keep_open { open_tid } else { .None },
+                text: .None,
+                truncated: .None,
+                error: .None,
+                message: .None,
+            })
+            continue
+        }
+
+        if rem_ms <= 0i64 {
+            if !req.keep_open && !reuse_session {
+                close_fanout_target(mut state, open_wid, open_tid)
+            }
+            items.push(FanoutItem {
+                url: url.clone(),
+                ok: false,
+                elapsed_ms: item_timer.elapsed_ns().to_f64() / 1000000.0,
+                wid: if req.keep_open { .Some(open_wid) } else { .None },
+                tab_id: if req.keep_open { open_tid } else { .None },
+                text: .None,
+                truncated: .None,
+                error: .Some("timeout"),
+                message: .Some("timeout after ${req.timeout_ms}ms"),
+            })
+            continue
+        }
+
+        if req.extract == "title" {
+            bgcua.macos.MacSys.set_deadline(rem_ms)
+            let cur_title = bgcua.windows.resolve(bgcua.types.WindowSelector { wid: .Some(open_wid), ..bgcua.types.WindowSelector.empty() })
+            bgcua.macos.MacSys.set_deadline(0i64)
+            let title_str = match cur_title {
+                .Some(cw) => bgcua.redact.redact_sensitive_text(cw.title),
+                .None => "",
+            }
+            if !req.keep_open && !reuse_session {
+                close_fanout_target(mut state, open_wid, open_tid)
+            }
+            items.push(FanoutItem {
+                url: url.clone(),
+                ok: true,
+                elapsed_ms: item_timer.elapsed_ns().to_f64() / 1000000.0,
+                wid: if req.keep_open { .Some(open_wid) } else { .None },
+                tab_id: if req.keep_open { open_tid } else { .None },
+                text: .Some(title_str),
+                truncated: .Some(false),
+                error: .None,
+                message: .None,
+            })
+            continue
+        }
+
+        let text_budget_ms = std.num.clamp(rem_ms, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+        let text_req = bgcua.types.ActionRequest.new("text")
+        text_req.wid = .Some(open_wid)
+        text_req.tab_id = open_tid.clone()
+        text_req.max_chars = .Some(req.max_chars)
+        text_req.timeout_ms = .Some(text_budget_ms)
+        let text_out = bgcua.executor.run_single(mut state, text_req, .None, .None)
+
+        if !req.keep_open && !reuse_session {
+            close_fanout_target(mut state, open_wid, open_tid)
+        }
+
+        if text_out.ok {
+            items.push(FanoutItem {
+                url: url.clone(),
+                ok: true,
+                elapsed_ms: item_timer.elapsed_ns().to_f64() / 1000000.0,
+                wid: if req.keep_open { .Some(open_wid) } else { .None },
+                tab_id: if req.keep_open { open_tid } else { .None },
+                text: text_out.text,
+                truncated: text_out.truncated,
+                error: .None,
+                message: .None,
+            })
+        } else {
+            let raw_err_msg = text_out.message ?? "Failed to read text"
+            let is_timeout = text_out.error_code == .Some("timeout") || is_timeout_text(raw_err_msg)
+            let err_code: Option<str> = if is_timeout {
+                .Some("timeout")
+            } else {
+                .Some("read_failed")
+            }
+            let err_msg = if is_timeout {
+                format_fanout_text_timeout_message(req.timeout_ms, spent_ms, text_budget_ms)
+            } else {
+                raw_err_msg
+            }
+            items.push(FanoutItem {
+                url: url.clone(),
+                ok: false,
+                elapsed_ms: item_timer.elapsed_ns().to_f64() / 1000000.0,
+                wid: if req.keep_open { .Some(open_wid) } else { .None },
+                tab_id: if req.keep_open { open_tid } else { .None },
+                text: .None,
+                truncated: .None,
+                error: err_code,
+                message: .Some(err_msg),
+            })
+        }
+    }
+
+    if reuse_session {
+        if shared_wid is .Some(swid) {
+            close_fanout_target(mut state, swid, shared_tid)
+        }
+    }
+
+    encode_fanout_response_json(total_timer.elapsed_ns().to_f64() / 1000000.0, items)
+}

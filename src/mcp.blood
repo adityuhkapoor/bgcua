@@ -1,0 +1,607 @@
+namespace bgcua.mcp
+
+pub const SERVER_NAME: str = "bgcua"
+pub const SERVER_VERSION: str = "2.0.0"
+
+// 15-tool zero-extension MCP tools/list schema (multi-browser, multi-profile, alternative-tab, fanout, zero-leak vcard vault)
+pub const TOOLS_SCHEMA_JSON: str = r#"[
+  {
+    "name": "bgcua_profiles",
+    "description": "List all browser profiles across installed/running Chromium browsers (Google Chrome, Brave, Edge, Arc, Vivaldi, Chromium) and Safari — including profileDir, name, email, openWindows, and capabilities (~5ms, zero extensions, zero focus change).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "browser": {"type": "string", "description": "Optional browser name or bundle ID filter (e.g. 'Chrome', 'Brave', 'Safari')"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_tabs",
+    "description": "List all open tabs (both active and non-active/alternative tabs) across all running browser windows and profiles with wid, windowId, tabId, tabIndex, active, title, url, and loading (~10ms, zero focus change).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "browser": {"type": "string", "description": "Filter by browser name or bundle ID"},
+        "profile": {"type": "string", "description": "Filter by profile name"},
+        "wid": {"type": "integer", "description": "Filter by exact macOS window ID"},
+        "titleContains": {"type": "string", "description": "Filter by tab title substring"},
+        "urlContains": {"type": "string", "description": "Filter by tab URL substring"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_open",
+    "description": "Open a background browser window (or alternative tab with mode='tab') in ANY signed-in browser profile (Google Chrome Default/Profile 1..N, Brave, Edge, Arc, Vivaldi, Safari) without any Chrome extension or separate debugging browser. Tucks new windows behind the Dock at the back of the window stack and guards/restores foreground focus. Returns window.wid and tabId for the other tools.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["url"],
+      "properties": {
+        "url": {"type": "string", "description": "Full http(s) or browser-internal (chrome://, brave://, edge://, vivaldi://, arc://, about:) address"},
+        "browser": {"type": "string", "description": "Browser name or bundle ID (e.g. 'Google Chrome', 'Brave', 'Edge', 'Safari'; defaults to running browser)"},
+        "profile": {"type": "string", "description": "Profile directory ('Default', 'Profile 1'), display name ('Order', 'Adi'), or email address"},
+        "mode": {"type": "string", "enum": ["window", "tab"], "description": "window (default, opens Dock-tucked background window) or tab (opens non-active background tab in wid)"},
+        "wid": {"type": "integer", "description": "Target window ID when mode='tab'"},
+        "width": {"type": "number"},
+        "height": {"type": "number"},
+        "timeoutMs": {"type": "integer", "description": "Page load wait, default 15000"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_navigate",
+    "description": "Load another URL in a window or tab opened by bgcua_open and wait for it (zero extensions; uses zero-focus-steal JS-AE or pure AX omnibox). Refuses unowned windows and any owned window the user has moved into unless targeting an owned background tab.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["wid", "url"],
+      "properties": {
+        "wid": {"type": "integer"},
+        "tabId": {"type": "string", "description": "Optional specific tab ID (for alternative-tab navigation)"},
+        "url": {"type": "string"},
+        "timeoutMs": {"type": "integer", "description": "Default 15000"},
+        "allowForeground": {"type": "boolean"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_text",
+    "description": "Read a window's or alternative tab's content as plain text, one line per block (zero focus change). Pass tabId to read a non-active tab without switching the user's active tab.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "wid": {"type": "integer"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "browser": {"type": "string"},
+        "profile": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "tabId": {"type": "string", "description": "Optional tab ID to read a specific (including non-active) tab"},
+        "scope": {"type": "string", "enum": ["content", "window"]},
+        "maxChars": {"type": "integer", "description": "Default 20000"},
+        "timeoutMs": {"type": "integer", "description": "Bounded deadline in ms, default 15000"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_close",
+    "description": "Close a window or tab opened by bgcua_open (zero focus change). Refuses unowned windows/tabs.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["wid"],
+      "properties": {
+        "wid": {"type": "integer"},
+        "tabId": {"type": "string", "description": "Optional specific tab ID to close without closing the window"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_windows",
+    "description": "List macOS windows with wid, pid, app, bundleId, profile (for Chromium browsers), title, and bounds (~3ms, zero focus change).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "app": {"type": "string", "description": "Filter by app name or bundle ID substring"},
+        "profile": {"type": "string", "description": "Filter by browser profile name substring"},
+        "titleContains": {"type": "string", "description": "Filter by window title substring"},
+        "pid": {"type": "integer", "description": "Filter by process ID"},
+        "includeEmptyTitles": {"type": "boolean", "description": "Include untitled standard windows (default false)"},
+        "timeoutMs": {"type": "integer", "description": "Bounded deadline in ms, default 15000"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_tree",
+    "description": "Read a background window's Accessibility tree without stealing focus or moving the cursor (~15-40ms). Caches live AX handles in RAM for instant <2ms actions.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "wid": {"type": "integer"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "profile": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "tabId": {"type": "string", "description": "Optional tab ID to read a specific (including non-active) tab's DOM tree without switching active tab"},
+        "scope": {"type": "string", "enum": ["content", "window"], "description": "content (default, skips Chrome bookmarks/toolbars) or window"},
+        "interactiveOnly": {"type": "boolean"},
+        "filter": {"type": "string", "description": "Pipe-separated case-insensitive filter (e.g. 'Sign|Enable|Close')"},
+        "maxDepth": {"type": "integer"},
+        "maxNodes": {"type": "integer"},
+        "timeoutMs": {"type": "integer", "description": "Bounded deadline in ms, default 15000"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_capture",
+    "description": "Capture a pixel-perfect screenshot of any background, occluded, or Incognito window via ScreenCaptureKit (~25ms, zero focus change).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "wid": {"type": "integer"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "profile": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "outPath": {"type": "string"},
+        "maxWidth": {"type": "integer", "description": "Default 1280"},
+        "timeoutMs": {"type": "integer", "description": "Bounded deadline in ms, default 15000"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_act",
+    "description": "Perform one background UI action (press, select, fill, upload, click_at, key, scroll, menu) without moving the cursor or stealing window focus (zero extensions). Uses direct AXPress/AXSetValue/AXSelected/AXScrollToVisible, AXMenuBar dispatch (both explicit op=menu and automatic Cmd shortcut fallback on native AppKit apps), and SkyLight CGEventField 51 window-targeted events (works on occluded same-PID Chrome windows across all profiles), plus direct alternative-tab actions when tabId is provided.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["op"],
+      "properties": {
+        "op": {"type": "string", "enum": ["press", "select", "fill", "upload", "click_at", "key", "scroll", "menu"]},
+        "wid": {"type": "integer"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "browser": {"type": "string"},
+        "profile": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "tabId": {"type": "string", "description": "Optional tab ID to act on a non-active/alternative tab without switching active tab"},
+        "allowForeground": {"type": "boolean"},
+        "scope": {"type": "string", "enum": ["content", "window"]},
+        "snapshotId": {"type": "string"},
+        "id": {"type": "string", "description": "Element ID from bgcua_tree (e.g. e12)"},
+        "role": {"type": "string"},
+        "text": {"type": "string", "description": "Case-insensitive text match if id omitted (supports pipe-separated alternatives like 'Saved|Updated')"},
+        "exactText": {"type": "string"},
+        "nth": {"type": "integer"},
+        "value": {"type": "string"},
+        "selected": {"type": "boolean", "description": "Target state for op=select (default true)"},
+        "x": {"type": "number", "description": "Window-relative X for click_at/scroll"},
+        "y": {"type": "number", "description": "Window-relative Y for click_at/scroll"},
+        "right": {"type": "boolean"},
+        "doubleClick": {"type": "boolean"},
+        "deltaX": {"type": "integer"},
+        "deltaY": {"type": "integer"},
+        "key": {"type": "string"},
+        "modifiers": {"type": "array", "items": {"type": "string"}},
+        "files": {"type": "array", "items": {"type": "string"}, "description": "Local file paths to attach for op=upload"},
+        "path": {"description": "Menu path for op=menu as an array of titles (e.g. [\"Go\", \"Go to Folder...\"]) or a '>'-delimited string"},
+        "delivery": {"type": "string", "enum": ["auto", "ax", "event"]},
+        "timeoutMs": {"type": "integer", "description": "Bounded deadline in ms, default 15000"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_wait",
+    "description": "Poll a background window's live AX tree (or an alternative tab when tabId is given) every 100ms until an element appears (wait_for) or disappears (wait_gone).",
+    "inputSchema": {
+      "type": "object",
+      "required": ["op"],
+      "properties": {
+        "op": {"type": "string", "enum": ["wait_for", "wait_gone"]},
+        "wid": {"type": "integer"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "profile": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "tabId": {"type": "string"},
+        "scope": {"type": "string", "enum": ["content", "window"]},
+        "role": {"type": "string"},
+        "text": {"type": "string", "description": "Case-insensitive match (supports pipe-separated alternatives like 'Saved|Updated')"},
+        "exactText": {"type": "string"},
+        "timeoutMs": {"type": "integer", "description": "Default 6000"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_batch",
+    "description": "Execute a deterministic multi-step background UI sequence (open, navigate, text, close, press, select, fill, wait_for, wait_gone, assert, tree, capture, key, scroll, click_at, menu, sleep) in ONE tool call with zero LLM round trips and zero cursor/focus stealing. Steps after an open automatically target the window (and tabId in mode='tab') it created. assert supports kind in ['text_contains','url_contains','element_exists','element_gone'] with polling and timeoutMs.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["steps"],
+      "properties": {
+        "wid": {"type": "integer"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "profile": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "tabId": {"type": "string"},
+        "stopOnError": {"type": "boolean", "description": "Default true"},
+        "steps": {
+          "type": "array",
+          "items": {"type": "object"}
+        }
+      }
+    }
+  },
+  {
+    "name": "bgcua_fanout",
+    "description": "Open, extract (text, title, or none), and cleanly close multiple URLs in one call with per-URL bounded timeoutMs. Returns structured {ok, total, succeeded, failed, elapsedMs, results:[{url, ok, elapsedMs, text, truncated, error, message}]}.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["urls"],
+      "properties": {
+        "urls": {"type": "array", "items": {"type": "string"}},
+        "extract": {"type": "string", "enum": ["text", "title", "none"], "description": "Default 'text'"},
+        "maxChars": {"type": "integer", "description": "Default 4000"},
+        "timeoutMs": {"type": "integer", "description": "Per-URL bounded deadline in ms, default 15000"},
+        "browser": {"type": "string"},
+        "profile": {"type": "string"},
+        "mode": {"type": "string", "enum": ["window", "tab"]},
+        "wid": {"type": "integer", "description": "Target window ID when mode='tab'"},
+        "keepOpen": {"type": "boolean", "description": "Default false (closes every opened window/tab)"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_vcard_seal",
+    "description": "Seal a virtual payment card into the AES-256-GCM encrypted vault (32-byte master key in macOS Keychain, bound to card_id|merchant_lock AAD) after macOS Touch ID approval. Accepts either a target browser window selector (reads payment input fields directly in native memory without returning them to stdout) or structured card fields (pan, cvv, expMonth, expYear). Validates Luhn-10, stores ONLY sealed ciphertext on disk, and returns strictly redacted metadata (ZERO PAN/CVV).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "profile": {"type": "string", "description": "Vault profile name (default 'default'; Keychain account 'profile:<name>')"},
+        "vaultPath": {"type": "string", "description": "Optional custom encrypted vault file path"},
+        "wid": {"type": "integer", "description": "Optional browser window ID to read card inputs directly in native memory"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "browser": {"type": "string"},
+        "browserProfile": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "tabId": {"type": "string"},
+        "panSelector": {"type": "string", "description": "Optional CSS selector for PAN field in tab"},
+        "cvvSelector": {"type": "string", "description": "Optional CSS selector for CVV field in tab"},
+        "expSelector": {"type": "string", "description": "Optional CSS selector for expiry field in tab"},
+        "nameSelector": {"type": "string", "description": "Optional CSS selector for cardholder name field in tab"},
+        "pan": {"type": "string", "description": "Card PAN (validated with Luhn-10, encrypted immediately, never echoed)"},
+        "cvv": {"type": "string", "description": "3-4 digit security code (encrypted immediately, never echoed)"},
+        "expMonth": {"type": "integer", "description": "Expiration month (1-12)"},
+        "expYear": {"type": "integer", "description": "4-digit expiration year"},
+        "exp": {"type": "string", "description": "Optional MM/YY or MM/YYYY expiration string"},
+        "cardholderName": {"type": "string"},
+        "spendLimitCents": {"type": "integer", "description": "Maximum spend limit in cents (default 5000)"},
+        "ttlSeconds": {"type": "integer", "description": "Card TTL in seconds (default 86400 = 1 day)"},
+        "oneTime": {"type": "boolean", "description": "Auto-consume after first fill (default true)"},
+        "maxUses": {"type": "integer", "description": "Maximum allowed fills (default 1 when oneTime=true)"},
+        "merchantLock": {"type": "string", "description": "Allowed origin host (exact or *.domain.com)"},
+        "currency": {"type": "string", "description": "Default USD"},
+        "memo": {"type": "string", "description": "Optional redacted memo"}
+      }
+    }
+  },
+  {
+    "name": "bgcua_vcard_fill",
+    "description": "Decrypt a sealed virtual card strictly in native memory after macOS Touch ID approval, verify Active status, TTL, spend limit, and merchantLock against the target tab's live URL origin, fill checkout fields (cc-number, cc-exp, cc-csc, cc-name) via DOM/AX, immediately transition oneTime cards to Consumed, and return a strictly redacted receipt (last4 only, ZERO PAN/CVV).",
+    "inputSchema": {
+      "type": "object",
+      "required": ["cardId"],
+      "properties": {
+        "cardId": {"type": "string", "description": "Sealed virtual card ID returned by bgcua_vcard_seal"},
+        "profile": {"type": "string", "description": "Vault profile name (default 'default')"},
+        "vaultPath": {"type": "string", "description": "Optional custom encrypted vault file path"},
+        "amountCents": {"type": "integer", "description": "Checkout amount in cents checked against spendLimitCents"},
+        "wid": {"type": "integer"},
+        "pid": {"type": "integer"},
+        "app": {"type": "string"},
+        "browser": {"type": "string"},
+        "browserProfile": {"type": "string"},
+        "titleContains": {"type": "string"},
+        "tabId": {"type": "string"}
+      }
+    }
+  }
+]"#
+
+pub fn compact_tools_schema() -> str {
+    try {
+        let v = std.json.Value.parse(TOOLS_SCHEMA_JSON)?
+        v.encode()
+    } catch {
+        std.json.Bad { .. } => "[]"
+    }
+}
+
+pub fn dispatch_tool(
+    mut state: bgcua.types.BridgeState,
+    name: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bgcua.macos.MacSys } {
+    match name {
+        "bgcua_profiles" => {
+            let browser = bgcua.types.jstr(args, "browser")
+            bgcua.browser.list_profiles(browser)
+        }
+
+        "bgcua_tabs" => {
+            let browser = bgcua.types.jstr(args, "browser")
+            let profile = bgcua.types.jstr(args, "profile")
+            let wid = bgcua.types.ju32(args, "wid")
+            let title = bgcua.types.jstr(args, "titleContains")
+            let url = bgcua.types.jstr(args, "urlContains")
+            bgcua.browser.list_tabs(browser, profile, wid, title, url)
+        }
+
+        "bgcua_windows" => {
+            let timer = std.time.Timer.start()
+            let tmo = bgcua.ops.effective_timeout_ms(bgcua.types.ji64(args, "timeoutMs"), bgcua.ops.DEFAULT_OP_TIMEOUT_MS)
+            bgcua.macos.MacSys.set_deadline(tmo)
+            defer bgcua.macos.MacSys.set_deadline(0i64)
+            let app = bgcua.types.jstr(args, "app")
+            let profile = bgcua.types.jstr(args, "profile")
+            let title = bgcua.types.jstr(args, "titleContains")
+            let pid = bgcua.types.ji32(args, "pid")
+            let include_empty = bgcua.types.jbool(args, "includeEmptyTitles") ?? false
+            let wins = bgcua.windows.list_windows(app, profile, title, pid, include_empty)
+            if bgcua.macos.MacSys.deadline_expired() != 0i32 || timer.elapsed_ms().to_i64() >= tmo {
+                return bgcua.ops.timeout_json(timer.elapsed_ns().to_f64() / 1000000.0, "timeout after ${tmo}ms")
+            }
+            bgcua.types.encode_windows_json(wins)
+        }
+
+        "bgcua_tree" => {
+            let timer = std.time.Timer.start()
+            let tmo = bgcua.ops.effective_timeout_ms(bgcua.types.ji64(args, "timeoutMs"), bgcua.ops.DEFAULT_OP_TIMEOUT_MS)
+            bgcua.macos.MacSys.set_deadline(tmo)
+            defer bgcua.macos.MacSys.set_deadline(0i64)
+            let sel = bgcua.types.WindowSelector {
+                wid: bgcua.types.ju32(args, "wid"),
+                pid: bgcua.types.ji32(args, "pid"),
+                app: bgcua.types.jstr(args, "app"),
+                profile: bgcua.types.jstr(args, "profile"),
+                title_contains: bgcua.types.jstr(args, "titleContains"),
+            }
+            let .Some(win) = bgcua.windows.resolve(sel) else {
+                if bgcua.macos.MacSys.deadline_expired() != 0i32 || timer.elapsed_ms().to_i64() >= tmo {
+                    return bgcua.ops.timeout_json(timer.elapsed_ns().to_f64() / 1000000.0, "timeout after ${tmo}ms")
+                }
+                return "{\"ok\":false,\"error\":\"Window not found\"}"
+            }
+            let scope = bgcua.types.jstr(args, "scope") ?? "content"
+            let tab_id = bgcua.types.jstr(args, "tabId") ?? ""
+            let io_flag: i32 = if (bgcua.types.jbool(args, "interactiveOnly") ?? false) { 1i32 } else { 0i32 }
+            let filter = bgcua.types.jstr(args, "filter") ?? ""
+            let max_depth = bgcua.types.ji32(args, "maxDepth") ?? 28i32
+            let max_nodes = bgcua.types.ji32(args, "maxNodes") ?? 400i32
+            if !tab_id.is_empty() && bgcua.browser.is_browser(win) {
+                let as_win = bgcua.browser.as_window_id_for(win)
+                match bgcua.macos.take_buf(bgcua.macos.MacSys.tab_act(
+                    win.wid, win.pid, win.bundle_id, win.title, as_win, tab_id,
+                    "tree", "", filter, "", io_flag, "", 0.0, 0.0, max_nodes, 0i32, "", "",
+                )) {
+                    .Some(tab_tree_json) => {
+                        return bgcua.redact.redact_tree_json(tab_tree_json)
+                    }
+                    .None => {
+                        return "{\"ok\":false,\"error\":\"Tab tree failed for tab ${tab_id}\"}"
+                    }
+                }
+            }
+            match bgcua.macos.take_buf(bgcua.macos.MacSys.ax_tree(
+                win.wid, win.pid, win.title, scope, io_flag, filter, max_depth, max_nodes,
+            )) {
+                .Some(tree_json) => {
+                    if bgcua.ops.is_timeout_json_obj(tree_json) {
+                        bgcua.ops.timeout_json(timer.elapsed_ns().to_f64() / 1000000.0, "timeout after ${tmo}ms")
+                    } else {
+                        bgcua.redact.redact_tree_json(tree_json)
+                    }
+                }
+                .None => {
+                    if bgcua.macos.MacSys.deadline_expired() != 0i32 || timer.elapsed_ms().to_i64() >= tmo {
+                        bgcua.ops.timeout_json(timer.elapsed_ns().to_f64() / 1000000.0, "timeout after ${tmo}ms")
+                    } else {
+                        "{\"ok\":false,\"error\":\"AX tree failed for wid ${win.wid}\"}"
+                    }
+                }
+            }
+        }
+
+        "bgcua_capture" | "bgcua_open" | "bgcua_navigate" | "bgcua_text" | "bgcua_close" => {
+            let forced_op = match name {
+                "bgcua_capture" => "capture",
+                "bgcua_open" => "open",
+                "bgcua_navigate" => "navigate",
+                "bgcua_text" => "text",
+                _ => "close",
+            }
+            let .Some(req) = bgcua.types.parse_action_request(args, .Some(forced_op)) else {
+                return "{\"ok\":false,\"error\":\"Invalid arguments\"}"
+            }
+            bgcua.types.encode_outcome_json(bgcua.executor.run_single(mut state, req, .None, .None))
+        }
+
+        "bgcua_act" | "bgcua_wait" => {
+            let .Some(req) = bgcua.types.parse_action_request(args, .None) else {
+                return "{\"ok\":false,\"error\":\"Invalid arguments\"}"
+            }
+            bgcua.types.encode_outcome_json(bgcua.executor.run_single(mut state, req, .None, .None))
+        }
+
+        "bgcua_batch" => {
+            let default_target = bgcua.types.WindowSelector {
+                wid: bgcua.types.ju32(args, "wid"),
+                pid: bgcua.types.ji32(args, "pid"),
+                app: bgcua.types.jstr(args, "app"),
+                profile: bgcua.types.jstr(args, "profile"),
+                title_contains: bgcua.types.jstr(args, "titleContains"),
+            }
+            let default_tab_id = bgcua.types.jstr(args, "tabId")
+            let stop_on_error = bgcua.types.jbool(args, "stopOnError") ?? true
+            let steps: Vec<bgcua.types.ActionRequest> = []
+            match args.get_view("steps") {
+                .Some(sv) if sv.is_array() => {
+                    let n = sv.len()
+                    let i: u64 = 0u64
+                    while i < n {
+                        match sv.at_view(i) {
+                            .Some(item) => {
+                                match bgcua.types.parse_action_request(item, .None) {
+                                    .Some(req) => steps.push(move req),
+                                    .None => { return "{\"ok\":false,\"error\":\"Invalid steps array\"}" }
+                                }
+                            }
+                            .None => { return "{\"ok\":false,\"error\":\"Invalid steps array\"}" }
+                        }
+                        i = i + 1u64
+                    }
+                }
+                _ => { return "{\"ok\":false,\"error\":\"Invalid steps array\"}" }
+            }
+            let outcomes = bgcua.executor.run_batch(mut state, steps, .Some(default_target), default_tab_id, stop_on_error)
+            bgcua.types.encode_outcomes_json(outcomes)
+        }
+
+        "bgcua_fanout" => bgcua.ops.run_fanout(mut state, args),
+
+        "bgcua_vcard_seal" => bgcua.vcard_vault.mcp_vcard_seal(args),
+
+        "bgcua_vcard_fill" => bgcua.vcard_vault.mcp_vcard_fill(args),
+
+        _ => "{\"ok\":false,\"error\":\"Unknown tool $name\"}",
+    }
+}
+
+pub fn handle_rpc_line(
+    mut state: bgcua.types.BridgeState,
+    line: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bgcua.macos.MacSys } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || trimmed.starts_with("Content-Length:") {
+        return .None
+    }
+    let msg = try { std.json.Value.parse(trimmed)? } catch { std.json.Bad { .. } => { return .None } }
+    if !msg.is_object() { return .None }
+
+    let .Some(method) = bgcua.types.jstr(msg, "method") else { return .None }
+    let id_opt: Option<str> = match msg.get_view("id") {
+        .Some(iv) => .Some(iv.encode()),
+        .None => .None,
+    }
+    let id_json = id_opt ?? "null"
+
+    match method {
+        "initialize" => {
+            let proto = match msg.get_view("params") {
+                .Some(pv) => bgcua.types.jstr(pv, "protocolVersion") ?? "2024-11-05",
+                .None => "2024-11-05",
+            }
+            .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"protocolVersion\":${std.json.encode(proto)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"$SERVER_NAME\",\"version\":\"$SERVER_VERSION\"}}}")
+        }
+
+        "notifications/initialized" | "notifications/cancelled" => .None,
+
+        "ping" => {
+            if id_opt.is_some() {
+                .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{}}")
+            } else {
+                .None
+            }
+        }
+
+        "tools/list" => {
+            let schema = compact_tools_schema()
+            .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"tools\":$schema}}")
+        }
+
+        "tools/call" => {
+            let tool_name = match msg.get_view("params") {
+                .Some(pv) => bgcua.types.jstr(pv, "name") ?? "",
+                .None => "",
+            }
+            let tool_args: std.json.Value = match msg.get_view("params") {
+                .Some(pv) => match pv.get_view("arguments") {
+                    .Some(av) => try { std.json.Value.parse(av.encode())? } catch { std.json.Bad { .. } => std.json.Value.Null },
+                    .None => try { std.json.Value.parse("{}")? } catch { std.json.Bad { .. } => std.json.Value.Null },
+                },
+                .None => try { std.json.Value.parse("{}")? } catch { std.json.Bad { .. } => std.json.Value.Null },
+            }
+            let result_text = dispatch_tool(mut state, tool_name, tool_args)
+            .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(result_text)}}]}}")
+        }
+
+        _ => {
+            if id_opt.is_some() {
+                let err_msg = std.json.encode("Method not found: $method")
+                .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":$err_msg}}")
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn write_line_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    buf.push_str(s)
+    buf.push_byte(10u8)
+    try { std.sys.Stdio.write_out(buf.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn bytes_to_str_opt(b: std.bytes.Bytes) -> Option<str> {
+    try { Option.Some(b.to_str()?) } catch { std.Malformed { .. } => Option.None }
+}
+
+pub fn run_stdio_server(mut state: bgcua.types.BridgeState) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bgcua.macos.MacSys } {
+    let pending = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+
+    while true {
+        chunk.clear()
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 {
+            if !pending.is_empty() {
+                if bytes_to_str_opt(pending) is .Some(tail) {
+                    if handle_rpc_line(mut state, tail) is .Some(resp) {
+                        let _ = write_line_stdout(resp)
+                    }
+                }
+            }
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+
+        while true {
+            let nl_idx: Option<u64> = .None
+            let view = pending.view_of()
+            let i: u64 = 0u64
+            while i < view.len() {
+                if view[i] == 10u8 {
+                    nl_idx = .Some(i)
+                    break
+                }
+                i = i + 1u64
+            }
+            let .Some(pos) = nl_idx else { break }
+            let line_bytes = std.bytes.Bytes.with_capacity(pos)
+            if pos > 0u64 {
+                line_bytes.push_bytes(view[0u64..pos])
+            }
+            let rem_start = pos + 1u64
+            let next_pending = std.bytes.Bytes.with_capacity(view.len() - rem_start)
+            if rem_start < view.len() {
+                next_pending.push_bytes(view[rem_start..view.len()])
+            }
+            pending = next_pending
+
+            if bytes_to_str_opt(line_bytes) is .Some(line_str) {
+                if handle_rpc_line(mut state, line_str) is .Some(resp) {
+                    let _ = write_line_stdout(resp)
+                }
+            }
+        }
+    }
+}

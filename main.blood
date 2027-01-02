@@ -1,0 +1,67 @@
+namespace bgcua
+
+priv fn write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    out.push_str(s)
+    out.push_byte(10u8)
+    try { std.sys.Stdio.write_out(out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn cli_tool_name(cmd: str) -> Option<str> {
+    match cmd {
+        "profiles" => .Some("bgcua_profiles"),
+        "tabs" => .Some("bgcua_tabs"),
+        "open" => .Some("bgcua_open"),
+        "navigate" => .Some("bgcua_navigate"),
+        "text" => .Some("bgcua_text"),
+        "close" => .Some("bgcua_close"),
+        "windows" => .Some("bgcua_windows"),
+        "tree" => .Some("bgcua_tree"),
+        "capture" => .Some("bgcua_capture"),
+        "act" => .Some("bgcua_act"),
+        "wait" => .Some("bgcua_wait"),
+        "batch" => .Some("bgcua_batch"),
+        "fanout" => .Some("bgcua_fanout"),
+        "vcard_seal" => .Some("bgcua_vcard_seal"),
+        "vcard_fill" => .Some("bgcua_vcard_fill"),
+        _ => .None,
+    }
+}
+
+priv fn run_cli(args: Vec<str>, mut state: bgcua.types.BridgeState) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, bgcua.macos.MacSys }
+{
+    let cmd = args[0u64]
+    if cmd == "mcp" {
+        bgcua.mcp.run_stdio_server(mut state)
+        return 0u8
+    }
+
+    let .Some(tool_name) = cli_tool_name(cmd) else {
+        std.sys.Stdio.eprintln("Unknown command: $cmd")
+        return 1u8
+    }
+
+    let json_str = if args.len() > 1u64 { args[1u64] } else { "{}" }
+    let arg_val = try {
+        std.json.Value.parse(json_str)?
+    } catch {
+        std.json.Bad { .. } => try { std.json.Value.parse("{}")? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    }
+    let out = bgcua.mcp.dispatch_tool(mut state, tool_name, arg_val)
+    let _ = write_stdout_line(out)
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bgcua.macos.MacSys } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("bgcua: usage: bgcua <mcp | profiles | tabs | open | navigate | text | close | windows | tree | capture | act | wait | batch | fanout | vcard_seal | vcard_fill> [json]")
+            return 1u8
+        }
+
+        let state = bgcua.types.BridgeState.new()
+        run_cli(args, mut state)
+    }
+}

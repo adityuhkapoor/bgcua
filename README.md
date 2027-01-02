@@ -1,43 +1,45 @@
 # bgcua
 
-Zero-dependency pure Swift macOS CLI and MCP server for parallel background Computer Use.
+Zero-dependency, zero-extension macOS CLI and MCP server for parallel background Computer Use and multi-profile browser automation, written in [Blood](https://blood-lang.org/) with an Objective-C macOS framework bridge.
 
-`bgcua` inspects, captures, and automates macOS application and browser windows without moving the physical cursor, stealing window focus, or interrupting foreground work.
+`bgcua` hooks directly into **all and any** of your real, signed-in browser profiles (Google Chrome `Default` / `Profile 1..N`, Chrome Canary/Beta, Brave, Edge, Arc, Vivaldi, Chromium, Safari) and native macOS apps — with **zero Chrome extensions**, **zero BrowserMCP**, **zero separate debugging browsers**, and **zero disruption** to your foreground computer use or active browser tabs.
 
 ## Architecture
 
 | Module | Mechanism | Notes |
 | --- | --- | --- |
-| `Windows.swift` | `CGWindowListCopyWindowInfo` + `NSWorkspace` | Lists layer-0 windows (`>= 50x50`) with `wid`, `pid`, `app`, `bundleId`, `title`, and bounds (~3 ms, zero focus change). |
-| `AXEngine.swift` | Scoped, cached `AXUIElement` + `_AXUIElementGetWindow` | Enables `AXEnhancedUserInterface` and `AXManualAccessibility` per PID with a `1 s` IPC timeout, resolves exact windows by `CGWindowID`, batches attribute reads via `AXUIElementCopyMultipleAttributeValues`, scopes `content` snapshots via BFS to `AXSheet` / `AXWebArea`, and caches up to 12 live handle snapshots in RAM for `<2 ms` lookups. |
-| `BackgroundInput.swift` | Direct AX actions + SkyLight `SLEventPostToPid` | Prefers `AXPress`, `AXSelected` / `AXSelectedRows` (walking up to enclosing `AXRow` / `AXOutlineRow`), and `AXSetValue`. Falls back to PID- and `CGWindowID`-targeted `CGEvent`s (fields `41`, `91`, `92`) routed to the resolved element/XPC extension PID (`AXUIElementGetPid` / `AXUIElementCopyElementAtPosition`) via `SkyLight.framework`'s `SLEventPostToPid` (or `CGEvent.postToPid`), with an off-screen `(-1, -1)` primer click to satisfy Chromium/Electron user-activation checks without cursor warp. |
-| `Capture.swift` | `ScreenCaptureKit` (`SCScreenshotManager`) | Uses `SCContentFilter(desktopIndependentWindow:)` to capture occluded, background, or Incognito windows without raising them, scaled to `maxWidth` (default `1280`) as PNG or JPEG. |
-| `Browser.swift` | Browser windows bgcua owns | Opens a window behind everything, tucked behind the Dock, and loads pages in it. Refuses windows it did not open, and its own while the user is in them. |
-| `Bridge.swift` | BrowserMCP extension + CDP calls over stdio MCP | `chrome.windows.create({focused: false})`, `chrome.tabs.update`, and zoom-normalized CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent` / `Input.insertText` routed straight to the target tab (immune to occluded same-PID browser windows and React/MUI controlled inputs/menus). |
-| `Front.swift` | SkyLight `_SLPSGetFrontProcess` | Which app and window the user is in. Works for Electron apps and without a run loop. |
-| `BatchEngine.swift` | Deterministic `100 ms` AX polling + sequential `batch` | `wait_for` and `wait_gone` poll the live AX tree every `100 ms` instead of blind sleeps; `batch` executes multi-step UI sequences in a single call with `stopOnError`. |
-| `MCPServer.swift` | Stdio JSON-RPC 2.0 MCP server + CLI entrypoint | Exposes 10 MCP tools over newline-delimited JSON-RPC (`bgcua mcp`) and identical CLI subcommands. |
+| `src/windows.blood` | Window filtering, profile tagging, sorting & strict resolution | Filters layer-0 windows (`>= 50x50`) by `app`, `profile`, `titleContains`, `pid`, and `includeEmptyTitles`; tags Chromium windows with their profile name; prefers on-screen and larger windows; never falls through on missing `wid` or empty selectors. |
+| `src/front.blood` | Front app & window lookup | Queries SkyLight `_SLPSGetFrontProcess` via `MacSys` — works for Electron apps and without a run loop. |
+| `src/browser.blood` | Native multi-browser, multi-profile & tab lifecycle | Discovers all profiles via Chromium `Local State` + Safari; enumerates all active & alternative tabs via read-only Apple Events; opens background windows (or non-active tabs with `mode: "tab"`) in any real profile tucked behind the Dock with SkyLight focus-guard restoration; tracks owned windows/tabs in `~/Library/Caches/bgcua/`. |
+| `src/executor.blood` | Deterministic `100 ms` AX polling & `batch` engine | Routes `press` / `select` / `fill` / `click_at` / `scroll` / `key` through direct `AXUIElement` (`AXPress`, `AXSetValue`, `AXSelected`, `AXScrollToVisible`, AX hit-testing), SkyLight `CGEventField 51/58` window-targeted events (works on occluded same-PID Chrome windows without clicking the user's foreground window), and direct alternative-tab DOM execution when `tabId` is specified. |
+| `src/redact.blood` | Always-on secret & payment card redaction | Luhn-10 PAN scanner (`[REDACTED_PAN_••••<last4>]`), labeled CVV/CVC/security-code masking (`[REDACTED_CVV]`), SSN masking, `Bearer` / `api-key` redaction, and AX node value scrubbing — enforced on all `tree` and `text` outputs by default. |
+| `src/vcard_vault.blood` | Zero-leak AES-256-GCM virtual card vault bridge | Interoperable with `blood-browser-lab`'s AES-256-GCM vault (`BVSB`/`BCSP`, AAD `vcard:<card_id>\|<merchant_lock>`, 32-byte master key in macOS Keychain `blood-browser.vault`), enforcing Touch ID approval, 1-day default TTL (`86400s`), `oneTime`, `spendLimitCents`, `merchantLock`, multi-card support, and redacted audit ledger. |
+| `src/mcp.blood` & `main.blood` | Stdio JSON-RPC 2.0 MCP server + CLI entrypoint | Exposes 14 MCP tools over newline-delimited JSON-RPC (`bgcua mcp`) and identical CLI subcommands. |
+| `src/macos.blood` & `c/macos_bridge.m` | Typed `extern service MacSys` + ARC Objective-C bridge | Native macOS shim (`CoreGraphics`, `AppKit`, `ApplicationServices` batched `AXUIElement` + 12-snapshot handle cache, `SkyLight` `SLEventPostToPid` with `CGEventField 51/58`, `_SLPSGetFrontProcess` / `_SLPSSetFrontProcessWithOptions`, `ScreenCaptureKit` + `screencapture` fallback, `ImageIO`, `LocalAuthentication` Touch ID, `Security` Keychain, and in-process `NSAppleScript`). Zero `std.Unsafe` in Blood. |
 
 ## Requirements
 
-- macOS 14+ (required for `SCScreenshotManager`)
-- Xcode Command Line Tools (`swiftc`)
-- For `open`, `navigate` and `close` only: the BrowserMCP extension (`browsermcp setup`). Everything else has no dependency. Set `BGCUA_BROWSERMCP` if the `browsermcp` command is not on `PATH`.
+- macOS 14+
+- [Blood](https://blood-lang.org/) compiler (`blood` v0.0.24+ on `PATH` or `~/.blood/bin/blood`)
+- Xcode Command Line Tools (`clang`)
+- **No Chrome extensions, no BrowserMCP, no `--remote-debugging-port` flags, no separate Chrome profile required.**
 
 ## macOS Permissions
 
-Grant both permissions to the terminal app or MCP client host that spawns `bgcua` (or to the `bgcua` binary if invoked directly):
+Grant these permissions to the terminal app or MCP client host that spawns `bgcua` (or to the `bgcua` binary if invoked directly):
 
-1. **Accessibility** (`System Settings -> Privacy & Security -> Accessibility`) — required for AX tree reads, `AXPress` / `AXSetValue`, and `CGEvent` delivery.
-2. **Screen Recording** (`System Settings -> Privacy & Security -> Screen & System Audio Recording`) — required for `ScreenCaptureKit` window screenshots and reading window titles via `CGWindowListCopyWindowInfo`.
+1. **Accessibility** (`System Settings -> Privacy & Security -> Accessibility`) — required for AX tree reads, `AXPress` / `AXSetValue` / `AXScrollToVisible`, and `CGEvent` delivery.
+2. **Screen Recording** (`System Settings -> Privacy & Security -> Screen & System Audio Recording`) — required for window screenshots and reading window titles via `CGWindowListCopyWindowInfo`.
+3. **Automation** (`System Settings -> Privacy & Security -> Automation`) — allows read-only tab listing, background close, and optional non-active tab JS execution against browsers you automate.
 
-## Build & Install
+## Build, Test & Install
 
 ```sh
 ./build.sh
+blood test
 ```
 
-By default, `./build.sh` compiles an optimized single binary (`swiftc -O -parse-as-library`) to `~/.local/bin/bgcua`, creating the directory if needed. Override the install directory with `PREFIX`:
+By default, `./build.sh` compiles the Objective-C macOS framework bridge (`c/macos_bridge.m`) and builds an optimized Blood release binary (`blood build --release`) to `~/.local/bin/bgcua`, creating the directory if needed. Override the install directory with `PREFIX`:
 
 ```sh
 PREFIX=/usr/local/bin ./build.sh
@@ -67,124 +69,125 @@ If your MCP host does not inherit `~/.local/bin` in `PATH`, pass the absolute pa
 Every MCP tool maps 1:1 to a CLI subcommand accepting a single JSON argument:
 
 ```sh
-bgcua <mcp | open | navigate | text | close | windows | tree | capture | act | wait | batch> [json]
+bgcua <mcp | profiles | tabs | open | navigate | text | close | windows | tree | capture | act | wait | batch | vcard_seal | vcard_fill> [json]
 ```
 
-### Window Selector Parameters
+### Window & Tab Selector Parameters
 
-Shared by `tree`, `capture`, `act`, `wait`, and `batch` (as default target):
+Shared by `tree`, `capture`, `act`, `wait`, `text`, and `batch` (as default target):
 
 - `wid` (`integer`): Exact `CGWindowID` (highest priority).
 - `pid` (`integer`): Filter by process ID.
-- `app` (`string`): Case-insensitive substring match against app name or bundle ID.
+- `app` / `browser` (`string`): Case-insensitive substring match against app name or bundle ID.
+- `profile` (`string`): Case-insensitive match against browser profile name, directory (`Default`, `Profile 1`), or email.
 - `titleContains` (`string`): Case-insensitive substring match against window title.
+- `tabId` (`string`): Optional specific tab ID (from `bgcua_tabs` or `bgcua_open` with `mode: "tab"`) to read or act on an alternative (non-active) tab without switching the user's active tab.
 
-When multiple windows match without `wid`, on-screen windows and larger areas are preferred. A `wid` that no longer exists, or a call with no selector at all, is an error: bgcua never picks another window instead.
+When multiple windows match without `wid`, on-screen windows and larger areas are preferred. A `wid` that no longer exists, or a call with no selector at all, is an error: `bgcua` never picks another window instead.
 
-### Working in a browser without interrupting anyone
+### Multi-Profile & Alternative-Tab Workflows
 
 ```sh
-bgcua open '{"url":"https://example.com"}'                 # -> window.wid
-bgcua text '{"wid":1234}'                                  # read it
-bgcua navigate '{"wid":1234,"url":"https://example.org"}'  # same window, next page
+# 1. Discover all profiles across Chrome, Brave, Edge, Arc, Safari, etc.
+bgcua profiles '{}'
+
+# 2. Open a Dock-tucked background window in ANY real signed-in Chrome profile
+bgcua open '{"url":"https://example.com","profile":"Order"}'
+bgcua text '{"wid":1234}'
+bgcua navigate '{"wid":1234,"url":"https://example.org"}'
 bgcua close '{"wid":1234}'
+
+# 3. Inspect or drive an alternative (non-active) tab without touching the user's active tab
+bgcua tabs '{"browser":"Chrome"}'
+bgcua open '{"mode":"tab","wid":1234,"url":"https://example.com"}'   # -> tabId
+bgcua text '{"wid":1234,"tabId":"861960515"}'
+bgcua close '{"wid":1234,"tabId":"861960515"}'
 ```
 
-- The window opens behind every other window in the user's signed-in browser. The front app and the keyboard do not change.
-- Do not use `cmd+n`, the New Window menu item or AppleScript for this. Each makes the browser the front app and moves the keyboard to it. `key` refuses `cmd+n`.
-- The window's bottom edge sits behind the Dock. A window that is wholly covered is no longer drawn, so its screenshot is black and its tree has no page. With the Dock hidden or on a side there is no such strip, and a covered window may read empty.
-- `navigate` and `close` refuse windows bgcua did not open. While the user is in a window bgcua opened, only reading it is allowed.
+- Background windows are positioned with their bottom edge tucked behind the Dock and pushed to the back of the browser's window stack so macOS keeps rendering them without obstructing your foreground work.
+- `close` refuses windows/tabs `bgcua` did not open. While the user is focused in a window `bgcua` opened, mutating actions are blocked unless targeting an owned background tab or `allowForeground: true`.
+- Raw pointer/key events are guarded against same-PID occlusion so background browser automation never clicks or types into the user's active browser window.
 
-`tests/focus_probe.swift` prints every change of front app, keyboard window and window order while something runs.
+`tests/focus_probe.swift` prints every change of front app, keyboard window, and window z-order while something runs, and `tests/verify_cdp_occluded.sh` runs an end-to-end verification suite (override profile with `BGCUA_TEST_PROFILE="Order"`).
 
 ### Tools
 
-#### `bgcua_open` / `bgcua open`
-- Required: `url`. Optional: `width` (default `1200`), `height` (default `800`), `timeoutMs` (page load, default `15000`). In a `batch`, later steps use the new window.
+#### 1. `bgcua_profiles` / `bgcua profiles`
+List all browser profiles across installed/running Chromium browsers and Safari (`browser`, `bundleId`, `profileDir`, `name`, `gaiaName`, `email`, `running`, `pid`, `openWindows`, `jsAppleEvents`, `cdpAvailable`).
 
-#### `bgcua_navigate` / `bgcua navigate`
-- Required: `wid`, `url`. Optional: `timeoutMs` (default `15000`).
+- Parameters: optional `browser` filter.
 
-#### `bgcua_text` / `bgcua text`
-Window content as plain text, one line per block.
+#### 2. `bgcua_tabs` / `bgcua tabs`
+List all open tabs (both active and non-active/alternative tabs) across all running browser windows and profiles.
 
-- Parameters: window selector, `scope`, `maxChars` (default `20000`; `truncated` says when it was reached).
+- Parameters: optional `browser`, `profile`, `wid`, `titleContains`, `urlContains`.
 
-#### `bgcua_close` / `bgcua close`
-- Required: `wid`.
+#### 3. `bgcua_open` / `bgcua open`
+Open a background window (`mode: "window"`, default) or non-active background tab (`mode: "tab"`) in any signed-in browser profile.
 
-#### 1. `bgcua_windows` / `bgcua windows`
-List standard macOS windows.
+- Required: `url`. Optional: `browser`, `profile`, `mode` (`"window"` | `"tab"`), `wid` (for `mode: "tab"`), `width` (default `1200`), `height` (default `800`), `timeoutMs` (default `15000`). In a `batch`, later steps automatically inherit the created `wid` (and `tabId` in `mode: "tab"`).
 
-- Parameters: `app`, `titleContains`, `pid`, `includeEmptyTitles` (`boolean`, default `false`) — all optional.
+#### 4. `bgcua_navigate` / `bgcua navigate`
+- Required: `wid`, `url`. Optional: `tabId`, `timeoutMs` (default `15000`), `allowForeground`.
 
-```sh
-bgcua windows '{"app":"Chrome"}'
-```
+#### 5. `bgcua_text` / `bgcua text`
+Window or alternative-tab content as plain text, one line per block.
 
-#### 2. `bgcua_tree` / `bgcua tree`
+- Parameters: window selector, optional `tabId`, `scope`, `maxChars` (default `20000`; `truncated` says when it was reached).
+
+#### 6. `bgcua_close` / `bgcua close`
+- Required: `wid`. Optional: `tabId` (closes only that tab without closing the window).
+
+#### 7. `bgcua_windows` / `bgcua windows`
+List standard macOS windows (with `profile` tagged on Chromium windows).
+
+- Parameters: `app`, `profile`, `titleContains`, `pid`, `includeEmptyTitles` (`boolean`, default `false`) — all optional.
+
+#### 8. `bgcua_tree` / `bgcua tree`
 Snapshot a window's Accessibility tree and cache live element handles (`snapshotId`, node `id`s like `e1`, `e2`).
 
-- Parameters: window selector + `scope` (`"content"` default | `"window"`), `interactiveOnly` (`boolean`), `filter` (`string`, pipe-separated case-insensitive substrings, e.g. `"Sign|Enable|Close"`), `maxDepth` (`integer`, default `28`), `maxNodes` (`integer`, default `400`).
+- Parameters: window selector + `scope` (`"content"` default | `"window"`), `interactiveOnly` (`boolean`), `filter` (`string`, pipe-separated case-insensitive substrings), `maxDepth` (`integer`, default `28`), `maxNodes` (`integer`, default `400`).
 
-```sh
-bgcua tree '{"app":"Safari","interactiveOnly":true,"filter":"Search|Submit"}'
-```
-
-#### 3. `bgcua_capture` / `bgcua capture`
-Capture a background or occluded window screenshot via `ScreenCaptureKit`.
+#### 9. `bgcua_capture` / `bgcua capture`
+Capture a pixel-perfect screenshot of any background, occluded, or Incognito window via `ScreenCaptureKit` (with fast `screencapture` fallback).
 
 - Parameters: window selector + `outPath` (`string`, defaults to `/tmp/bgcua-<wid>-<ts>.png`; `.jpg`/`.jpeg` saves JPEG at 0.85 quality), `maxWidth` (`integer`, default `1280`).
 
-```sh
-bgcua capture '{"wid":1234,"outPath":"/tmp/window.png","maxWidth":1280}'
-```
+#### 10. `bgcua_act` / `bgcua act`
+Perform a single background UI action (`press`, `select`, `fill`, `click_at`, `key`, `scroll`) on any window or alternative tab (`tabId`) without moving the cursor or stealing focus.
 
-#### 4. `bgcua_act` / `bgcua act`
-Perform a single background UI action.
+- `press`: Direct `AXPress` (fires trusted clicks on buttons, links, checkboxes, `AXMenuItem`, etc. even on occluded same-PID Chrome windows), with occlusion-guarded fallback.
+- `select`: Direct `AXSelected` / `AXSelectedRows` (walking up to 6 hops to enclosing `AXRow` / `AXOutlineRow`).
+- `fill`: Direct `AXSetValue` (fires trusted `input` events with multiline/Unicode support) + in-window `AXWebArea` & input focus so a follow-up `key: "Return"` submits cleanly.
+- `click_at`: Hit-tests inside the target window's own AX tree first (`ax_click_at`) for occluded browser windows, with occlusion-guarded `CGEventField 51/58` fallback.
+- `scroll`: Exact JS scroll (when JS-AE enabled) -> Pure AX `AXScrollToVisible` (works on every Chrome profile even when deeply occluded) -> `CGEventField 51/58` scroll.
+- `key`: SkyLight `SLEventPostToPid` with `CGEventField 51` (saves/restores `AXMain` when the browser is backgrounded; refuses raw key injection while the user is actively typing in another window of the same browser; blocks `cmd+n`).
 
-- Required: `op` — `"press"` | `"select"` | `"fill"` | `"click_at"` | `"key"` | `"scroll"`.
-- Target resolution (`press`, `select`, `fill`): cached `id` (+ optional `snapshotId`) or live query (`scope`, `role`, `text`, `exactText`, `nth`).
-- `press` options: `delivery` (`"auto"` default | `"ax"` | `"event"`), `right` (`boolean`), `doubleClick` (`boolean`). For bridged Chromium windows, `delivery: "event"`, `AXPress` failures, and web roles where `AXPress` silently no-ops (`AXMenuItem`, `AXRow`, `AXOutlineRow`, `AXCell`) route through trusted CDP clicks normalized by page zoom.
-- `select` options: `selected` (`boolean`, default `true`), `delivery` (`"auto"` default | `"ax"` | `"event"`). Sets `AXSelected` (or parent `AXSelectedRows`), automatically walking up to 6 ancestor hops to find an enclosing `AXRow` / `AXOutlineRow` when targeting child text inside a native table or outline.
-- `fill` options: `value` (`string`), `delivery` (`"auto"` default | `"ax"` | `"event"`). For bridged browser windows (`delivery != "ax"`), focuses the target via CDP, clears existing text, and inserts `value` via `Input.insertText` so React/MUI controlled inputs always fire trusted `input` events; falls back to `AXSetValue` and `AXFocused` + `Cmd+A` + PID-targeted typing for native apps.
-- `click_at` options: window-relative `x`, `y` (`number`), `right` (`boolean`), `doubleClick` (`boolean`). Automatically resolves hosted XPC extension PIDs at `(x, y)` via `AXUIElementCopyElementAtPosition`.
-- `scroll` options: optional window-relative `x`, `y` (defaults to window center), `deltaY` (`integer`, default `-240`), `deltaX` (`integer`, default `0`).
-- `key` options: `key` (`"enter"`, `"return"`, `"tab"`, `"space"`, `"delete"`, `"backspace"`, `"escape"`, `"esc"`, `"left"`, `"right"`, `"up"`, `"down"`, `"home"`, `"end"`, `"pageup"`, `"pagedown"`, `"a"`–`"z"`), `modifiers` (`["cmd"|"command"|"meta", "shift", "alt"|"option", "ctrl"|"control"]`).
+#### 11. `bgcua_wait` / `bgcua wait`
+Poll the live AX tree (or alternative tab when `tabId` is given) every `100 ms` until an element appears (`wait_for`) or disappears (`wait_gone`).
 
-```sh
-bgcua act '{"wid":1234,"op":"select","text":"TIDAL"}'
-bgcua act '{"wid":1234,"op":"press","id":"e12","snapshotId":"s1"}'
-bgcua act '{"wid":1234,"op":"fill","role":"AXTextField","text":"Search","value":"hello"}'
-bgcua act '{"wid":1234,"op":"key","key":"enter"}'
-```
+#### 12. `bgcua_batch` / `bgcua batch`
+Execute an ordered array of steps (`open`, `navigate`, `text`, `close`, `press`, `select`, `fill`, `click_at`, `key`, `scroll`, `wait_for`, `wait_gone`, `tree`, `capture`, `sleep`) in a single call.
 
-#### 5. `bgcua_wait` / `bgcua wait`
-Poll the live AX tree every `100 ms` until a matching element appears or disappears.
+#### 13. `bgcua_vcard_seal` / `bgcua vcard_seal`
+Seal a virtual payment card into the AES-256-GCM encrypted vault (`blood-browser.vault` 32-byte master key in macOS Keychain) after macOS Touch ID approval. Validates Luhn-10, encrypts PAN/CVV bound to `vcard:<card_id>|<merchant_lock>` AAD, persists only sealed ciphertext on disk, and returns strictly redacted metadata (`cardId`, `last4`, `expMonth`, `expYear`, `expiresUnix`, `oneTime`, `spendLimitCents`, `merchantLock`) with zero PAN/CVV in output.
 
-- Required: `op` — `"wait_for"` | `"wait_gone"`.
-- Parameters: window selector, `scope`, `role`, `text` (supports pipe-separated alternatives like `"Saved|Updated"`), `exactText`, `nth`, `timeoutMs` (`integer`, default `6000`).
+- Supports reading payment input fields directly in native memory from a user-owned browser tab (`wid`/`app`/`titleContains` + optional `panSelector`/`cvvSelector`/`expSelector`/`nameSelector`) OR sealing structured test inputs (`pan`, `cvv`, `expMonth`, `expYear`, `cardholderName`).
+- Policy defaults: `ttlSeconds: 86400` (1 day), `oneTime: true`, `spendLimitCents: 5000`, optional `merchantLock` (exact host or `*.domain.com`).
 
-```sh
-bgcua wait '{"wid":1234,"op":"wait_for","role":"AXButton","text":"Continue","timeoutMs":5000}'
-```
+#### 14. `bgcua_vcard_fill` / `bgcua vcard_fill`
+Fill checkout fields (`cc-number`, `cc-exp`, `cc-csc`, `cc-name`) on a target browser tab strictly in native memory after macOS Touch ID approval. Verifies `status == active`, `now < expiresUnix`, `spentCents + amountCents <= spendLimitCents`, and `merchantLock` against the target tab's live URL origin, immediately transitions `oneTime` cards to `consumed`, wipes decrypted memory, and returns a strictly redacted receipt (`last4` only, zero PAN/CVV).
 
-#### 6. `bgcua_batch` / `bgcua batch`
-Execute an ordered array of steps in a single call.
+- Required: `cardId` + target browser window selector (`wid`/`app`/`titleContains`, optional `tabId`). Optional: `profile`, `amountCents`.
 
-- Required: `steps` (`array` of action objects supporting `open`, `navigate`, `text`, `close`, `press`, `select`, `fill`, `click_at`, `key`, `scroll`, `wait_for`, `wait_gone`, `tree`, `capture`, and `sleep` with `ms` clamped to `0..30000`).
-- Optional: default window selector (`wid`, `pid`, `app`, `titleContains` inherited by steps that omit them), `stopOnError` (`boolean`, default `true`).
+### Automatic Secret & Payment Redaction
 
-```sh
-bgcua batch '{
-  "wid": 1234,
-  "steps": [
-    {"op": "fill", "role": "AXTextField", "text": "Email", "value": "user@example.com"},
-    {"op": "press", "role": "AXButton", "text": "Continue"},
-    {"op": "wait_for", "text": "Done", "timeoutMs": 5000}
-  ]
-}'
-```
+All `bgcua_tree` and `bgcua_text` outputs pass through `src/redact.blood` unconditionally (always ON, no opt-out):
+
+- 13–19 digit Luhn-10 payment card sequences (contiguous, space-separated, or hyphen-separated) -> `[REDACTED_PAN_••••<last4>]`
+- Labeled CVV / CVC / CSC / security-code values and AX CVV/`AXSecureTextField` node values -> `[REDACTED_CVV]` / `[REDACTED_SECRET]`
+- Valid US SSN patterns -> `[REDACTED_SSN]`
+- `Bearer <token>` and `api-key` / `x-api-key` / `api_key` values -> `[REDACTED_TOKEN]` / `[REDACTED_API_KEY]`
 
 ## License
 

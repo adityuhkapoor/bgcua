@@ -1,0 +1,1075 @@
+namespace bgcua.tests
+
+priv fn sample_windows() -> Vec<bgcua.types.WindowInfo> {
+    [
+        bgcua.types.WindowInfo {
+            wid: 101u32, pid: 10i32, app: "Google Chrome", bundle_id: "com.google.Chrome",
+            profile: "Aditya",
+            title: "Docs - Google Chrome", x: 0.0, y: 33.0, w: 1200.0, h: 800.0, on_screen: true, layer: 0i64,
+        },
+        bgcua.types.WindowInfo {
+            wid: 102u32, pid: 10i32, app: "Google Chrome", bundle_id: "com.google.Chrome",
+            profile: "Order",
+            title: "Background Tab", x: 10.0, y: 40.0, w: 1400.0, h: 900.0, on_screen: false, layer: 0i64,
+        },
+        bgcua.types.WindowInfo {
+            wid: 201u32, pid: 20i32, app: "System Settings", bundle_id: "com.apple.systempreferences",
+            profile: "",
+            title: "", x: 0.0, y: 33.0, w: 723.0, h: 888.0, on_screen: true, layer: 0i64,
+        },
+        bgcua.types.WindowInfo {
+            wid: 301u32, pid: 30i32, app: "Terminal", bundle_id: "com.apple.Terminal",
+            profile: "",
+            title: "zsh", x: 100.0, y: 100.0, w: 800.0, h: 500.0, on_screen: true, layer: 0i64,
+        },
+    ]
+}
+
+test "window resolution prefers exact wid, filters by profile, and refuses missing wid or empty selector" {
+    let wins = sample_windows()
+    // Empty selector is refused
+    let none_empty = bgcua.windows.resolve_from_list(wins, bgcua.types.WindowSelector.empty())
+    assert none_empty.is_none()
+
+    // Exact wid resolves even if title is empty
+    let sel_wid = bgcua.types.WindowSelector { wid: .Some(201u32), ..bgcua.types.WindowSelector.empty() }
+    let hit_wid = bgcua.windows.resolve_from_list(wins, sel_wid)
+    assert hit_wid is .Some(w) && w.wid == 201u32
+
+    // Missing wid never falls through
+    let sel_missing = bgcua.types.WindowSelector { wid: .Some(9999u32), app: .Some("Chrome"), ..bgcua.types.WindowSelector.empty() }
+    assert bgcua.windows.resolve_from_list(wins, sel_missing).is_none()
+
+    // On-screen window wins over larger off-screen window
+    let sel_chrome = bgcua.types.WindowSelector { app: .Some("chrome"), ..bgcua.types.WindowSelector.empty() }
+    let hit_chrome = bgcua.windows.resolve_from_list(wins, sel_chrome)
+    assert hit_chrome is .Some(w) && w.wid == 101u32
+
+    // Profile filter selects exact profile window
+    let sel_prof = bgcua.types.WindowSelector { profile: .Some("order"), ..bgcua.types.WindowSelector.empty() }
+    let hit_prof = bgcua.windows.resolve_from_list(wins, sel_prof)
+    assert hit_prof is .Some(w) && w.wid == 102u32
+
+    // Untitled fallback works when matching by app without titleContains
+    let sel_settings = bgcua.types.WindowSelector { app: .Some("System Settings"), ..bgcua.types.WindowSelector.empty() }
+    let hit_settings = bgcua.windows.resolve_from_list(wins, sel_settings)
+    assert hit_settings is .Some(w) && w.wid == 201u32
+}
+
+test "macos keycodes and modifiers" {
+    assert bgcua.macos.key_code_for("Return") is .Some(c) && c == 36u16
+    assert bgcua.macos.key_code_for("escape") is .Some(c) && c == 53u16
+    assert bgcua.macos.key_code_for("a") is .Some(c) && c == 0u16
+    assert bgcua.macos.modifier_mask_for(["cmd", "shift"]) == (0x100000u64 | 0x20000u64)
+}
+
+test "ax menu bar modifiers, path parsing, shortcut routing, and result decoding" {
+    assert bgcua.macos.has_command_modifier(["cmd"])
+    assert bgcua.macos.has_command_modifier(["Command", "shift"])
+    assert !bgcua.macos.has_command_modifier(["ctrl", "shift"])
+    assert !bgcua.macos.has_command_modifier([])
+
+    // AXMenuItemCmdModifiers bitmask: 1=Shift, 2=Option, 4=Control, 8=NoCommand
+    assert bgcua.macos.ax_menu_mods_for(["cmd"]) == 0i32
+    assert bgcua.macos.ax_menu_mods_for(["cmd", "shift"]) == 1i32
+    assert bgcua.macos.ax_menu_mods_for(["cmd", "option"]) == 2i32
+    assert bgcua.macos.ax_menu_mods_for(["cmd", "shift", "alt"]) == 3i32
+    assert bgcua.macos.ax_menu_mods_for(["cmd", "ctrl"]) == 4i32
+    assert bgcua.macos.ax_menu_mods_for(["ctrl"]) == 12i32
+    assert bgcua.macos.ax_menu_mods_for([]) == 8i32
+
+    let parts = bgcua.macos.normalize_menu_path(" Go >  Go to Folder... > ")
+    assert parts.len() == 2u64
+    assert parts[0u64] == "Go"
+    assert parts[1u64] == "Go to Folder..."
+    assert bgcua.macos.encode_menu_path_json(parts) == "[\"Go\",\"Go to Folder...\"]"
+
+    // Request parsing accepts path as array or '>'-delimited string
+    let arr_v = std.json.Value.parse("{\"op\":\"menu\",\"path\":[\"Edit\",\"Copy\"]}")?
+    let arr_req = bgcua.types.parse_action_request(arr_v, .None)
+    assert arr_req is .Some(r) && r.op == "menu" && r.path.len() == 2u64 && r.path[0u64] == "Edit" && r.path[1u64] == "Copy"
+
+    let str_v = std.json.Value.parse("{\"op\":\"menu\",\"path\":\"Go > Go to Folder...\"}")?
+    let str_req = bgcua.types.parse_action_request(str_v, .None)
+    assert str_req is .Some(r) && r.op == "menu" && r.path.len() == 2u64 && r.path[0u64] == "Go" && r.path[1u64] == "Go to Folder..."
+
+    // Key -> AXMenuBar routing rules: native AppKit + command chord only (unless delivery="event")
+    assert bgcua.executor.should_try_ax_menu_for_key(false, .None, "c", ["cmd"])
+    assert bgcua.executor.should_try_ax_menu_for_key(false, .Some("auto"), "g", ["cmd", "shift"])
+    assert bgcua.executor.should_try_ax_menu_for_key(false, .Some("ax"), "v", ["command"])
+    assert !bgcua.executor.should_try_ax_menu_for_key(true, .None, "c", ["cmd"])
+    assert !bgcua.executor.should_try_ax_menu_for_key(false, .Some("event"), "c", ["cmd"])
+    assert !bgcua.executor.should_try_ax_menu_for_key(false, .None, "n", ["cmd"])
+    assert !bgcua.executor.should_try_ax_menu_for_key(false, .None, "c", ["ctrl"])
+    assert !bgcua.executor.should_try_ax_menu_for_key(false, .None, "return", [])
+
+    // Result decoding
+    let (ok1, found1, ref1, path1, _err1) = bgcua.executor.parse_ax_menu_result(.Some("{\"ok\":true,\"found\":true,\"path\":\"Edit > Copy\"}"))
+    assert ok1 && found1 && !ref1 && path1 == "Edit > Copy"
+
+    let (ok2, found2, ref2, path2, err2) = bgcua.executor.parse_ax_menu_result(.Some("{\"ok\":false,\"found\":true,\"enabled\":false,\"path\":\"Edit > Paste\",\"error\":\"Menu item 'Edit > Paste' is disabled\"}"))
+    assert !ok2 && found2 && !ref2 && path2 == "Edit > Paste" && err2.contains("disabled")
+
+    let (ok3, _found3, ref3, _path3, _err3) = bgcua.executor.parse_ax_menu_result(.Some("{\"ok\":false,\"found\":false,\"refused\":true,\"error\":\"refused\"}"))
+    assert !ok3 && ref3
+
+    let (ok4, found4, ref4, _path4, err4) = bgcua.executor.parse_ax_menu_result(.None)
+    assert !ok4 && !found4 && !ref4 && !err4.is_empty()
+}
+
+test "browser url check, browser detection, and dock placement" {
+    let ok_https = try { bgcua.browser.check_url("https://example.com")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
+    let ok_http = try { bgcua.browser.check_url("http://127.0.0.1:8080/")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
+    let ok_chrome = try { bgcua.browser.check_url("chrome://extensions")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
+    let ok_brave = try { bgcua.browser.check_url("brave://settings")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
+    let ok_about = try { bgcua.browser.check_url("about:blank")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
+    let bad_file = try { bgcua.browser.check_url("file:///etc/passwd")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
+    let bad_js = try { bgcua.browser.check_url("javascript:alert(1)")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
+    let bad_data = try { bgcua.browser.check_url("data:text/html,hi")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
+    let bad_empty = try { bgcua.browser.check_url("")?; true } catch { bgcua.browser.BrowserFailure { .. } => false }
+    assert ok_https
+    assert ok_http
+    assert ok_chrome
+    assert ok_brave
+    assert ok_about
+    assert !bad_file
+    assert !bad_js
+    assert !bad_data
+    assert !bad_empty
+
+    let wins = sample_windows()
+    assert bgcua.browser.is_chromium(wins[0u64])
+    assert bgcua.browser.is_browser(wins[0u64])
+    assert !bgcua.browser.is_browser(wins[3u64])
+
+    let dock = bgcua.types.RectInfo { x: 100.0, y: 900.0, w: 1300.0, h: 60.0 }
+    let placed = bgcua.browser.compute_placement(900.0, 700.0, .Some(dock))
+    assert placed.x == 300.0
+    assert placed.y == 236.0
+    assert placed.w == 900.0
+    assert placed.h == 700.0
+
+    let fallback = bgcua.browser.compute_placement(1200.0, 800.0, .None)
+    assert fallback.x == 40.0
+    assert fallback.y == 60.0
+}
+
+test "executor safety guards and read-only ops" {
+    assert bgcua.executor.is_blocked_cmd_n("n", ["cmd"])
+    assert bgcua.executor.is_blocked_cmd_n("N", ["Command", "shift"])
+    assert !bgcua.executor.is_blocked_cmd_n("n", ["ctrl"])
+    assert !bgcua.executor.is_blocked_cmd_n("t", ["cmd"])
+
+    assert bgcua.executor.is_read_only_op("tree")
+    assert bgcua.executor.is_read_only_op("text")
+    assert bgcua.executor.is_read_only_op("wait_for")
+    assert !bgcua.executor.is_read_only_op("press")
+    assert !bgcua.executor.is_read_only_op("close")
+
+    // Batch delayed-leak checks run on sleep and read-only ops only when a prior mutating step armed tracking.
+    assert bgcua.executor.should_check_pending_leak("sleep", true)
+    assert bgcua.executor.should_check_pending_leak("text", true)
+    assert bgcua.executor.should_check_pending_leak("wait_for", true)
+    assert bgcua.executor.should_check_pending_leak("capture", true)
+    assert !bgcua.executor.should_check_pending_leak("sleep", false)
+    assert !bgcua.executor.should_check_pending_leak("text", false)
+    assert !bgcua.executor.should_check_pending_leak("press", true)
+    assert !bgcua.executor.should_check_pending_leak("open", true)
+}
+
+test "deterministic foreground leak classifier and loud outcome encoding" {
+    // 1. Cross-app focus steal: user in PID 100 (wid 10), background op targets PID 200 (wid 20) -> PID 200 takes front
+    let cross = bgcua.executor.classify_foreground_leak(100i32, 10u32, 200i32, 20u32, 200i32, 20u32, true)
+    assert cross is .Some(k) && k == "app_foregrounded"
+
+    // 2. Same-PID browser window jump: user in Chrome wid 10, bg op targets Chrome wid 20 -> wid 20 raised
+    let same_pid_front = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 20u32, 100i32, 20u32, false)
+    assert same_pid_front is .Some(k) && k == "same_pid_window_raised"
+
+    let same_pid_z = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 20u32, true)
+    assert same_pid_z is .Some(k) && k == "same_pid_window_raised"
+
+    // 3. Cross-PID window raised above user's front window even if app didn't become frontmost
+    let raised = bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, true)
+    assert raised is .Some(k) && k == "window_raised_above_front"
+
+    // 4. Clean background op: user stayed in PID 100 wid 10 and target wid 20 stayed behind
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, false).is_none()
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 20u32, false).is_none()
+
+    // 5. Deliberate user switch to a third app (PID 300) without target rising: zero false positive
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 300i32, 30u32, 200i32, 20u32, false).is_none()
+
+    // 6. Targeting the window the user is already in: not a leak
+    assert bgcua.executor.classify_foreground_leak(100i32, 10u32, 100i32, 10u32, 100i32, 10u32, false).is_none()
+
+    // 6b. User-initiated switch into Chrome (or target window) yields cleanly instead of yanking focus back
+    assert bgcua.executor.classify_foreground_leak_guarded(100i32, 10u32, 200i32, 20u32, 200i32, 20u32, true, true).is_none()
+    assert bgcua.executor.classify_foreground_leak_guarded(100i32, 10u32, 100i32, 20u32, 100i32, 20u32, true, true).is_none()
+    let real_leak = bgcua.executor.classify_foreground_leak_guarded(100i32, 10u32, 200i32, 20u32, 200i32, 20u32, true, false)
+    assert real_leak is .Some(k) && k == "app_foregrounded"
+
+    // 6b2. Silent key-window deactivation: nothing visibly foregrounded (after_pid == before_pid, target_above == false),
+    // yet the user's main window resigned key focus (key_window_lost == true).
+    let key_lost = bgcua.executor.classify_foreground_leak_full(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, false, true, false)
+    assert key_lost is .Some(k) && k == "key_window_lost"
+    // User-yielded or switched to a third app or had no focused window (before_wid == 0): never false-positives.
+    assert bgcua.executor.classify_foreground_leak_full(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, false, true, true).is_none()
+    assert bgcua.executor.classify_foreground_leak_full(100i32, 10u32, 300i32, 30u32, 200i32, 20u32, false, true, false).is_none()
+    assert bgcua.executor.classify_foreground_leak_full(100i32, 0u32, 100i32, 0u32, 200i32, 20u32, false, true, false).is_none()
+    assert bgcua.executor.classify_foreground_leak_full(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, false, false, false).is_none()
+    // Explicit app foregrounding still reports app_foregrounded even if key_window_lost is also set.
+    let fg_over_key = bgcua.executor.classify_foreground_leak_full(100i32, 10u32, 200i32, 20u32, 200i32, 20u32, true, true, false)
+    assert fg_over_key is .Some(k) && k == "app_foregrounded"
+
+    // 6c. Owned tab matching allows bgcua tabId coexistence when user hops onto another tab in the same window
+    assert bgcua.browser.is_owned_tab_match(.Some("tab-123"), "tab-123", false)
+    assert bgcua.browser.is_owned_tab_match(.Some("tab-456"), "", true)
+    assert !bgcua.browser.is_owned_tab_match(.Some("tab-999"), "tab-123", false)
+    assert !bgcua.browser.is_owned_tab_match(.None, "tab-123", false)
+    assert !bgcua.browser.is_owned_tab_match(.Some(""), "tab-123", true)
+
+    // 7. Loud outcome JSON serialization carries foregroundLeak, errorCode, and leak object
+    let o = bgcua.types.ActionOutcome {
+        op: "press",
+        ok: false,
+        elapsed_ms: 12.5,
+        method: .Some("ax:AXPress"),
+        message: .Some("FOREGROUND_LEAK_DETECTED (same_pid_window_raised)"),
+        node_json: .None,
+        tree_json: .None,
+        capture_json: .None,
+        window: .None,
+        tab_id: .None,
+        text: .None,
+        truncated: .None,
+        foreground_leak: .Some(true),
+        error_code: .Some("FOREGROUND_LEAK_DETECTED"),
+        leak_json: .Some("{\"kind\":\"same_pid_window_raised\",\"action\":\"FILE_BGCUA_PR\"}"),
+    }
+    let encoded = bgcua.types.encode_outcome_json(o)
+    let parsed = std.json.Value.parse(encoded)?
+    assert (bgcua.types.jbool(parsed, "ok") ?? true) == false
+    assert (bgcua.types.jbool(parsed, "foregroundLeak") ?? false) == true
+    assert (bgcua.types.jstr(parsed, "errorCode") ?? "") == "FOREGROUND_LEAK_DETECTED"
+    assert encoded.contains("\"action\":\"FILE_BGCUA_PR\"")
+}
+
+test "mcp json-rpc initialize, ping, tools/list (15 tools), and unknown method" {
+    provide { std.sys.Host, bgcua.macos.MacSys } {
+        let state = bgcua.types.BridgeState.new()
+        let init_resp = bgcua.mcp.handle_rpc_line(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
+        )
+        assert init_resp is .Some(s) && s.contains("\"name\":\"bgcua\"") && s.contains("\"version\":\"2.0.0\"")
+
+        let notif = bgcua.mcp.handle_rpc_line(mut state, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        assert notif.is_none()
+
+        let ping = bgcua.mcp.handle_rpc_line(mut state, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")
+        assert ping is .Some(s) && s.contains("\"id\":2") && s.contains("\"result\":{}")
+
+        let list = bgcua.mcp.handle_rpc_line(mut state, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}")
+        assert list.is_some()
+        let unknown = bgcua.mcp.handle_rpc_line(mut state, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nope/method\"}")
+
+        assert unknown is .Some(s) && s.contains("-32601")
+        let list_str = list ?? ""
+        assert list_str.contains("bgcua_profiles")
+        assert list_str.contains("bgcua_tabs")
+        assert list_str.contains("bgcua_vcard_seal")
+        assert list_str.contains("bgcua_vcard_fill")
+        assert list_str.contains("\"menu\"")
+        assert list_str.contains("\"path\"")
+        assert !list_str.contains("BrowserMCP")
+        let parsed = std.json.Value.parse(list_str)?
+        let tools_len = match parsed.get_view("result") {
+            .Some(rv) => match rv.get_view("tools") {
+                .Some(tv) => tv.len(),
+                .None => 0u64,
+            },
+            .None => 0u64,
+        }
+        assert tools_len == 15u64
+        assert list_str.contains("bgcua_fanout")
+        assert bgcua.cli_tool_name("vcard_seal") is .Some(n1) && n1 == "bgcua_vcard_seal"
+        assert bgcua.cli_tool_name("vcard_fill") is .Some(n2) && n2 == "bgcua_vcard_fill"
+    }
+}
+
+test "sleep batch and json roundtrip" {
+    provide { std.sys.Host, bgcua.macos.MacSys } {
+        let state = bgcua.types.BridgeState.new()
+        let req = bgcua.types.ActionRequest.new("sleep")
+        req.ms = .Some(10i64)
+        let out = bgcua.executor.run_batch(mut state, [move req], .None, .None, true)
+        assert out.len() == 1u64
+        assert out[0u64].ok
+        let json = bgcua.types.encode_outcomes_json(out)
+        let parsed = std.json.Value.parse(json)?
+        assert parsed.is_array() && parsed.len() == 1u64
+    }
+}
+
+test "redact luhn-10 pan, cvv, ssn, bearer, api-key in text and ax tree json" {
+    // Luhn-10 validator checks
+    assert bgcua.redact.luhn_check("4242424242424242")
+    assert bgcua.redact.luhn_check("4111 1111 1111 1111")
+    assert bgcua.redact.luhn_check("4111-1111-1111-1111")
+    assert bgcua.redact.luhn_check("378282246310005")
+    assert !bgcua.redact.luhn_check("4242424242424243")
+    assert !bgcua.redact.luhn_check("1234567890123456")
+    assert bgcua.redact.is_valid_pan("4242-4242-4242-4242")
+    assert !bgcua.redact.is_valid_pan("79927398713") // only 11 digits (< 13)
+
+    // Plain text redaction (bgcua_text path)
+    let raw_text = "Card 4111 1111 1111 1111 / 4242-4242-4242-4242 ref=1234567890123456 cvv: 123 Security Code: 8429 ssn=123-45-6789 badssn=000-12-3456 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig X-API-Key: sk_live_secret_9876543210 api-key token_abcdefgh1234"
+    let red = bgcua.redact.redact_sensitive_text(raw_text)
+    assert red.contains("[REDACTED_PAN_••••1111]")
+    assert red.contains("[REDACTED_PAN_••••4242]")
+    assert !red.contains("4111 1111")
+    assert !red.contains("4242-4242")
+    assert red.contains("ref=1234567890123456") // non-Luhn preserved
+    assert red.contains("cvv: [REDACTED_CVV]")
+    assert red.contains("Security Code: [REDACTED_CVV]")
+    assert !red.contains("123 ")
+    assert !red.contains("8429")
+    assert red.contains("ssn=[REDACTED_SSN]")
+    assert !red.contains("123-45-6789")
+    assert red.contains("badssn=000-12-3456")
+    assert red.contains("Authorization: Bearer [REDACTED_TOKEN]")
+    assert !red.contains("eyJhbGciOiJIUzI1NiJ9")
+    assert red.contains("X-API-Key: [REDACTED_API_KEY]")
+    assert red.contains("api-key [REDACTED_API_KEY]")
+    assert !red.contains("sk_live_secret_9876543210")
+    assert !red.contains("token_abcdefgh1234")
+    // Idempotence
+    assert bgcua.redact.redact_sensitive_text(red) == red
+
+    // AX tree JSON redaction (bgcua_tree path) preserves valid JSON and scrubs PAN/CVV/Bearer/SecureField
+    let raw_tree = "{\"snapshotId\":\"s1\",\"nodes\":[{\"id\":\"e1\",\"role\":\"AXTextField\",\"title\":\"Card Number\",\"value\":\"4111 1111 1111 1111\"},{\"id\":\"e2\",\"role\":\"AXTextField\",\"title\":\"CVV\",\"value\":\"842\"},{\"id\":\"e3\",\"role\":\"AXSecureTextField\",\"title\":\"Password\",\"value\":\"hunter2\"},{\"id\":\"e4\",\"role\":\"AXStaticText\",\"value\":\"Authorization: Bearer super_secret_jwt_12345\"},{\"id\":\"e5\",\"role\":\"AXButton\",\"title\":\"Pay $49.99\"}]}"
+    let red_tree = bgcua.redact.redact_tree_json(raw_tree)
+    assert !red_tree.contains("4111 1111")
+    assert !red_tree.contains("\"842\"")
+    assert !red_tree.contains("hunter2")
+    assert !red_tree.contains("super_secret_jwt_12345")
+    assert red_tree.contains("[REDACTED_PAN_••••1111]")
+    assert red_tree.contains("[REDACTED_CVV]")
+    assert red_tree.contains("[REDACTED_SECRET]")
+    assert red_tree.contains("Bearer [REDACTED_TOKEN]")
+    assert red_tree.contains("Pay $49.99")
+    // Must remain valid JSON!
+    let parsed_tree = std.json.Value.parse(red_tree)?
+    assert (bgcua.types.jstr(parsed_tree, "snapshotId") ?? "") == "s1"
+}
+
+test "vcard vault aes-256-gcm seal open wrong-aad wrong-key tamper and wipe" {
+    provide { std.sys.Random.Live } {
+        let vk = try { bgcua.vcard_vault.VaultKey.generate()? } catch { _ => { assert false; return } }
+        let vk_other = try { bgcua.vcard_vault.VaultKey.generate()? } catch { _ => { assert false; return } }
+
+        let secret = bgcua.vcard_vault.CardSecretPayload {
+            pan: "4242424242424242",
+            cvv: "937",
+            exp_month: 8u8,
+            exp_year: 2029u16,
+            cardholder_name: "Ada Lovelace",
+        }
+        let b1 = try { bgcua.vcard_vault.seal_card_secret(vk, "vc_1", "shop.example.com", secret)? } catch { _ => { assert false; return } }
+        let b2 = try { bgcua.vcard_vault.seal_card_secret(vk, "vc_1", "shop.example.com", secret)? } catch { _ => { assert false; return } }
+
+        // Fresh 12-byte CSPRNG nonce every seal
+        let same_nonce = true
+        let i: u64 = 0u64
+        while i < bgcua.vcard_vault.NONCE_LEN {
+            if b1.nonce[i] != b2.nonce[i] { same_nonce = false }
+            i = i + 1u64
+        }
+        assert !same_nonce
+
+        // Hex encode/decode + roundtrip open
+        let hex = bgcua.vcard_vault.SealedBlob.to_hex(b1)
+        let decoded_blob = try { bgcua.vcard_vault.SealedBlob.from_hex(hex)? } catch { _ => { assert false; return } }
+        let opened = try { bgcua.vcard_vault.open_card_secret(vk, "vc_1", "shop.example.com", decoded_blob)? } catch { _ => { assert false; return } }
+        assert opened.pan == "4242424242424242"
+        assert opened.cvv == "937"
+        assert opened.exp_month == 8u8
+        assert opened.exp_year == 2029u16
+        assert opened.cardholder_name == "Ada Lovelace"
+
+        // Wrong merchant AAD rejected
+        let bad_aad_ok = try {
+            let _ = bgcua.vcard_vault.open_card_secret(vk, "vc_1", "evil.example.com", bgcua.vcard_vault.SealedBlob.clone_blob(b1))?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.OpenFailed(_) => false,
+            _ => true,
+        }
+        assert !bad_aad_ok
+
+        // Wrong card_id AAD rejected
+        let bad_id_ok = try {
+            let _ = bgcua.vcard_vault.open_card_secret(vk, "vc_2", "shop.example.com", bgcua.vcard_vault.SealedBlob.clone_blob(b1))?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.OpenFailed(_) => false,
+            _ => true,
+        }
+        assert !bad_id_ok
+
+        // Wrong key rejected
+        let bad_key_ok = try {
+            let _ = bgcua.vcard_vault.open_card_secret(vk_other, "vc_1", "shop.example.com", bgcua.vcard_vault.SealedBlob.clone_blob(b1))?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.OpenFailed(_) => false,
+            _ => true,
+        }
+        assert !bad_key_ok
+
+        // 1-bit ciphertext tamper rejected
+        let tampered = bgcua.vcard_vault.SealedBlob.clone_blob(b1)
+        tampered.ciphertext[0u64] = tampered.ciphertext[0u64] ^ 0x01u8
+        let tamper_ok = try {
+            let _ = bgcua.vcard_vault.open_card_secret(vk, "vc_1", "shop.example.com", tampered)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.OpenFailed(_) => false,
+            _ => true,
+        }
+        assert !tamper_ok
+
+        // Key and secret wipe
+        bgcua.vcard_vault.VaultKey.wipe(mut vk)
+        let k: u64 = 0u64
+        while k < bgcua.vcard_vault.KEY_LEN {
+            assert vk.key[k] == 0u8
+            k = k + 1u64
+        }
+        bgcua.vcard_vault.CardSecretPayload.wipe(mut opened)
+        assert opened.pan == "" && opened.cvv == ""
+    }
+}
+
+test "vcard vault zero plaintext on disk, biometric gate, merchant lock, spend limit, single-use, ttl expiry, and multi-card" {
+    provide { std.sys.Host, bgcua.macos.MacSys } {
+        let vault_path = "/tmp/bgcua_test_vcard_vault_disk.json"
+        let _ = try { std.sys.Fs.remove(vault_path)?; true } catch { _ => false }
+        defer { let _ = try { std.sys.Fs.remove(vault_path)?; true } catch { _ => false } }
+
+        let vk = try { bgcua.vcard_vault.VaultKey.generate()? } catch { _ => { assert false; return } }
+        let vs = bgcua.vcard_vault.VaultState.new("Test Profile")
+        let now: u64 = 1750000000u64
+
+        let pan1 = "4111111111111111"
+        let cvv1 = "842"
+        let sec1 = bgcua.vcard_vault.CardSecretPayload {
+            pan: pan1.clone(),
+            cvv: cvv1.clone(),
+            exp_month: 5u8,
+            exp_year: 2027u16,
+            cardholder_name: "Grace Hopper",
+        }
+        let pol1 = bgcua.vcard_vault.CardPolicy {
+            spend_limit_cents: 5000u64,
+            currency: "USD",
+            ttl_seconds: bgcua.vcard_vault.DEFAULT_ONE_DAY_TTL_SECS,
+            one_time: true,
+            max_uses: 1u32,
+            merchant_lock: "shop.example.com",
+            memo: "test card ${pan1} cvv: ${cvv1}",
+        }
+
+        // 1. Biometric denial blocks sealing
+        let denied_seal = try {
+            let _ = bgcua.vcard_vault.seal_card_in_vault(mut vs, vk, bgcua.vcard_vault.BiometricGate.TestMockDenied, sec1, pol1, now)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.BiometricDenied(_) => false,
+            _ => true,
+        }
+        assert !denied_seal
+        assert vs.cards.is_empty()
+
+        // 2. Invalid Luhn PAN rejected
+        let bad_sec = bgcua.vcard_vault.CardSecretPayload {
+            pan: "4111111111111112",
+            cvv: "842",
+            exp_month: 5u8,
+            exp_year: 2027u16,
+            cardholder_name: "Grace Hopper",
+        }
+        let bad_luhn = try {
+            let _ = bgcua.vcard_vault.seal_card_in_vault(mut vs, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, bad_sec, pol1, now)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.InvalidCard(_) => false,
+            _ => true,
+        }
+        assert !bad_luhn
+
+        // 3. Approved seal succeeds with 1-day TTL, one_time=true, and zero PAN/CVV in receipt!
+        let rec1 = try {
+            bgcua.vcard_vault.seal_card_in_vault(mut vs, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, sec1, pol1, now)?
+        } catch { _ => { assert false; return } }
+        assert rec1.last4 == "1111"
+        assert rec1.brand == "visa"
+        assert rec1.expires_unix == now + 86400u64
+        assert rec1.one_time
+        let seal_receipt = bgcua.vcard_vault.VirtualCardRecord.to_seal_receipt_json(rec1)
+        assert !seal_receipt.contains("41111111")
+        assert !seal_receipt.contains("842")
+        assert !seal_receipt.contains("Grace Hopper")
+        assert seal_receipt.contains("\"last4\":\"1111\"")
+
+        // 4. Multi-card sealing (2nd & 3rd cards with distinct expirations & policies)
+        let sec2 = bgcua.vcard_vault.CardSecretPayload {
+            pan: "4242424242424242",
+            cvv: "937",
+            exp_month: 11u8,
+            exp_year: 2028u16,
+            cardholder_name: "Ada Lovelace",
+        }
+        let pol2 = bgcua.vcard_vault.CardPolicy.default_one_day(2500u64, "*.trusted.example")
+        let rec2 = try {
+            bgcua.vcard_vault.seal_card_in_vault(mut vs, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, sec2, pol2, now)?
+        } catch { _ => { assert false; return } }
+        assert rec2.exp_month == 11u8 && rec2.exp_year == 2028u16
+
+        let sec3 = bgcua.vcard_vault.CardSecretPayload {
+            pan: "378282246310005",
+            cvv: "1234",
+            exp_month: 3u8,
+            exp_year: 2030u16,
+            cardholder_name: "Alan Turing",
+        }
+        let pol3 = bgcua.vcard_vault.CardPolicy {
+            spend_limit_cents: 10000u64,
+            currency: "USD",
+            ttl_seconds: 86400u64,
+            one_time: false,
+            max_uses: 2u32,
+            merchant_lock: "",
+            memo: "multi-use card",
+        }
+        let rec3 = try {
+            bgcua.vcard_vault.seal_card_in_vault(mut vs, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, sec3, pol3, now)?
+        } catch { _ => { assert false; return } }
+        assert rec3.brand == "amex" && rec3.exp_month == 3u8 && rec3.exp_year == 2030u16
+
+        // 5. Save vault to disk and assert ZERO plaintext PAN, CVV, or cardholder name on disk!
+        try { bgcua.vcard_vault.VaultState.save_file(vs, vault_path)? } catch { _ => { assert false; return } }
+        let disk_raw = try { std.sys.Fs.read_text(vault_path)? } catch { _ => { assert false; return } }
+        assert !disk_raw.contains("41111111")
+        assert !disk_raw.contains("42424242")
+        assert !disk_raw.contains("37828224")
+        assert !disk_raw.contains("842")
+        assert !disk_raw.contains("937")
+        assert !disk_raw.contains("1234")
+        assert !disk_raw.contains("Grace Hopper")
+        assert !disk_raw.contains("Ada Lovelace")
+        assert !disk_raw.contains("Alan Turing")
+        assert disk_raw.contains("[REDACTED_PAN_••••1111]")
+        assert disk_raw.contains("[REDACTED_CVV]")
+
+        // 6. Reload vault from disk
+        let vs2 = try { bgcua.vcard_vault.VaultState.load_file(vault_path, "Test Profile")? } catch { _ => { assert false; return } }
+        assert vs2.cards.len() == 3u64
+
+        // 7. Biometric denial blocks fill WITHOUT consuming card
+        let denied_fill = try {
+            let _ = bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockDenied, rec1.card_id, "shop.example.com", 1000u64, now + 5u64)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.BiometricDenied(_) => false,
+            _ => true,
+        }
+        assert !denied_fill
+
+        // 8. Merchant-lock rejection WITHOUT consuming card
+        let mm_ok = try {
+            let _ = bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, rec1.card_id, "evil.example.com", 1000u64, now + 10u64)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.MerchantMismatch { .. } => false,
+            _ => true,
+        }
+        assert !mm_ok
+
+        // 9. Over-limit spend rejection WITHOUT consuming card
+        let sl_ok = try {
+            let _ = bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, rec1.card_id, "shop.example.com", 5001u64, now + 10u64)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.SpendLimitExceeded(_) => false,
+            _ => true,
+        }
+        assert !sl_ok
+
+        // 10. Valid fill succeeds (case-insensitive + port-stripped origin match), commits -> Consumed!
+        let origin = bgcua.vcard_vault.extract_origin_host("https://SHOP.EXAMPLE.COM:443/checkout?item=1")
+        assert origin == "shop.example.com"
+        let dec1 = try {
+            bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, rec1.card_id, origin, 4999u64, now + 15u64)?
+        } catch { _ => { assert false; return } }
+        assert dec1.pan == pan1 && dec1.cvv == cvv1
+        let committed1 = try {
+            bgcua.vcard_vault.commit_card_fill(mut vs2, rec1.card_id, origin, 4999u64, now + 15u64, "tab_js_vcard_fill")?
+        } catch { _ => { assert false; return } }
+        assert committed1.status == bgcua.vcard_vault.CardStatus.Consumed
+        assert committed1.spent_cents == 4999u64
+        assert committed1.use_count == 1u32
+        let fill_receipt = bgcua.vcard_vault.format_fill_receipt_json(committed1, origin, 4999u64, ["cc-number", "cc-exp", "cc-csc", "cc-name"], "tab_js_vcard_fill")
+        assert !fill_receipt.contains("41111111")
+        assert !fill_receipt.contains("842")
+        assert fill_receipt.contains("\"last4\":\"1111\"")
+        assert fill_receipt.contains("\"status\":\"consumed\"")
+
+        // 11. Single-use 2nd-fill MUST be rejected with CardConsumed!
+        let second_fill_ok = try {
+            let _ = bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, rec1.card_id, origin, 1u64, now + 20u64)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.CardConsumed(_) => false,
+            _ => true,
+        }
+        assert !second_fill_ok
+
+        // 12. TTL expiry rejection on card 2 (exact 86400s boundary transitions to Expired)
+        assert bgcua.vcard_vault.merchant_matches("*.trusted.example", "pay.trusted.example")
+        assert !bgcua.vcard_vault.merchant_matches("*.trusted.example", "evil.example")
+        let ttl_ok = try {
+            let _ = bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, rec2.card_id, "pay.trusted.example", 100u64, now + 86400u64)?
+            true
+        } catch {
+            bgcua.vcard_vault.VaultError.CardExpired(_) => false,
+            _ => true,
+        }
+        assert !ttl_ok
+        let .Some(c2_after) = bgcua.vcard_vault.VaultState.get_card(vs2, rec2.card_id) else { assert false; return }
+        assert c2_after.status == bgcua.vcard_vault.CardStatus.Expired
+
+        // 13. Multi-use card 3 allows 2 fills up to spend limit then auto-consumes
+        let _ = try { bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, rec3.card_id, "a.test", 3000u64, now + 1u64)? } catch { _ => { assert false; return } }
+        let c3_mid = try { bgcua.vcard_vault.commit_card_fill(mut vs2, rec3.card_id, "a.test", 3000u64, now + 1u64, "ax_vcard_fill")? } catch { _ => { assert false; return } }
+        assert c3_mid.status == bgcua.vcard_vault.CardStatus.Active
+        let _ = try { bgcua.vcard_vault.authorize_and_open_card(mut vs2, vk, bgcua.vcard_vault.BiometricGate.TestMockApproved, rec3.card_id, "b.test", 4000u64, now + 2u64)? } catch { _ => { assert false; return } }
+        let c3_done = try { bgcua.vcard_vault.commit_card_fill(mut vs2, rec3.card_id, "b.test", 4000u64, now + 2u64, "ax_vcard_fill")? } catch { _ => { assert false; return } }
+        assert c3_done.status == bgcua.vcard_vault.CardStatus.Consumed
+        assert c3_done.spent_cents == 7000u64
+
+        // 14. Biometric availability probe does not prompt UI and returns valid status code (0, 1, or 2)
+        let bio_av = bgcua.macos.biometric_available()
+        assert bio_av >= 0i32 && bio_av <= 2i32
+    }
+}
+
+test "upload mime type lookup covers video, audio, images, documents, and fallback" {
+    provide { bgcua.macos.MacSys } {
+        // Video
+        assert bgcua.macos.mime_type_for_path("/tmp/clip.mp4") == "video/mp4"
+        assert bgcua.macos.mime_type_for_path("/tmp/CLIP.MP4") == "video/mp4"
+        assert bgcua.macos.mime_type_for_path("/tmp/clip.m4v") == "video/x-m4v"
+        assert bgcua.macos.mime_type_for_path("/tmp/clip.mov") == "video/quicktime"
+        assert bgcua.macos.mime_type_for_path("/tmp/clip.webm") == "video/webm"
+        assert bgcua.macos.mime_type_for_path("/tmp/clip.mkv") == "video/x-matroska"
+
+        // Audio
+        assert bgcua.macos.mime_type_for_path("/tmp/track.mp3") == "audio/mpeg"
+        assert bgcua.macos.mime_type_for_path("/tmp/track.wav") == "audio/wav"
+        assert bgcua.macos.mime_type_for_path("/tmp/track.m4a") == "audio/mp4"
+        assert bgcua.macos.mime_type_for_path("/tmp/track.aac") == "audio/aac"
+        assert bgcua.macos.mime_type_for_path("/tmp/track.ogg") == "audio/ogg"
+        assert bgcua.macos.mime_type_for_path("/tmp/track.flac") == "audio/flac"
+
+        // Images and documents
+        assert bgcua.macos.mime_type_for_path("/tmp/shot.png") == "image/png"
+        assert bgcua.macos.mime_type_for_path("/tmp/photo.jpg") == "image/jpeg"
+        assert bgcua.macos.mime_type_for_path("/tmp/photo.jpeg") == "image/jpeg"
+        assert bgcua.macos.mime_type_for_path("/tmp/doc.pdf") == "application/pdf"
+        assert bgcua.macos.mime_type_for_path("/tmp/data.json") == "application/json"
+        assert bgcua.macos.mime_type_for_path("/tmp/archive.zip") == "application/zip"
+        assert bgcua.macos.mime_type_for_path("/tmp/notes.txt") == "text/plain"
+        assert bgcua.macos.mime_type_for_path("/tmp/rows.csv") == "text/csv"
+
+        // Fallback
+        assert bgcua.macos.mime_type_for_path("/tmp/blob.unknownext_bgcua") == "application/octet-stream"
+        assert bgcua.macos.mime_type_for_path("/tmp/noext") == "application/octet-stream"
+        assert bgcua.macos.mime_type_for_path("") == "application/octet-stream"
+    }
+
+    // Verify op=upload and files are exposed in MCP schema and parsed into ActionRequest
+    assert bgcua.mcp.TOOLS_SCHEMA_JSON.contains("\"upload\"")
+    assert bgcua.mcp.TOOLS_SCHEMA_JSON.contains("\"files\"")
+    let parsed = std.json.Value.parse("{\"op\":\"upload\",\"files\":[\"/tmp/a.mp4\",\"/tmp/b.mov\"]}")?
+    let req_opt = bgcua.types.parse_action_request(parsed, .None)
+    assert req_opt is .Some(r) && r.op == "upload" && r.files.len() == 2u64 && r.files[0u64] == "/tmp/a.mp4" && r.files[1u64] == "/tmp/b.mov"
+}
+
+test "tab_act fill JS resolves contenteditable ancestors and uses rich-editor insertion" {
+    provide { bgcua.macos.MacSys } {
+        let js = bgcua.macos.tab_act_js("fill", "hello caption")
+        assert js.len() > 200u64
+
+        // Escapes value literal and sets op
+        assert js.contains("const op = \"fill\"")
+        assert js.contains("val = \"hello caption\"")
+
+        // Walks up contenteditable ancestor before checking tag prototypes
+        assert js.contains("const resolveEditable = (rawEl) =>")
+        assert js.contains("rawEl.closest('[contenteditable]')")
+        assert js.contains("ceAttr === 'false'")
+        assert js.contains("[contenteditable=\"true\"]")
+        assert js.contains("const target = resolveEditable(el);")
+
+        // Uses Selection/Range + execCommand('insertText') for rich editors (Draft.js / Lexical / Slate / ProseMirror)
+        assert js.contains("range.selectNodeContents(target);")
+        assert js.contains("sel.removeAllRanges();")
+        assert js.contains("sel.addRange(range);")
+        assert js.contains("document.execCommand('insertText', false, val)")
+        assert js.contains("document.execCommand('delete', false, null)")
+
+        // Falls back to synthetic ClipboardEvent paste, then textContent + composed InputEvent
+        assert js.contains("new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true})")
+        assert js.contains("dt.setData('text/plain', val);")
+        assert js.contains("new InputEvent('input', {inputType: 'insertText', data: val, bubbles: true, composed: true})")
+
+        // Guards HTMLInputElement/HTMLTextAreaElement prototype setter against non-input elements
+        assert js.contains("if (tag === 'TEXTAREA' || tag === 'INPUT')")
+        assert js.contains("Element is not editable: ")
+        assert js.contains("strategy: 'value_setter'")
+    }
+}
+
+test "tab_act press/select/click_at JS dispatches pointer sequence and safely handles SVG hits" {
+    provide { bgcua.macos.MacSys } {
+        let press_js = bgcua.macos.tab_act_js("press", "")
+        assert press_js.contains("const op = \"press\"")
+        assert press_js.contains("const dispatchPress = (target, cx, cy) =>")
+        assert press_js.contains("target.getBoundingClientRect")
+        assert press_js.contains("scrollIntoView({block: 'center'})")
+        assert press_js.contains("bubbles: true, cancelable: true, composed: true, view: window, button: 0, buttons: 1, clientX: cx, clientY: cy")
+        assert press_js.contains("pointerId: 1, pointerType: 'mouse', isPrimary: true")
+        assert press_js.contains("typeof PointerEvent === 'function'")
+        assert press_js.contains("new PointerEvent('pointerdown'")
+        assert press_js.contains("new MouseEvent('mousedown'")
+        assert press_js.contains("target.focus?.();")
+        assert press_js.contains("new PointerEvent('pointerup'")
+        assert press_js.contains("new MouseEvent('mouseup'")
+        assert press_js.contains("buttons: 0")
+        assert press_js.contains("if (typeof target.click === 'function')")
+        assert press_js.contains("new MouseEvent('click', {bubbles: true, cancelable: true, composed: true, view: window, button: 0, clientX: cx, clientY: cy})")
+        assert press_js.contains("dispatchPress(el);")
+
+        let click_js = bgcua.macos.tab_act_js("click_at", "")
+        assert click_js.contains("const op = \"click_at\"")
+        assert click_js.contains("const hit = document.elementFromPoint(vx, vy);")
+        assert click_js.contains("hit.closest && hit.closest('button, a, [role=\"button\"], [role=\"menuitem\"], [role=\"option\"], [role=\"tab\"], [tabindex], input, select, textarea, label')")
+        assert click_js.contains("dispatchPress(target, vx, vy);")
+        assert click_js.contains("tag: target.tagName")
+    }
+}
+
+test "tab_act findTarget pierces shadow DOM, prefers innermost clickable match, and guards toggle re-open" {
+    provide { bgcua.macos.MacSys } {
+        let js = bgcua.macos.tab_act_js("press", "")
+        assert js.contains("const queryAllDeep = (sel) =>")
+        assert js.contains("if (el.shadowRoot) walk(el.shadowRoot);")
+        assert js.contains("const isClickableHost = (el) =>")
+        assert js.contains("getComputedStyle(el).cursor === 'pointer'")
+        assert js.contains("const promoteClickable = (el) =>")
+        assert js.contains("rawMatches.filter((el) => !rawMatches.some((other) => other !== el && el.contains(other)))")
+        assert js.contains("const wasExpanded = !!(target.getAttribute && target.getAttribute('aria-expanded') === 'true');")
+        assert js.contains("const flippedClosed = wasExpanded && target.getAttribute && target.getAttribute('aria-expanded') === 'false';")
+        assert js.contains("if (!flippedClosed)")
+        assert !js.contains("// ")
+    }
+}
+
+test "tab_act supports WAI-ARIA textbox/date role aliases, label-to-control fill, dialog preference, and tab tree op" {
+    provide { bgcua.macos.MacSys } {
+        let fill_js = bgcua.macos.tab_act_js("fill", "2027-02-01")
+        assert fill_js.contains("const roleMatches = (el, want) =>")
+        assert fill_js.contains("w === 'textbox' || w === 'textfield' || w === 'input'")
+        assert fill_js.contains("if (rawEl.tagName === 'LABEL')")
+        assert fill_js.contains("if (rawEl.control) return rawEl.control;")
+        assert fill_js.contains("const found = anc.querySelectorAll ? anc.querySelectorAll(editSel) : [];")
+        assert fill_js.contains("const openDialogs = () =>")
+        assert fill_js.contains("const inDlg = pool.filter((el) => topDlg.contains(el));")
+        assert !fill_js.contains("// ")
+
+        let tree_js = bgcua.macos.tab_act_js("tree", "")
+        assert tree_js.contains("const op = \"tree\"")
+        assert tree_js.contains("if (op === 'tree')")
+        assert tree_js.contains("method: 'tab_js'")
+        assert tree_js.contains("dialogOpen: !!topDlg")
+        assert !tree_js.contains("// ")
+    }
+    assert bgcua.mcp.TOOLS_SCHEMA_JSON.contains("Optional tab ID to read a specific (including non-active) tab's DOM tree")
+}
+
+test "append_missing_portal_text appends hidden-tab portal text without duplicating visible AX text" {
+    let base = "Row A\nRow B"
+    let visible_json = "{\"ok\":true,\"hidden\":false,\"portals\":[\"Hidden Menu\"]}"
+    let (v_out, v_trunc) = bgcua.executor.append_missing_portal_text(base, visible_json, 2000i32)
+    assert v_out == "Row A\nRow B"
+    assert !v_trunc
+
+    let hidden_json = "{\"ok\":true,\"hidden\":true,\"portals\":[\"Row A\",\"Option 1\\nOption 2\"]}"
+    let (h_out, h_trunc) = bgcua.executor.append_missing_portal_text(base, hidden_json, 2000i32)
+    assert h_out == "Row A\nRow B\nOption 1\nOption 2"
+    assert !h_trunc
+
+    let (t_out, t_trunc) = bgcua.executor.append_missing_portal_text(base, hidden_json, 18i32)
+    assert t_trunc
+    assert t_out.len() == 18u64
+}
+
+test "timeout helpers clamp bounds, detect timeout payloads, and encode structured timeout JSON" {
+    assert bgcua.ops.effective_timeout_ms(.None, bgcua.ops.DEFAULT_OP_TIMEOUT_MS) == 15000i64
+    assert bgcua.ops.effective_timeout_ms(.Some(10i64), bgcua.ops.DEFAULT_OP_TIMEOUT_MS) == 100i64
+    assert bgcua.ops.effective_timeout_ms(.Some(999999i64), bgcua.ops.DEFAULT_OP_TIMEOUT_MS) == 120000i64
+    assert bgcua.ops.effective_timeout_ms(.Some(4500i64), bgcua.ops.DEFAULT_OP_TIMEOUT_MS) == 4500i64
+
+    assert bgcua.ops.is_timeout_text("timeout")
+    assert bgcua.ops.is_timeout_text("timeout after 5000ms")
+    assert bgcua.ops.is_timeout_text("ScreenCaptureKit timed out listing shareable windows")
+    assert bgcua.ops.is_timeout_text("AppleScript error -1712")
+    assert !bgcua.ops.is_timeout_text("Window not found")
+
+    assert bgcua.ops.is_timeout_json_obj("{\"ok\":false,\"error\":\"timeout\",\"elapsedMs\":120.5}")
+    assert bgcua.ops.is_timeout_json_obj("{\"found\":false,\"timeout\":true}")
+    assert !bgcua.ops.is_timeout_json_obj("{\"ok\":false,\"error\":\"Permission denied\"}")
+
+    let tjson = bgcua.ops.timeout_json(1500.24, "timeout after 1500ms")
+    let tp = try { std.json.Value.parse(tjson)? } catch { std.json.Bad { .. } => { assert false; std.json.Value.Null } }
+    assert !(bgcua.types.jbool(tp, "ok") ?? true)
+    assert bgcua.types.jstr(tp, "error") == .Some("timeout")
+    assert bgcua.types.jstr(tp, "errorCode") == .Some("timeout")
+    assert bgcua.types.jf64(tp, "elapsedMs") == .Some(1500.2)
+
+    let tout = bgcua.ops.timeout_outcome("tree", 250.6, 250i64)
+    let encoded = bgcua.types.encode_outcome_json(tout)
+    let ep = try { std.json.Value.parse(encoded)? } catch { std.json.Bad { .. } => { assert false; std.json.Value.Null } }
+    assert !(bgcua.types.jbool(ep, "ok") ?? true)
+    assert bgcua.types.jstr(ep, "error") == .Some("timeout")
+    assert bgcua.types.jstr(ep, "errorCode") == .Some("timeout")
+    assert bgcua.types.jstr(ep, "op") == .Some("tree")
+    assert bgcua.types.jf64(ep, "elapsedMs") == .Some(250.6)
+}
+
+test "assert helpers normalize kinds, match text/url case-insensitively, and parse batch assert steps" {
+    assert bgcua.executor.is_read_only_op("assert")
+    assert bgcua.ops.normalize_assert_kind("text-contains") == "text_contains"
+    assert bgcua.ops.normalize_assert_kind("URL-Contains") == "url_contains"
+    assert bgcua.ops.normalize_assert_kind("element-exists") == "element_exists"
+    assert bgcua.ops.normalize_assert_kind("element_gone") == "element_gone"
+
+    assert bgcua.ops.assert_text_contains("Welcome to Example Docs", "example docs")
+    assert !bgcua.ops.assert_text_contains("Welcome to Example Docs", "missing phrase")
+    assert !bgcua.ops.assert_text_contains("anything", "")
+
+    let tabs = "[{\"wid\":10,\"tabId\":\"t1\",\"active\":false,\"url\":\"https://example.org/bg\"},{\"wid\":10,\"tabId\":\"t2\",\"active\":true,\"url\":\"https://example.com/dashboard\"}]"
+    let (ok_active, url_active) = bgcua.ops.assert_url_contains(tabs, 10u32, .None, "example.com/dash")
+    assert ok_active
+    assert url_active == "https://example.com/dashboard"
+
+    let (ok_tab, url_tab) = bgcua.ops.assert_url_contains(tabs, 10u32, .Some("t1"), "example.org")
+    assert ok_tab
+    assert url_tab == "https://example.org/bg"
+
+    let (ok_miss, _) = bgcua.ops.assert_url_contains(tabs, 10u32, .Some("t1"), "example.com")
+    assert !ok_miss
+
+    let raw_step = "{\"op\":\"assert\",\"kind\":\"text_contains\",\"expected\":\"Ready\",\"timeoutMs\":3000}"
+    let sv = try { std.json.Value.parse(raw_step)? } catch { std.json.Bad { .. } => { assert false; std.json.Value.Null } }
+    let req_opt = bgcua.types.parse_action_request(sv, .None)
+    assert req_opt is .Some(req) && req.op == "assert" && req.assert_kind == .Some("text_contains") && req.expected == .Some("Ready") && req.timeout_ms == .Some(3000i64)
+}
+
+test "fanout parses requests, routes CLI/MCP, and encodes summary JSON" {
+    assert bgcua.cli_tool_name("fanout") == .Some("bgcua_fanout")
+
+    let schema = bgcua.mcp.compact_tools_schema()
+    assert schema.contains("\"bgcua_fanout\"")
+    assert schema.contains("\"timeoutMs\"")
+
+    let raw = "{\"urls\":[\"https://example.com\",\"https://example.org\"],\"extract\":\"text\",\"maxChars\":2500,\"timeoutMs\":9000}"
+    let rv = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => { assert false; std.json.Value.Null } }
+    let freq_opt = bgcua.ops.parse_fanout_request(rv)
+    assert freq_opt is .Some(freq)
+        && freq.urls.len() == 2u64
+        && freq.extract == "text"
+        && freq.max_chars == 2500i32
+        && freq.timeout_ms == 9000i64
+        && freq.mode == .Some("window")
+        && !freq.keep_open
+
+    let items: Vec<bgcua.ops.FanoutItem> = [
+        bgcua.ops.FanoutItem {
+            url: "https://example.com",
+            ok: true,
+            elapsed_ms: 120.4,
+            wid: .None,
+            tab_id: .None,
+            text: .Some("Hello"),
+            truncated: .Some(false),
+            error: .None,
+            message: .None,
+        },
+        bgcua.ops.FanoutItem {
+            url: "https://example.org",
+            ok: false,
+            elapsed_ms: 9000.0,
+            wid: .None,
+            tab_id: .None,
+            text: .None,
+            truncated: .None,
+            error: .Some("timeout"),
+            message: .Some("timeout after 9000ms"),
+        },
+    ]
+    let out_json = bgcua.ops.encode_fanout_response_json(9120.4, items)
+    let op = try { std.json.Value.parse(out_json)? } catch { std.json.Bad { .. } => { assert false; std.json.Value.Null } }
+    assert !(bgcua.types.jbool(op, "ok") ?? true)
+    assert bgcua.types.ji64(op, "total") == .Some(2i64)
+    assert bgcua.types.ji64(op, "succeeded") == .Some(1i64)
+    assert bgcua.types.ji64(op, "failed") == .Some(1i64)
+    assert bgcua.types.jf64(op, "elapsedMs") == .Some(9120.4)
+    match op.get_view("results") {
+        .Some(arr) => {
+            assert arr.len() == 2u64
+            if arr.at_view(1u64) is .Some(r1) {
+                assert bgcua.types.jstr(r1, "error") == .Some("timeout")
+                assert !(bgcua.types.jbool(r1, "ok") ?? true)
+            } else {
+                assert false
+            }
+        }
+        .None => { assert false }
+    }
+    let msg = bgcua.ops.format_fanout_text_timeout_message(15000i64, 14151i64, 849i64)
+    assert msg == "timeout after 15000ms (open/navigate used 14151ms, text read timed out after 849ms)"
+}
+
+test "macos focus snapshot and key-window fg_check FFI smoke" {
+    provide { bgcua.macos.MacSys } {
+        bgcua.macos.MacSys.fg_guard_reset()
+        let pid: i32 = 0i32
+        let wid: u32 = 0u32
+        let ok = bgcua.macos.MacSys.front_window(mut pid, mut wid)
+        assert ok == 0i32 || pid > 0i32
+        if ok != 0i32 && pid > 0i32 {
+            let after_pid: i32 = 0i32
+            let after_wid: u32 = 0u32
+            let target_above: i32 = 0i32
+            let mask = bgcua.macos.MacSys.fg_check(
+                pid, wid, pid + 99999i32, 0u32,
+                mut after_pid, mut after_wid, mut target_above,
+            )
+            // No operation ran, so key-window bit (8) and foreground bits (1|2|4) must be 0.
+            assert mask == 0i32
+            assert bgcua.macos.MacSys.fg_guard_interventions() == 0i32
+        }
+    }
+}
+
+test "zero-flashbang formal invariants: intruder click never yields, no Chromium setIndex, single-session fanout" {
+    // 1. Formal zero-flashbang invariant requires 0 across every axis (including transient guard interventions).
+    assert bgcua.executor.is_zero_flash_invariant_satisfied(0i32, 0i32, 0i32, 0i32, 0i32)
+    assert !bgcua.executor.is_zero_flash_invariant_satisfied(1i32, 0i32, 0i32, 0i32, 0i32)
+    assert !bgcua.executor.is_zero_flash_invariant_satisfied(0i32, 1i32, 0i32, 0i32, 0i32)
+    assert !bgcua.executor.is_zero_flash_invariant_satisfied(0i32, 0i32, 1i32, 0i32, 0i32)
+    assert !bgcua.executor.is_zero_flash_invariant_satisfied(0i32, 0i32, 0i32, 1i32, 0i32)
+    assert !bgcua.executor.is_zero_flash_invariant_satisfied(0i32, 0i32, 0i32, 0i32, 1i32)
+
+    // 2. A fullscreen intruding target window (avoidWid) or newly-spawned window must NEVER trick
+    // bg_user_initiated_switch into surrendering the focus guard on a recent click in the user's window underneath.
+    assert !bgcua.executor.should_yield_to_user_click(43468u32, 43468u32, false, false, true)
+    assert !bgcua.executor.should_yield_to_user_click(99999u32, 0u32, true, false, true)
+    // Genuine clicks on menu bar / Dock or on a pre-existing unrelated window still yield cleanly.
+    assert bgcua.executor.should_yield_to_user_click(43468u32, 43468u32, false, true, true)
+    assert bgcua.executor.should_yield_to_user_click(59643u32, 43468u32, false, false, true)
+
+    // 3. Chromium AppleScript `set index` invokes [NSApp.orderedWindows.firstObject makeKeyWindow]
+    // and must NEVER be called; only non-Chromium (Safari) may use it.
+    assert !bgcua.executor.should_use_applescript_set_index(true)
+    assert bgcua.executor.should_use_applescript_set_index(false)
+
+    // 4. Multi-URL fanout with keepOpen=false reuses a single session (O(1) open/close instead of O(N)).
+    assert bgcua.ops.should_reuse_fanout_session(false, 3u64)
+    assert !bgcua.ops.should_reuse_fanout_session(false, 1u64)
+    assert !bgcua.ops.should_reuse_fanout_session(true, 3u64)
+
+    // 5. Closing the initial tab of an ext_show_inactive owned window closes the entire owned window (0 orphans).
+    assert bgcua.browser.should_close_owned_window_on_tab_close(true, "861971852", "861971852")
+    assert !bgcua.browser.should_close_owned_window_on_tab_close(false, "", "861971852")
+    assert !bgcua.browser.should_close_owned_window_on_tab_close(true, "861971852", "861971999")
+}
+
+test "tab_act fill uses trusted execCommand on textarea/input with composed fallback, and key pierces shadow DOM activeElement" {
+    provide { bgcua.macos.MacSys } {
+        let fill_js = bgcua.macos.tab_act_js("fill", "hello shadow react")
+        assert fill_js.contains("window.__bgcuaLastTarget = target;")
+        assert fill_js.contains("target.focus?.({preventScroll: true});")
+        assert fill_js.contains("document.execCommand('insertText', false, val) && target.value === val")
+        assert fill_js.contains("strategy: 'execCommand'")
+        assert fill_js.contains("target._valueTracker.setValue")
+        assert fill_js.contains("new InputEvent('beforeinput'")
+        assert fill_js.contains("new InputEvent('input'")
+        assert fill_js.contains("composed: true")
+        assert !fill_js.contains("// ")
+
+        let key_js = bgcua.macos.tab_act_js("key", "")
+        assert key_js.contains("const deepActive = () =>")
+        assert key_js.contains("while (cur && cur.shadowRoot && cur.shadowRoot.activeElement) cur = cur.shadowRoot.activeElement;")
+        assert key_js.contains("window.__bgcuaLastTarget && window.__bgcuaLastTarget.isConnected")
+        assert key_js.contains("const notCanceled = el.dispatchEvent(kd);")
+        assert key_js.contains("if (k === 'Enter' && notCanceled && el.form)")
+        assert key_js.contains("composed: true")
+        assert !key_js.contains("// ")
+    }
+}
+
+test "tab_act resolves tree node ids via __bgcuaNodeMap, exposes anchor href, rejects empty selectors, and selects HTML <select> options" {
+    provide { bgcua.macos.MacSys } {
+        let tree_js = bgcua.macos.tab_act_js("tree", "")
+        assert tree_js.contains("window.__bgcuaNodeMap = nodeMap;")
+        assert tree_js.contains("nodeMap[id] = item.el;")
+        assert tree_js.contains("el.tagName === 'A' && typeof el.href === 'string'")
+        assert !tree_js.contains("// ")
+
+        let press_id_js = bgcua.macos.tab_act_js_for_id("press", "t331", "")
+        assert press_id_js.contains("wantId = \"t331\"")
+        assert press_id_js.contains("const map = window.__bgcuaNodeMap;")
+        assert press_id_js.contains("if (mapped && mapped.isConnected) return mapped;")
+        assert press_id_js.contains("Selector required (id, role, text, or exactText)")
+        assert !press_id_js.contains("// ")
+
+        let sel_js = bgcua.macos.tab_act_js_for_id("select", "t56", "Peninsula")
+        assert sel_js.contains("wantId = \"t56\"")
+        assert sel_js.contains("const selectOptionInEl = (sel, wantRaw) =>")
+        assert sel_js.contains("HTMLSelectElement.prototype")
+        assert sel_js.contains("method: 'js_select'")
+        assert sel_js.contains("value required to select an option in <select>")
+        assert sel_js.contains("if (tag === 'SELECT')")
+        assert !sel_js.contains("// ")
+    }
+}
+
+test "tab_act handles target=_blank anchors in background tabs and tab_read_text extracts content-visibility:auto and shadow DOM" {
+    provide { bgcua.macos.MacSys } {
+        let press_js = bgcua.macos.tab_act_js("press", "")
+        assert press_js.contains("blankAnchor.removeAttribute('target')")
+        assert press_js.contains("blankAnchor.setAttribute('target', prevTarget)")
+        assert !press_js.contains("// ")
+
+        let text_js = bgcua.macos.tab_read_text_js(20000i32)
+        assert text_js.contains("cs.contentVisibility === 'auto'")
+        assert text_js.contains("el.shadowRoot")
+        assert text_js.contains("extractTreeText(el)")
+        assert !text_js.contains("// ")
+    }
+}
+

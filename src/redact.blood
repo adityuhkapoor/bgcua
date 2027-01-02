@@ -1,0 +1,628 @@
+namespace bgcua.redact
+
+// ============================================================================
+// Automatic Payment / Secret Redaction Engine (Pure Blood, Zero Deps)
+//   - Luhn-10 validator (`luhn_check`, `is_valid_pan`, `last4_digits`)
+//   - Fast single-pass scanner (`redact_sensitive_text`) masking:
+//       * 13..19 digit Luhn-valid card numbers -> [REDACTED_PAN_••••<last4>]
+//       * Labeled CVV / CVC / CSC / security-code values -> [REDACTED_CVV]
+//       * Valid US SSN patterns (DDD-DD-DDDD) -> [REDACTED_SSN]
+//       * Bearer <token> headers -> Bearer [REDACTED_TOKEN]
+//       * api-key / x-api-key / api_key / apikey values -> [REDACTED_API_KEY]
+//   - AX tree / node JSON redactor (`redact_tree_json`) that additionally masks
+//     CVV/security-code/secure-field node values while keeping valid JSON.
+// ============================================================================
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_token_char(b: u8) -> bool {
+    is_ascii_alnum(b)
+        || b == 45u8 // '-'
+        || b == 95u8 // '_'
+        || b == 46u8 // '.'
+        || b == 126u8 // '~'
+        || b == 43u8 // '+'
+        || b == 47u8 // '/'
+        || b == 61u8 // '='
+}
+
+priv fn is_word_boundary_before(s: str, pos: u64) -> bool {
+    if pos == 0u64 { return true }
+    let prev = s.byte(pos - 1u64)
+    !is_ascii_alnum(prev) && prev != 95u8
+}
+
+priv fn match_ci_at(s: str, pos: u64, lit_lower: str) -> bool {
+    let llen = lit_lower.len()
+    if pos + llen > s.len() { return false }
+    let i: u64 = 0u64
+    while i < llen {
+        if ascii_lower(s.byte(pos + i)) != lit_lower.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn luhn_check_digits_slice(d: [u8], min_len: u64, max_len: u64) -> bool {
+    let n = d.len()
+    if n < min_len || n > max_len { return false }
+    let sum: u32 = 0u32
+    let dbl = false
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        let b = d[i]
+        if !is_ascii_digit(b) { return false }
+        let v = (b - 48u8).to_u32()
+        if dbl {
+            v = v * 2u32
+            if v > 9u32 { v = v - 9u32 }
+        }
+        sum = sum + v
+        dbl = !dbl
+    }
+    (sum % 10u32) == 0u32
+}
+
+pub fn extract_digits(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if is_ascii_digit(b) {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn last4_digits(pan: str) -> str {
+    let d = extract_digits(pan)
+    if d.is_empty() { return "0000" }
+    let start: u64 = if d.len() > 4u64 { d.len() - 4u64 } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    let i = start
+    while i < d.len() {
+        out.push_byte(d.byte(i))
+        i = i + 1u64
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => "0000" }
+}
+
+// Luhn-10 validator allowing optional space/hyphen visual separators.
+// Rejects non-digit/non-separator characters and sequences shorter than 2 digits.
+pub fn luhn_check(digits: str) -> bool {
+    let buf = std.bytes.Bytes.with_capacity(digits.len())
+    let i: u64 = 0u64
+    while i < digits.len() {
+        let b = digits.byte(i)
+        if is_ascii_digit(b) {
+            buf.push_byte(b)
+        } else if b == 32u8 || b == 45u8 {
+            // allow visual separators
+        } else {
+            return false
+        }
+        i = i + 1u64
+    }
+    luhn_check_digits_slice(buf.view_of(), 2u64, 64u64)
+}
+
+// Strict payment card PAN check: 13..19 digits (with optional spaces/hyphens) and Luhn-10 valid.
+pub fn is_valid_pan(pan: str) -> bool {
+    let buf = std.bytes.Bytes.with_capacity(pan.len())
+    let i: u64 = 0u64
+    while i < pan.len() {
+        let b = pan.byte(i)
+        if is_ascii_digit(b) {
+            buf.push_byte(b)
+        } else if b == 32u8 || b == 45u8 {
+            // allow visual separators
+        } else {
+            return false
+        }
+        i = i + 1u64
+    }
+    luhn_check_digits_slice(buf.view_of(), 13u64, 19u64)
+}
+
+priv fn parse_3digits(s: str, pos: u64) -> u32 {
+    (s.byte(pos) - 48u8).to_u32() * 100u32
+        + (s.byte(pos + 1u64) - 48u8).to_u32() * 10u32
+        + (s.byte(pos + 2u64) - 48u8).to_u32()
+}
+
+priv fn parse_2digits(s: str, pos: u64) -> u32 {
+    (s.byte(pos) - 48u8).to_u32() * 10u32
+        + (s.byte(pos + 1u64) - 48u8).to_u32()
+}
+
+priv fn parse_4digits(s: str, pos: u64) -> u32 {
+    (s.byte(pos) - 48u8).to_u32() * 1000u32
+        + (s.byte(pos + 1u64) - 48u8).to_u32() * 100u32
+        + (s.byte(pos + 2u64) - 48u8).to_u32() * 10u32
+        + (s.byte(pos + 3u64) - 48u8).to_u32()
+}
+
+// Checks for an exact US SSN (DDD-DD-DDDD) starting at pos with clean boundaries.
+priv fn is_ssn_at(s: str, pos: u64) -> bool {
+    let n = s.len()
+    if pos + 11u64 > n { return false }
+    if pos > 0u64 {
+        let prev = s.byte(pos - 1u64)
+        if is_ascii_alnum(prev) || prev == 45u8 { return false }
+    }
+    if pos + 11u64 < n {
+        let next = s.byte(pos + 11u64)
+        if is_ascii_alnum(next) || next == 45u8 { return false }
+    }
+    if !is_ascii_digit(s.byte(pos))
+        || !is_ascii_digit(s.byte(pos + 1u64))
+        || !is_ascii_digit(s.byte(pos + 2u64))
+        || s.byte(pos + 3u64) != 45u8
+        || !is_ascii_digit(s.byte(pos + 4u64))
+        || !is_ascii_digit(s.byte(pos + 5u64))
+        || s.byte(pos + 6u64) != 45u8
+        || !is_ascii_digit(s.byte(pos + 7u64))
+        || !is_ascii_digit(s.byte(pos + 8u64))
+        || !is_ascii_digit(s.byte(pos + 9u64))
+        || !is_ascii_digit(s.byte(pos + 10u64))
+    {
+        return false
+    }
+    let area = parse_3digits(s, pos)
+    let group = parse_2digits(s, pos + 4u64)
+    let serial = parse_4digits(s, pos + 7u64)
+    area >= 1u32 && area <= 899u32 && area != 666u32 && group >= 1u32 && serial >= 1u32
+}
+
+// Attempts to match a labeled CVV/CVC/security-code value starting at `pos`.
+// Returns .Some((val_start, val_end)) where [pos..val_start] is preserved verbatim
+// and [val_start..val_end] is replaced with "[REDACTED_CVV]".
+priv fn match_labeled_cvv(s: str, pos: u64) -> Option<(u64, u64)> {
+    if !is_word_boundary_before(s, pos) { return .None }
+    let label_len: u64 = if match_ci_at(s, pos, "card security code") {
+        18u64
+    } else if match_ci_at(s, pos, "security code")
+        || match_ci_at(s, pos, "security-code")
+        || match_ci_at(s, pos, "security_code")
+    {
+        13u64
+    } else if match_ci_at(s, pos, "cc-csc") || match_ci_at(s, pos, "cc_csc") {
+        6u64
+    } else if match_ci_at(s, pos, "cvv2") || match_ci_at(s, pos, "cvc2") {
+        4u64
+    } else if match_ci_at(s, pos, "cvv")
+        || match_ci_at(s, pos, "cvc")
+        || match_ci_at(s, pos, "csc")
+    {
+        3u64
+    } else {
+        return .None
+    }
+
+    let n = s.len()
+    let p = pos + label_len
+    if p < n && is_ascii_alnum(s.byte(p)) { return .None }
+
+    // Optional closing quote around JSON/labeled key (e.g. "cvv": "123")
+    if p < n && (s.byte(p) == 34u8 || s.byte(p) == 39u8) {
+        p = p + 1u64
+    }
+    // Optional horizontal spaces before delimiter
+    let saw_sep = false
+    while p < n && (s.byte(p) == 32u8 || s.byte(p) == 9u8) {
+        saw_sep = true
+        p = p + 1u64
+    }
+    // Delimiter: ':' or '=' (or space already consumed)
+    if p < n && (s.byte(p) == 58u8 || s.byte(p) == 61u8) {
+        saw_sep = true
+        p = p + 1u64
+    }
+    if !saw_sep { return .None }
+
+    // Optional spaces after delimiter
+    while p < n && (s.byte(p) == 32u8 || s.byte(p) == 9u8) {
+        p = p + 1u64
+    }
+    // Optional opening quote around value
+    let had_val_quote = false
+    if p < n && (s.byte(p) == 34u8 || s.byte(p) == 39u8) {
+        had_val_quote = true
+        p = p + 1u64
+    }
+    while p < n && (s.byte(p) == 32u8 || s.byte(p) == 9u8) {
+        p = p + 1u64
+    }
+
+    let val_start = p
+    let dcount: u64 = 0u64
+    while p < n && is_ascii_digit(s.byte(p)) {
+        dcount = dcount + 1u64
+        p = p + 1u64
+    }
+    if dcount < 3u64 || dcount > 4u64 { return .None }
+    let val_end = p
+    if val_end < n {
+        let after = s.byte(val_end)
+        if is_ascii_alnum(after) { return .None }
+        if !had_val_quote && after == 45u8 { return .None }
+    }
+    .Some((val_start, val_end))
+}
+
+// Attempts to match `Bearer <token>` starting at `pos`.
+// Returns .Some((tok_start, tok_end)) if a token of >= 8 chars follows.
+priv fn match_bearer_token(s: str, pos: u64) -> Option<(u64, u64)> {
+    if !is_word_boundary_before(s, pos) { return .None }
+    if !match_ci_at(s, pos, "bearer") { return .None }
+    let n = s.len()
+    let p = pos + 6u64
+    if p >= n || (s.byte(p) != 32u8 && s.byte(p) != 9u8) { return .None }
+    while p < n && (s.byte(p) == 32u8 || s.byte(p) == 9u8) {
+        p = p + 1u64
+    }
+    let tok_start = p
+    while p < n && is_token_char(s.byte(p)) {
+        p = p + 1u64
+    }
+    if p - tok_start < 8u64 { return .None }
+    .Some((tok_start, p))
+}
+
+// Attempts to match `api-key` / `x-api-key` / `api_key` / `apikey` headers/fields.
+// Returns .Some((tok_start, tok_end)) if a token of >= 8 chars follows.
+priv fn match_api_key(s: str, pos: u64) -> Option<(u64, u64)> {
+    if !is_word_boundary_before(s, pos) { return .None }
+    let label_len: u64 = if match_ci_at(s, pos, "x-api-key") || match_ci_at(s, pos, "x_api_key") {
+        9u64
+    } else if match_ci_at(s, pos, "api-key") || match_ci_at(s, pos, "api_key") {
+        7u64
+    } else if match_ci_at(s, pos, "apikey") {
+        6u64
+    } else {
+        return .None
+    }
+
+    let n = s.len()
+    let p = pos + label_len
+    if p < n && is_ascii_alnum(s.byte(p)) { return .None }
+
+    if p < n && (s.byte(p) == 34u8 || s.byte(p) == 39u8) {
+        p = p + 1u64
+    }
+    let saw_sep = false
+    while p < n && (s.byte(p) == 32u8 || s.byte(p) == 9u8) {
+        saw_sep = true
+        p = p + 1u64
+    }
+    if p < n && (s.byte(p) == 58u8 || s.byte(p) == 61u8) {
+        saw_sep = true
+        p = p + 1u64
+    }
+    if !saw_sep { return .None }
+
+    while p < n && (s.byte(p) == 32u8 || s.byte(p) == 9u8) {
+        p = p + 1u64
+    }
+    if p < n && (s.byte(p) == 34u8 || s.byte(p) == 39u8) {
+        p = p + 1u64
+    }
+    let tok_start = p
+    while p < n && is_token_char(s.byte(p)) {
+        p = p + 1u64
+    }
+    if p - tok_start < 8u64 { return .None }
+    .Some((tok_start, p))
+}
+
+priv fn push_slice(mut out: std.bytes.Bytes, s: str, start: u64, end: u64) {
+    let k = start
+    while k < end {
+        out.push_byte(s.byte(k))
+        k = k + 1u64
+    }
+}
+
+// Fast single-pass secret & payment card redactor.
+// Replaces:
+//   - 13..19 digit Luhn-valid card numbers -> [REDACTED_PAN_••••<last4>]
+//   - labeled CVV/CVC/security-code 3-4 digit values -> [REDACTED_CVV]
+//   - valid SSNs (DDD-DD-DDDD) -> [REDACTED_SSN]
+//   - Bearer <token> -> Bearer [REDACTED_TOKEN]
+//   - api-key / x-api-key / api_key / apikey <token> -> [REDACTED_API_KEY]
+pub fn redact_sensitive_text(s: str) -> str {
+    let n = s.len()
+    if n == 0u64 { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n + 32u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+
+        // 1. Digit-initiated patterns: SSN or 13..19 digit Luhn-10 PAN
+        if is_ascii_digit(b) {
+            if is_ssn_at(s, i) {
+                out.push_str("[REDACTED_SSN]")
+                i = i + 11u64
+                continue
+            }
+
+            let j = i
+            let last_digit_end = i + 1u64
+            let digits = std.bytes.Bytes.with_capacity(24u64)
+            while j < n {
+                let c = s.byte(j)
+                if is_ascii_digit(c) {
+                    digits.push_byte(c)
+                    last_digit_end = j + 1u64
+                    j = j + 1u64
+                } else if (c == 32u8 || c == 45u8) && j + 1u64 < n && is_ascii_digit(s.byte(j + 1u64)) {
+                    j = j + 1u64
+                } else {
+                    break
+                }
+            }
+            let dv = digits.view_of()
+            if luhn_check_digits_slice(dv, 13u64, 19u64) {
+                out.push_str("[REDACTED_PAN_••••")
+                let l4_start = dv.len() - 4u64
+                let k = l4_start
+                while k < dv.len() {
+                    out.push_byte(dv[k])
+                    k = k + 1u64
+                }
+                out.push_byte(93u8) // ']'
+                i = last_digit_end
+                continue
+            }
+            push_slice(mut out, s, i, last_digit_end)
+            i = last_digit_end
+            continue
+        }
+
+        // 2. Alpha-initiated patterns: Bearer, api-key, labeled CVV/CVC/security code
+        let lo = ascii_lower(b)
+        if lo == 98u8 { // 'b' -> Bearer
+            if match_bearer_token(s, i) is .Some((ts, te)) {
+                push_slice(mut out, s, i, ts)
+                out.push_str("[REDACTED_TOKEN]")
+                i = te
+                continue
+            }
+        } else if lo == 97u8 || lo == 120u8 { // 'a' or 'x' -> api-key / x-api-key
+            if match_api_key(s, i) is .Some((ts, te)) {
+                push_slice(mut out, s, i, ts)
+                out.push_str("[REDACTED_API_KEY]")
+                i = te
+                continue
+            }
+        } else if lo == 99u8 || lo == 115u8 { // 'c' or 's' -> cvv / cvc / csc / cc-csc / security code / card security code
+            if match_labeled_cvv(s, i) is .Some((vs, ve)) {
+                push_slice(mut out, s, i, vs)
+                out.push_str("[REDACTED_CVV]")
+                i = ve
+                continue
+            }
+        }
+
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn label_looks_like_cvv(label: str) -> bool {
+    let low = bgcua.types.to_ascii_lower(label)
+    low.contains("cvv")
+        || low.contains("cvc")
+        || low.contains("cc-csc")
+        || low.contains("security code")
+        || low.contains("security-code")
+        || low.contains("security_code")
+        || low == "csc"
+}
+
+priv fn is_3_or_4_digits(s: str) -> bool {
+    let t = s.trim()
+    if t.len() < 3u64 || t.len() > 4u64 { return false }
+    let i: u64 = 0u64
+    while i < t.len() {
+        if !is_ascii_digit(t.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+// Replaces the JSON `"value":"..."` string value inside a single AX node JSON object slice.
+priv fn replace_node_value_field(obj: str, replacement: str) -> str {
+    let n = obj.len()
+    let i: u64 = 0u64
+    let in_str = false
+    let esc = false
+    while i < n {
+        let b = obj.byte(i)
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == 92u8 {
+                esc = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 34u8 {
+            // Check if this JSON string key is exactly "value"
+            if i + 7u64 <= n && match_ci_at(obj, i, "\"value\"") {
+                let p = i + 7u64
+                while p < n && (obj.byte(p) == 32u8 || obj.byte(p) == 9u8) { p = p + 1u64 }
+                if p < n && obj.byte(p) == 58u8 { // ':'
+                    p = p + 1u64
+                    while p < n && (obj.byte(p) == 32u8 || obj.byte(p) == 9u8) { p = p + 1u64 }
+                    if p < n && obj.byte(p) == 34u8 {
+                        let val_q_start = p
+                        p = p + 1u64
+                        let v_esc = false
+                        while p < n {
+                            let c = obj.byte(p)
+                            if v_esc {
+                                v_esc = false
+                            } else if c == 92u8 {
+                                v_esc = true
+                            } else if c == 34u8 {
+                                p = p + 1u64
+                                break
+                            }
+                            p = p + 1u64
+                        }
+                        let val_q_end = p
+                        let out = std.bytes.Bytes.with_capacity(n + replacement.len() + 4u64)
+                        push_slice(mut out, obj, 0u64, val_q_start)
+                        out.push_str(std.json.encode(replacement))
+                        push_slice(mut out, obj, val_q_end, n)
+                        return try { out.into_str()? } catch { std.Malformed { .. } => obj.clone() }
+                    }
+                }
+            }
+            in_str = true
+        }
+        i = i + 1u64
+    }
+    obj.clone()
+}
+
+priv fn redact_single_node_object(obj_str: str) -> str {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(obj_str)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = parsed_opt else { return obj_str.clone() }
+    let role = bgcua.types.jstr(v, "role") ?? ""
+    let title = bgcua.types.jstr(v, "title") ?? ""
+    let desc = bgcua.types.jstr(v, "description") ?? ""
+    let .Some(val) = bgcua.types.jstr(v, "value") else { return obj_str.clone() }
+    if val.is_empty() { return obj_str.clone() }
+
+    if role == "AXSecureTextField" {
+        return replace_node_value_field(obj_str, "[REDACTED_SECRET]")
+    }
+    if (label_looks_like_cvv(title) || label_looks_like_cvv(desc)) && is_3_or_4_digits(val) {
+        return replace_node_value_field(obj_str, "[REDACTED_CVV]")
+    }
+    obj_str.clone()
+}
+
+// Redacts AX tree or node JSON payloads without breaking JSON validity:
+//   1. Runs `redact_sensitive_text` over the entire JSON text (PAN, labeled CVV, SSN, Bearer, api-key).
+//   2. Inspects AX node objects and redacts `value` on CVV/CVC/security-code fields and AXSecureTextField nodes.
+pub fn redact_tree_json(raw_json: str) -> str {
+    let pass1 = redact_sensitive_text(raw_json)
+    let n = pass1.len()
+    if n < 2u64 { return pass1 }
+
+    // Find "nodes":[ ... ] array if present, else check if pass1 is itself a single node object
+    let nodes_key_pos: Option<u64> = .None
+    let k: u64 = 0u64
+    while k + 8u64 <= n {
+        if pass1.byte(k) == 34u8 && match_ci_at(pass1, k, "\"nodes\"") {
+            let p = k + 7u64
+            while p < n && (pass1.byte(p) == 32u8 || pass1.byte(p) == 9u8) { p = p + 1u64 }
+            if p < n && pass1.byte(p) == 58u8 {
+                p = p + 1u64
+                while p < n && (pass1.byte(p) == 32u8 || pass1.byte(p) == 9u8) { p = p + 1u64 }
+                if p < n && pass1.byte(p) == 91u8 { // '['
+                    nodes_key_pos = .Some(p)
+                    break
+                }
+            }
+        }
+        k = k + 1u64
+    }
+
+    let .Some(arr_start) = nodes_key_pos else {
+        return redact_single_node_object(pass1)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n + 64u64)
+    push_slice(mut out, pass1, 0u64, arr_start + 1u64)
+
+    let i = arr_start + 1u64
+    let in_str = false
+    let esc = false
+    let obj_depth: i32 = 0i32
+    let obj_start: u64 = 0u64
+
+    while i < n {
+        let b = pass1.byte(i)
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == 92u8 {
+                esc = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 34u8 {
+            in_str = true
+            if obj_depth == 0i32 { out.push_byte(b) }
+            i = i + 1u64
+            continue
+        }
+        if b == 123u8 { // '{'
+            if obj_depth == 0i32 {
+                obj_start = i
+            }
+            obj_depth = obj_depth + 1i32
+            i = i + 1u64
+            continue
+        }
+        if b == 125u8 { // '}'
+            if obj_depth > 0i32 {
+                obj_depth = obj_depth - 1i32
+                if obj_depth == 0i32 {
+                    let node_slice_buf = std.bytes.Bytes.with_capacity(i + 1u64 - obj_start)
+                    push_slice(mut node_slice_buf, pass1, obj_start, i + 1u64)
+                    let node_str = try { node_slice_buf.into_str()? } catch { std.Malformed { .. } => "" }
+                    out.push_str(redact_single_node_object(node_str))
+                    i = i + 1u64
+                    continue
+                }
+            }
+            i = i + 1u64
+            continue
+        }
+        if b == 93u8 && obj_depth == 0i32 { // ']' end of nodes array
+            push_slice(mut out, pass1, i, n)
+            break
+        }
+        if obj_depth == 0i32 {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+
+    try { out.into_str()? } catch { std.Malformed { .. } => pass1 }
+}
