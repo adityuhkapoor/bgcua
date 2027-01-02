@@ -209,6 +209,19 @@ test "deterministic foreground leak classifier and loud outcome encoding" {
     let real_leak = bgcua.executor.classify_foreground_leak_guarded(100i32, 10u32, 200i32, 20u32, 200i32, 20u32, true, false)
     assert real_leak is .Some(k) && k == "app_foregrounded"
 
+    // 6b2. Silent key-window deactivation: nothing visibly foregrounded (after_pid == before_pid, target_above == false),
+    // yet the user's main window resigned key focus (key_window_lost == true).
+    let key_lost = bgcua.executor.classify_foreground_leak_full(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, false, true, false)
+    assert key_lost is .Some(k) && k == "key_window_lost"
+    // User-yielded or switched to a third app or had no focused window (before_wid == 0): never false-positives.
+    assert bgcua.executor.classify_foreground_leak_full(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, false, true, true).is_none()
+    assert bgcua.executor.classify_foreground_leak_full(100i32, 10u32, 300i32, 30u32, 200i32, 20u32, false, true, false).is_none()
+    assert bgcua.executor.classify_foreground_leak_full(100i32, 0u32, 100i32, 0u32, 200i32, 20u32, false, true, false).is_none()
+    assert bgcua.executor.classify_foreground_leak_full(100i32, 10u32, 100i32, 10u32, 200i32, 20u32, false, false, false).is_none()
+    // Explicit app foregrounding still reports app_foregrounded even if key_window_lost is also set.
+    let fg_over_key = bgcua.executor.classify_foreground_leak_full(100i32, 10u32, 200i32, 20u32, 200i32, 20u32, true, true, false)
+    assert fg_over_key is .Some(k) && k == "app_foregrounded"
+
     // 6c. Owned tab matching allows bgcua tabId coexistence when user hops onto another tab in the same window
     assert bgcua.browser.is_owned_tab_match(.Some("tab-123"), "tab-123", false)
     assert bgcua.browser.is_owned_tab_match(.Some("tab-456"), "", true)
@@ -935,5 +948,27 @@ test "fanout parses requests, routes CLI/MCP, and encodes summary JSON" {
             }
         }
         .None => { assert false }
+    }
+}
+
+test "macos focus snapshot and key-window fg_check FFI smoke" {
+    provide { bgcua.macos.MacSys } {
+        bgcua.macos.MacSys.fg_guard_reset()
+        let pid: i32 = 0i32
+        let wid: u32 = 0u32
+        let ok = bgcua.macos.MacSys.front_window(mut pid, mut wid)
+        assert ok == 0i32 || pid > 0i32
+        if ok != 0i32 && pid > 0i32 {
+            let after_pid: i32 = 0i32
+            let after_wid: u32 = 0u32
+            let target_above: i32 = 0i32
+            let mask = bgcua.macos.MacSys.fg_check(
+                pid, wid, pid + 99999i32, 0u32,
+                mut after_pid, mut after_wid, mut target_above,
+            )
+            // No operation ran, so key-window bit (8) and foreground bits (1|2|4) must be 0.
+            assert mask == 0i32
+            assert bgcua.macos.MacSys.fg_guard_interventions() == 0i32
+        }
     }
 }
