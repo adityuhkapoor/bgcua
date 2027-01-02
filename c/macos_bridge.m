@@ -5095,6 +5095,78 @@ uint64_t bgcua_sys_browser_close(
     }
 }
 
+static NSString *bg_build_tab_read_text_js(int32_t max_chars) {
+    if (max_chars < 1) max_chars = 20000;
+    return [NSString stringWithFormat:
+        @"(() => {"
+        @"  const maxC = %d;"
+        @"  const body = document.body;"
+        @"  let raw = (body ? body.innerText : '') || '';"
+        @"  if (body) {"
+        @"    const skipTags = {SCRIPT:1, STYLE:1, NOSCRIPT:1, TEMPLATE:1, SVG:1};"
+        @"    const isHidden = (el) => {"
+        @"      if (!el || el.nodeType !== 1) return false;"
+        @"      if (skipTags[el.tagName]) return true;"
+        @"      if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return true;"
+        @"      try { const cs = getComputedStyle(el); if (cs.display === 'none' || cs.visibility === 'hidden') return true; } catch (_) {}"
+        @"      return false;"
+        @"    };"
+        @"    const extractTreeText = (root) => {"
+        @"      const chunks = [];"
+        @"      const walkText = (node) => {"
+        @"        if (!node) return;"
+        @"        if (node.nodeType === 3) {"
+        @"          const t = (node.nodeValue || '').replace(/\\s+/g, ' ').trim();"
+        @"          if (t) chunks.push(t);"
+        @"          return;"
+        @"        }"
+        @"        if (node.nodeType !== 1 && node.nodeType !== 11) return;"
+        @"        if (node.nodeType === 1 && isHidden(node)) return;"
+        @"        if (node.shadowRoot) walkText(node.shadowRoot);"
+        @"        for (let ch = node.firstChild; ch; ch = ch.nextSibling) walkText(ch);"
+        @"      };"
+        @"      walkText(root);"
+        @"      return chunks.join('\\n');"
+        @"    };"
+        @"    const extras = [];"
+        @"    const seen = new Set();"
+        @"    const addExtra = (txt) => {"
+        @"      const t = (txt || '').trim();"
+        @"      if (!t || seen.has(t) || raw.includes(t)) return;"
+        @"      seen.add(t);"
+        @"      extras.push(t);"
+        @"    };"
+        @"    const scan = (root) => {"
+        @"      if (!root || !root.querySelectorAll) return;"
+        @"      for (const el of root.querySelectorAll('*')) {"
+        @"        if (el.shadowRoot) {"
+        @"          addExtra(extractTreeText(el.shadowRoot));"
+        @"          scan(el.shadowRoot);"
+        @"        }"
+        @"        if (isHidden(el)) continue;"
+        @"        try {"
+        @"          const cs = getComputedStyle(el);"
+        @"          if (cs.contentVisibility === 'auto' && !(el.innerText || '').trim()) {"
+        @"            addExtra(extractTreeText(el));"
+        @"          }"
+        @"        } catch (_) {}"
+        @"      }"
+        @"    };"
+        @"    scan(body);"
+        @"    if (extras.length > 0) raw = raw ? (raw + '\\n' + extras.join('\\n')) : extras.join('\\n');"
+        @"  }"
+        @"  const trunc = raw.length > maxC;"
+        @"  return JSON.stringify({ok: true, text: trunc ? raw.slice(0, maxC) : raw, truncated: trunc, title: document.title || '', url: location.href});"
+        @"})()", max_chars];
+}
+
+uint64_t bgcua_sys_tab_read_text_js(int32_t max_chars) {
+    @autoreleasepool {
+        NSString *js = bg_build_tab_read_text_js(max_chars);
+        return buf_store_nsdata([js dataUsingEncoding:NSUTF8StringEncoding]);
+    }
+}
+
 // Read plain text from ANY tab (including non-active / alternative tabs!) via Apple Events JS (0ms focus steal!)
 uint64_t bgcua_sys_tab_read_text(
     uint32_t wid, int32_t pid,
@@ -5114,14 +5186,7 @@ uint64_t bgcua_sys_tab_read_text(
         if (asWinId.length == 0 && wid > 0 && pid > 0) {
             asWinId = bg_resolve_as_win_id_for_cg_wid(spec, pid, wid, title) ?: @"";
         }
-        if (max_chars < 1) max_chars = 20000;
-        NSString *js = [NSString stringWithFormat:
-            @"(() => {"
-            @"  const raw = (document.body ? document.body.innerText : '') || '';"
-            @"  const maxC = %d;"
-            @"  const trunc = raw.length > maxC;"
-            @"  return JSON.stringify({ok: true, text: trunc ? raw.slice(0, maxC) : raw, truncated: trunc, title: document.title || '', url: location.href});"
-            @"})()", max_chars];
+        NSString *js = bg_build_tab_read_text_js(max_chars);
         NSDictionary *res = bg_exec_tab_js(spec, pid, asWinId, tabId, js);
         if (![res[@"ok"] boolValue]) {
             return buf_store_json(res);
@@ -5351,10 +5416,18 @@ static NSString *bg_build_tab_act_js(
             @"    target.dispatchEvent(new MouseEvent('mouseup', mouseUp));"
             @"    const flippedClosed = wasExpanded && target.getAttribute && target.getAttribute('aria-expanded') === 'false';"
             @"    if (!flippedClosed) {"
-            @"      if (typeof target.click === 'function') {"
-            @"        target.click();"
-            @"      } else {"
-            @"        target.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, composed: true, view: window, button: 0, clientX: cx, clientY: cy}));"
+            @"      const blankAnchor = (target.closest ? target.closest('a[href]') : null);"
+            @"      const isBlankNav = !!(blankAnchor && (blankAnchor.getAttribute('target') || '').toLowerCase() === '_blank' && /^https?:/i.test(blankAnchor.href || ''));"
+            @"      let prevTarget = '';"
+            @"      if (isBlankNav) { prevTarget = blankAnchor.getAttribute('target') || ''; blankAnchor.removeAttribute('target'); }"
+            @"      try {"
+            @"        if (typeof target.click === 'function') {"
+            @"          target.click();"
+            @"        } else {"
+            @"          target.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true, composed: true, view: window, button: 0, clientX: cx, clientY: cy}));"
+            @"        }"
+            @"      } finally {"
+            @"        if (isBlankNav && prevTarget) blankAnchor.setAttribute('target', prevTarget);"
             @"      }"
             @"    }"
             @"  };"

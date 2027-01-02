@@ -1056,3 +1056,18 @@ test "tab_act resolves tree node ids via __bgcuaNodeMap, exposes anchor href, re
     }
 }
 
+test "tab_act handles target=_blank anchors in background tabs and tab_read_text extracts content-visibility:auto and shadow DOM" {
+    provide { bgcua.macos.MacSys } {
+        let press_js = bgcua.macos.tab_act_js("press", "")
+        assert press_js.contains("blankAnchor.removeAttribute('target')")
+        assert press_js.contains("blankAnchor.setAttribute('target', prevTarget)")
+        assert !press_js.contains("// ")
+
+        let text_js = bgcua.macos.tab_read_text_js(20000i32)
+        assert text_js.contains("cs.contentVisibility === 'auto'")
+        assert text_js.contains("el.shadowRoot")
+        assert text_js.contains("extractTreeText(el)")
+        assert !text_js.contains("// ")
+    }
+}
+

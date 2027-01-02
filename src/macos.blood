@@ -13,6 +13,7 @@ pub shareable extern service MacSys {
     fn mime_type_for_path(path: [u8]) -> u64 = "bgcua_sys_mime_type_for_path";
     fn tab_act_js(op: [u8], val: [u8]) -> u64 = "bgcua_sys_tab_act_js";
     fn tab_act_js_for_id(op: [u8], node_id: [u8], val: [u8]) -> u64 = "bgcua_sys_tab_act_js_for_id";
+    fn tab_read_text_js(max_chars: i32) -> u64 = "bgcua_sys_tab_read_text_js";
     fn uuid8() -> u64 = "bgcua_sys_uuid8";
 
     // Window discovery & front process
@@ -299,6 +300,10 @@ pub fn tab_act_js(op: str, val: str) -> str needs { MacSys } {
 
 pub fn tab_act_js_for_id(op: str, node_id: str, val: str) -> str needs { MacSys } {
     take_buf(MacSys.tab_act_js_for_id(op, node_id, val)) ?? ""
+}
+
+pub fn tab_read_text_js(max_chars: i32) -> str needs { MacSys } {
+    take_buf(MacSys.tab_read_text_js(max_chars)) ?? ""
 }
 
 pub fn random_token8() -> str needs { MacSys } {
