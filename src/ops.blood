@@ -449,6 +449,10 @@ priv fn close_fanout_target(
     let _ = bgcua.executor.run_single(mut state, close_req, .None, .None)
 }
 
+pub fn should_reuse_fanout_session(keep_open: bool, url_count: u64) -> bool {
+    !keep_open && url_count > 1u64
+}
+
 pub fn run_fanout(
     mut state: bgcua.types.BridgeState,
     args: std.json.Value,
@@ -462,61 +466,93 @@ pub fn run_fanout(
 
     let total_timer = std.time.Timer.start()
     let items: Vec<FanoutItem> = []
+    let reuse_session = should_reuse_fanout_session(req.keep_open, req.urls.len())
+    let shared_wid: Option<u32> = .None
+    let shared_tid: Option<str> = .None
 
     for url in req.urls {
         let item_timer = std.time.Timer.start()
-        let open_req = bgcua.types.ActionRequest.new("open")
-        open_req.url = .Some(url.clone())
-        open_req.browser = req.browser.clone()
-        open_req.profile = req.profile.clone()
-        open_req.mode = req.mode.clone()
-        open_req.wid = req.wid
-        open_req.timeout_ms = .Some(req.timeout_ms)
+        let cur_wid: Option<u32> = .None
+        let cur_tid: Option<str> = .None
 
-        let open_out = bgcua.executor.run_single(mut state, open_req, .None, .None)
-        if !open_out.ok {
-            let err_msg = open_out.message ?? "Failed to open URL"
-            let err_code: Option<str> = if open_out.error_code == .Some("timeout") || is_timeout_text(err_msg) {
-                .Some("timeout")
+        if reuse_session && shared_wid is .Some(swid) {
+            let nav_req = bgcua.types.ActionRequest.new("navigate")
+            nav_req.wid = .Some(swid)
+            nav_req.tab_id = shared_tid.clone()
+            nav_req.url = .Some(url.clone())
+            nav_req.timeout_ms = .Some(req.timeout_ms)
+            let nav_out = bgcua.executor.run_single(mut state, nav_req, .None, .None)
+            if nav_out.ok {
+                cur_wid = .Some(swid)
+                cur_tid = shared_tid.clone()
             } else {
-                .Some("open_failed")
+                // Session may have been closed; clean up and re-open cleanly for this URL.
+                close_fanout_target(mut state, swid, shared_tid.clone())
+                shared_wid = .None
+                shared_tid = .None
             }
-            items.push(FanoutItem {
-                url: url.clone(),
-                ok: false,
-                elapsed_ms: item_timer.elapsed_ns().to_f64() / 1000000.0,
-                wid: .None,
-                tab_id: .None,
-                text: .None,
-                truncated: .None,
-                error: err_code,
-                message: .Some(err_msg),
-            })
-            continue
         }
 
-        let .Some(win) = open_out.window else {
-            items.push(FanoutItem {
-                url: url.clone(),
-                ok: false,
-                elapsed_ms: item_timer.elapsed_ns().to_f64() / 1000000.0,
-                wid: .None,
-                tab_id: open_out.tab_id.clone(),
-                text: .None,
-                truncated: .None,
-                error: .Some("open_failed"),
-                message: .Some("open succeeded without window"),
-            })
-            continue
+        if cur_wid.is_none() {
+            let open_req = bgcua.types.ActionRequest.new("open")
+            open_req.url = .Some(url.clone())
+            open_req.browser = req.browser.clone()
+            open_req.profile = req.profile.clone()
+            open_req.mode = req.mode.clone()
+            open_req.wid = req.wid
+            open_req.timeout_ms = .Some(req.timeout_ms)
+
+            let open_out = bgcua.executor.run_single(mut state, open_req, .None, .None)
+            if !open_out.ok {
+                let err_msg = open_out.message ?? "Failed to open URL"
+                let err_code: Option<str> = if open_out.error_code == .Some("timeout") || is_timeout_text(err_msg) {
+                    .Some("timeout")
+                } else {
+                    .Some("open_failed")
+                }
+                items.push(FanoutItem {
+                    url: url.clone(),
+                    ok: false,
+                    elapsed_ms: item_timer.elapsed_ns().to_f64() / 1000000.0,
+                    wid: .None,
+                    tab_id: .None,
+                    text: .None,
+                    truncated: .None,
+                    error: err_code,
+                    message: .Some(err_msg),
+                })
+                continue
+            }
+
+            let .Some(win) = open_out.window else {
+                items.push(FanoutItem {
+                    url: url.clone(),
+                    ok: false,
+                    elapsed_ms: item_timer.elapsed_ns().to_f64() / 1000000.0,
+                    wid: .None,
+                    tab_id: open_out.tab_id.clone(),
+                    text: .None,
+                    truncated: .None,
+                    error: .Some("open_failed"),
+                    message: .Some("open succeeded without window"),
+                })
+                continue
+            }
+            cur_wid = .Some(win.wid)
+            cur_tid = open_out.tab_id.clone()
+            if reuse_session {
+                shared_wid = cur_wid
+                shared_tid = cur_tid.clone()
+            }
         }
 
-        let open_wid = win.wid
-        let open_tid = open_out.tab_id.clone()
+        let .Some(open_wid) = cur_wid else { continue }
+        let open_tid = cur_tid.clone()
         let spent_ms = item_timer.elapsed_ms().to_i64()
         let rem_ms = req.timeout_ms - spent_ms
 
         if req.extract == "none" {
-            if !req.keep_open {
+            if !req.keep_open && !reuse_session {
                 close_fanout_target(mut state, open_wid, open_tid)
             }
             items.push(FanoutItem {
@@ -534,7 +570,7 @@ pub fn run_fanout(
         }
 
         if rem_ms <= 0i64 {
-            if !req.keep_open {
+            if !req.keep_open && !reuse_session {
                 close_fanout_target(mut state, open_wid, open_tid)
             }
             items.push(FanoutItem {
@@ -559,7 +595,7 @@ pub fn run_fanout(
                 .Some(cw) => bgcua.redact.redact_sensitive_text(cw.title),
                 .None => "",
             }
-            if !req.keep_open {
+            if !req.keep_open && !reuse_session {
                 close_fanout_target(mut state, open_wid, open_tid)
             }
             items.push(FanoutItem {
@@ -583,7 +619,7 @@ pub fn run_fanout(
         text_req.timeout_ms = .Some(std.num.clamp(rem_ms, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS))
         let text_out = bgcua.executor.run_single(mut state, text_req, .None, .None)
 
-        if !req.keep_open {
+        if !req.keep_open && !reuse_session {
             close_fanout_target(mut state, open_wid, open_tid)
         }
 
@@ -617,6 +653,12 @@ pub fn run_fanout(
                 error: err_code,
                 message: .Some(err_msg),
             })
+        }
+    }
+
+    if reuse_session {
+        if shared_wid is .Some(swid) {
+            close_fanout_target(mut state, swid, shared_tid)
         }
     }
 

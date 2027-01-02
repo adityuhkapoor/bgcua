@@ -972,3 +972,36 @@ test "macos focus snapshot and key-window fg_check FFI smoke" {
         }
     }
 }
+
+test "zero-flashbang formal invariants: intruder click never yields, no Chromium setIndex, single-session fanout" {
+    // 1. Formal zero-flashbang invariant requires 0 across every axis (including transient guard interventions).
+    assert bgcua.executor.is_zero_flash_invariant_satisfied(0i32, 0i32, 0i32, 0i32, 0i32)
+    assert !bgcua.executor.is_zero_flash_invariant_satisfied(1i32, 0i32, 0i32, 0i32, 0i32)
+    assert !bgcua.executor.is_zero_flash_invariant_satisfied(0i32, 1i32, 0i32, 0i32, 0i32)
+    assert !bgcua.executor.is_zero_flash_invariant_satisfied(0i32, 0i32, 1i32, 0i32, 0i32)
+    assert !bgcua.executor.is_zero_flash_invariant_satisfied(0i32, 0i32, 0i32, 1i32, 0i32)
+    assert !bgcua.executor.is_zero_flash_invariant_satisfied(0i32, 0i32, 0i32, 0i32, 1i32)
+
+    // 2. A fullscreen intruding target window (avoidWid) or newly-spawned window must NEVER trick
+    // bg_user_initiated_switch into surrendering the focus guard on a recent click in the user's window underneath.
+    assert !bgcua.executor.should_yield_to_user_click(43468u32, 43468u32, false, false, true)
+    assert !bgcua.executor.should_yield_to_user_click(99999u32, 0u32, true, false, true)
+    // Genuine clicks on menu bar / Dock or on a pre-existing unrelated window still yield cleanly.
+    assert bgcua.executor.should_yield_to_user_click(43468u32, 43468u32, false, true, true)
+    assert bgcua.executor.should_yield_to_user_click(59643u32, 43468u32, false, false, true)
+
+    // 3. Chromium AppleScript `set index` invokes [NSApp.orderedWindows.firstObject makeKeyWindow]
+    // and must NEVER be called; only non-Chromium (Safari) may use it.
+    assert !bgcua.executor.should_use_applescript_set_index(true)
+    assert bgcua.executor.should_use_applescript_set_index(false)
+
+    // 4. Multi-URL fanout with keepOpen=false reuses a single session (O(1) open/close instead of O(N)).
+    assert bgcua.ops.should_reuse_fanout_session(false, 3u64)
+    assert !bgcua.ops.should_reuse_fanout_session(false, 1u64)
+    assert !bgcua.ops.should_reuse_fanout_session(true, 3u64)
+
+    // 5. Closing the initial tab of an ext_show_inactive owned window closes the entire owned window (0 orphans).
+    assert bgcua.browser.should_close_owned_window_on_tab_close(true, "861971852", "861971852")
+    assert !bgcua.browser.should_close_owned_window_on_tab_close(false, "", "861971852")
+    assert !bgcua.browser.should_close_owned_window_on_tab_close(true, "861971852", "861971999")
+}
