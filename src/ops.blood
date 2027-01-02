@@ -468,7 +468,10 @@ pub fn is_chromium_network_error(text: str) -> bool {
     let page = text.trim()
     let heading = page.starts_with("This site can’t be reached\n")
         || page.starts_with("This site can't be reached\n")
-    heading && (page.contains("\nERR_") || page.contains("\nDNS_PROBE_"))
+    let http_heading = page.starts_with("This page isn’t working\n")
+        || page.starts_with("This page isn't working\n")
+    (heading && (page.contains("\nERR_") || page.contains("\nDNS_PROBE_")))
+        || (http_heading && (page.contains("\nHTTP ERROR 4") || page.contains("\nHTTP ERROR 5")))
 }
 
 pub fn run_fanout(
