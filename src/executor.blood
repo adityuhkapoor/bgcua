@@ -49,10 +49,32 @@ pub fn classify_foreground_leak_guarded(
     target_above_before: bool,
     user_yielded: bool,
 ) -> Option<str> {
-    if user_yielded { return .None }
-    classify_foreground_leak(
-        before_pid, before_wid, after_pid, after_wid, target_pid, target_wid, target_above_before,
+    classify_foreground_leak_full(
+        before_pid, before_wid, after_pid, after_wid, target_pid, target_wid, target_above_before, false, user_yielded,
     )
+}
+
+pub fn classify_foreground_leak_full(
+    before_pid: i32,
+    before_wid: u32,
+    after_pid: i32,
+    after_wid: u32,
+    target_pid: i32,
+    target_wid: u32,
+    target_above_before: bool,
+    key_window_lost: bool,
+    user_yielded: bool,
+) -> Option<str> {
+    if user_yielded { return .None }
+    if classify_foreground_leak(
+        before_pid, before_wid, after_pid, after_wid, target_pid, target_wid, target_above_before,
+    ) is .Some(k) {
+        return .Some(k)
+    }
+    if key_window_lost && before_pid > 0i32 && before_wid > 0u32 && after_pid == before_pid {
+        return .Some("key_window_lost")
+    }
+    .None
 }
 
 pub struct PendingFgCheck {
@@ -100,14 +122,15 @@ priv fn enforce_zero_foreground_checked(
         mut after_pid, mut after_wid, mut target_above_i,
     )
     let target_above = target_above_i != 0i32
+    let key_window_lost = (mask & 8i32) != 0i32
     let interventions = bgcua.macos.MacSys.fg_guard_interventions()
     let user_yielded = bgcua.macos.MacSys.fg_guard_user_yielded() != 0i32
     if user_yielded {
         return outcome
     }
 
-    let leak_kind: Option<str> = match classify_foreground_leak_guarded(
-        before.pid, before.wid, after_pid, after_wid, target_pid, target_wid, target_above, user_yielded,
+    let leak_kind: Option<str> = match classify_foreground_leak_full(
+        before.pid, before.wid, after_pid, after_wid, target_pid, target_wid, target_above, key_window_lost, user_yielded,
     ) {
         .Some(k) => .Some(k),
         .None => if (mask & 2i32) != 0i32 { .Some("same_pid_window_raised") } else { .None },
